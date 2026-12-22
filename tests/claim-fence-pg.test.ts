@@ -295,3 +295,102 @@ test("the worker drives under its own claim: taken over mid-step, it writes noth
   const rows = (await orm()!.execute(sql`SELECT claimed_by FROM queue WHERE run_id = ${runId}`)).rows as { claimed_by: string | null }[];
   assert.deepEqual(rows.map((r) => r.claimed_by), ["worker-b/1"], "A's release left B's claim alone");
 });
+
+// A stop after a takeover (independent review, 23 Dec 2026). A's claim went
+// stale and B drives the run; a person stops it, and the stop's settle takes
+// the queue row away (settleStopped → takeJobDb), so every claimed save is
+// refused from then on, B's too. A's step then ends: before the fix A fell
+// back to an unfenced write on the stopped run (its step's result over B's)
+// and was never superseded, so its worker also ran the after-run work —
+// notices, chained flows — that B's runs. Now A is superseded and writes
+// nothing; B, whose claim the record names, records its step's end.
+test("a stop after a takeover: the stale driver is superseded and writes nothing, the holder records its step's end", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async (t) => {
+  const { createFlowRun, driveRun } = await import("../../foldrun-core/src/runner.ts");
+  const { readRun, writeRun } = await import("../../foldrun-core/src/store.ts");
+  const { registerPlatform, platform } = await import("../../foldrun-core/src/platform.ts");
+  const { pgRecords } = await import("../src/records-pg.ts");
+  const { orm } = await import("../src/db.ts");
+  const q = await import("../src/queue-db.ts");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-stop-"));
+  const prev = { data: process.env.FOLDRUN_DATA, iso: process.env.FOLDRUN_RUN_ISOLATION };
+  const prevPlatform = { isolation: platform.isolation, sandboxResumable: platform.sandboxResumable, records: platform.records };
+  const tenant = "claim-fence", workspace = "desk";
+  process.env.FOLDRUN_DATA = root;
+  process.env.FOLDRUN_RUN_ISOLATION = "fake";
+  const port = pgRecords({ routed: false });
+  await orm()!.execute("TRUNCATE queue");
+  let runId = "";
+  t.after(async () => {
+    await orm()!.execute("TRUNCATE queue");
+    if (runId) port.runDelete(tenant, workspace, runId);
+    registerPlatform(prevPlatform);
+    for (const [k, v] of [["FOLDRUN_DATA", prev.data], ["FOLDRUN_RUN_ISOLATION", prev.iso]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ws = path.join(root, tenant, "workspaces", workspace);
+  fs.mkdirSync(path.join(ws, "runs"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "AGENTS.md"), `---\nname: ${workspace}\n---\n`);
+  for (const a of ["a", "b"]) {
+    fs.mkdirSync(path.join(ws, "agents", a), { recursive: true });
+    fs.writeFileSync(path.join(ws, "agents", a, "agent.md"), `---\nname: ${a}\ndescription: ${a}\n---\n\nDo it.\n`);
+  }
+
+  let calls = 0;
+  const told: string[] = [];
+  let driveB: Promise<void> | null = null;
+  let bArrived!: () => void;
+  const bHere = new Promise<void>((r) => (bArrived = r));
+  let releaseB!: () => void;
+  const bGo = new Promise<void>((r) => (releaseB = r));
+  type Fake = NonNullable<typeof platform.isolation>[string];
+  const fake: Fake = async (args) => {
+    const agent = String(args.input.agentRel).split("/").pop()!;
+    calls++;
+    if (calls === 1) {
+      assert.equal(await q.recoverStaleDb(0), 1);
+      assert.equal((await q.claimNextDb("worker-b/1"))?.runId, runId);
+      driveB = driveRun(tenant, workspace, readRun(tenant, workspace, runId)!, null, [], { claim: "worker-b/1", onSuperseded: () => told.push("B") });
+      await bHere;
+      // A person stops the run: stopRun's record, then the stop's settle takes the queue row.
+      const stopped = readRun(tenant, workspace, runId)!;
+      stopped.status = "failed";
+      stopped.stopRequested = true;
+      stopped.finishedAt = new Date().toISOString();
+      stopped.steps[1].status = "skipped";
+      writeRun(tenant, workspace, stopped);
+      assert.deepEqual(await q.takeJobDb(runId, { tenant, workspace }), { claimed: true });
+      return { status: "completed", result: `A's ${agent}`, costUsd: 0 };
+    }
+    bArrived();
+    await bGo;
+    return { status: "completed", result: `B's ${agent}`, costUsd: 0 };
+  };
+  registerPlatform({ isolation: { fake }, sandboxResumable: () => false, records: port });
+
+  const run = createFlowRun(tenant, workspace, [
+    { agent: "a", instruction: "first", group: 1, optional: false },
+    { agent: "b", instruction: "second", group: 2, optional: false },
+  ], "f", "running");
+  runId = run.id;
+  await q.enqueueDb({ runId, tenant, workspace });
+  assert.equal((await q.claimNextDb("worker-a/1"))?.runId, runId);
+
+  await driveRun(tenant, workspace, readRun(tenant, workspace, runId)!, null, [], { claim: "worker-a/1", onSuperseded: () => told.push("A") });
+  assert.deepEqual(told, ["A"], "A is superseded: the after-run work is not its own");
+  const mid = readRun(tenant, workspace, runId)!;
+  assert.equal(mid.stopRequested, true);
+  assert.notEqual(mid.steps[0].result, "A's a", "A wrote nothing over the stopped run");
+
+  releaseB();
+  await driveB;
+  const end = readRun(tenant, workspace, runId)!;
+  assert.equal(end.status, "failed");
+  assert.equal(end.steps[0].result, "B's a", "the holder's step end lands on the stopped run");
+  assert.equal(end.steps[1].status, "skipped");
+  assert.equal(calls, 2, "no further step started");
+  assert.deepEqual(told, ["A"], "B was never superseded");
+});

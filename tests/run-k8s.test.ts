@@ -773,6 +773,61 @@ esac
   }
 });
 
+// The claim fence (independent review, 23 Dec 2026): a drive whose claim
+// another worker took over is superseded, and that worker re-attaches to the
+// same pod. The superseded drive's stream must let go as a detach does: when
+// the step finishes it copies nothing out, keeps no outputs, acks nothing and
+// deletes neither the step pod nor its browse pod — or the new driver's
+// copy-out finds no pod ("outputs could not be copied").
+test("a superseded drive lets go of its pod: no copy-out, no ack, nothing deleted; the new driver finishes the step", async () => {
+  const { runStepInK8s } = await import("../src/run-k8s.ts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-superseded-"));
+  const calls = path.join(dir, "calls");
+  const event = JSON.stringify({ e: "event", type: "info", text: "working" });
+  const done = JSON.stringify({ e: "done", status: "completed", result: "the step\u2019s answer", costUsd: 0.01 });
+  const fake = path.join(dir, "kubectl");
+  fs.writeFileSync(fake, `#!/bin/sh
+echo "$*" >> "${calls}"
+case "$1" in
+  get) case "$*" in *ephemeral-storage*) printf '' ;; *jsonpath*) printf Running ;; *) echo '{"status":{"phase":"Running"}}' ;; esac ;;
+  exec) case "$*" in *"cat /opt/runner/job/exit"*) exit 1 ;; *"tar -cf -"*) exit 1 ;; esac ;;
+  logs)
+    case "$2" in -f) echo '{"e":"mark","name":"model","at":1}'; echo '${event}'; sleep 0.6; echo '${done}'; exec sleep 30 ;; esac
+    echo '${event}' ;;
+esac
+`, { mode: 0o755 });
+  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_K8S_EXIT_WATCH_MS", "FOLDRUN_K8S_LET_GO_WATCH_MS"] as const;
+  const prev = keys.map((k) => process.env[k]);
+  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUNNER_IMAGE: "img", FOLDRUN_K8S_EXIT_WATCH_MS: "60000", FOLDRUN_K8S_LET_GO_WATCH_MS: "20" });
+  try {
+    let superseded = false;
+    const texts: string[] = [];
+    const out = await runStepInK8s({
+      workspaceRoot: dir,
+      libraryRoot: path.join(dir, "library"),
+      input: {} as never,
+      env: {},
+      // The step's first event is saved; that save is refused by the claim
+      // fence, and the drive is superseded from then on.
+      emit: (_type, text) => {
+        texts.push(text);
+        if (text === "working") superseded = true;
+      },
+      superseded: () => superseded,
+      resume: { ref: "foldrun-run-held", consumed: 1 },
+    });
+    const ran = fs.readFileSync(calls, "utf8");
+    assert.equal(out.status, "failed");
+    assert.notEqual(out.result, "the step\u2019s answer", "the superseded drive did not take the step's outcome as its own");
+    assert.ok(!/tar -cf/.test(ran), `nothing copied out of the pod:\n${ran}`);
+    assert.ok(!/job\/ack/.test(ran), `no ack:\n${ran}`);
+    assert.ok(!/^delete/m.test(ran), `nothing deleted:\n${ran}`);
+  } finally {
+    keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // FOL-374, 26 Nov 2026: koder's cloud job finished, its done line was cut in
 // the pod log (the driver ended at once after the write), and the platform
 // marked a completed job failed. The driver now keeps the outcome in

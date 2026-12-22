@@ -275,6 +275,9 @@ export function exitedWithoutResult(exitCode: string, log: string, kept = "no do
 /** How often a live step is checked for a driver that exited without a done
  *  line, and how long a done line gets to arrive after the exit. */
 const exitWatchMs = () => Number(process.env.FOLDRUN_K8S_EXIT_WATCH_MS) || 30_000;
+// How often a step's log stream asks whether its drive was superseded (an
+// in-memory flag, so cheap).
+const letGoWatchMs = () => Number(process.env.FOLDRUN_K8S_LET_GO_WATCH_MS) || 1_000;
 const exitGraceMs = () => Number(process.env.FOLDRUN_K8S_EXIT_GRACE_MS ?? 10_000);
 
 /** How long after pod Ready to wait before the first exec, to let the CNI
@@ -1914,6 +1917,11 @@ async function runStepInK8sOnce(
   // as before the overlap, so the image is chosen knowing.
   opts: { browserInline?: boolean } = {},
 ): Promise<ContainerStepOutcome> {
+  // Let go of the pod as on a detach: the worker is shutting down, or this
+  // step's drive was superseded (the claim fence: another worker took the
+  // run over and re-attached to this pod). Nothing may ack, copy out, keep
+  // outputs or delete once it holds; the pod's new driver does all of it.
+  const lettingGo = () => detaching || args.superseded?.() === true;
   // Start-up phases are measured from here, before anything the step waits
   // on (run-container.ts#STARTUP_PHASES); t0 below is the rent clock.
   const begin = Date.now();
@@ -2540,6 +2548,11 @@ async function runStepInK8sOnce(
       let child: ReturnType<typeof spawn> | null = null;
       let exitWatch: ReturnType<typeof setInterval> | null = null;
       const MAX_REATTACH = 5;
+      // A superseded drive stops following the pod's log at once (only its
+      // own stream ends; the pod goes on for the driver that took it over).
+      const letGoWatch = setInterval(() => {
+        if (!settled && args.superseded?.()) finish({ status: "failed", result: null, costUsd: null, reason: "driver superseded — the run's new driver finishes the step" });
+      }, letGoWatchMs());
       // No `timeout:` on the step means no backstop: the step runs until it
       // finishes. There used to be a silent 15-minute default here, and it
       // killed an enricher that was doing exactly what it was asked.
@@ -2550,6 +2563,7 @@ async function runStepInK8sOnce(
         settled = true;
         backstop?.clear();
         if (exitWatch) clearInterval(exitWatch);
+        clearInterval(letGoWatch);
         child?.kill();
         resolve(value);
       };
@@ -2608,7 +2622,7 @@ async function runStepInK8sOnce(
        *  the done.json kept in the sandbox. Returns true when the step settled. */
       const takeSeq = (rec: NonNullable<ReturnType<typeof parseDriverRecord>>): boolean => {
         // Another worker's now, or already settled: nothing more is applied (Codex r6).
-        if (settled || detaching) return true;
+        if (settled || lettingGo()) return true;
         const n = rec.n;
         // A record with no valid number on a numbered pod cannot be placed: it is not applied (never by its place).
         if (n === undefined) return false;
@@ -2649,12 +2663,12 @@ async function runStepInK8sOnce(
           let reads = 0;
           // The numbers a successful read has answered for: any below the highest seen before it began, or in it.
           let covered = handled;
-          for (let tries = 0; reads < 2 && tries < KEPT_TRIES && !settled && !detaching && held.size; tries += 1) {
+          for (let tries = 0; reads < 2 && tries < KEPT_TRIES && !settled && !lettingGo() && held.size; tries += 1) {
             if (tries > 0) await new Promise((r) => setTimeout(r, 2000));
-            if (settled || detaching || !held.size) return;
+            if (settled || lettingGo() || !held.size) return;
             const before = seenTop;
             const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
-            if (settled || detaching) return;
+            if (settled || lettingGo()) return;
             // A read that failed is the cluster, not the log: it does not count as having looked.
             if (full.status !== 0) continue;
             reads += 1;
@@ -2668,10 +2682,10 @@ async function runStepInK8sOnce(
             }
             covered = Math.max(covered, before, inRead);
           }
-          if (settled || detaching || !held.size) return;
+          if (settled || lettingGo() || !held.size) return;
           settleGap(reads, reads ? covered : Infinity);
           // A gap that opened after the reads began has not been looked for yet: a fresh search (Codex r4).
-          again = !settled && !detaching && held.size > 0;
+          again = !settled && !lettingGo() && held.size > 0;
         })().finally(() => {
           filling = null;
           if (again) void fillGap();
@@ -2728,7 +2742,7 @@ async function runStepInK8sOnce(
       const handle = (raw: string, index: number): boolean => {
         // Settled: a line still buffered in a stream is not applied (a gap's lines arriving after the step failed
         // on them must not move the checkpoint past it, Codex r3).
-        if (detaching || settled) return true;
+        if (lettingGo() || settled) return true;
         const marked = parseDriverMark(raw);
         const rec = marked ? null : parseDriverRecord(raw, displayDeclared);
         // The first event or done line decides what `handled` counts for this pod.
@@ -2815,7 +2829,7 @@ async function runStepInK8sOnce(
       // that was fine. The pod's shim holds it open for the ack, so the log is
       // still readable — re-read it and let its contents decide.
       const recover = async (consumed: number) => {
-        if (settled || detaching) return;
+        if (settled || lettingGo()) return;
         let seen = consumed;
         const full = await kc(["logs", name, "-n", ns], undefined, oom ? 120_000 : undefined, { stdoutOnly: true });
         if (settled) return;
@@ -2836,7 +2850,7 @@ async function runStepInK8sOnce(
         }
         // A gap's search started by this re-read (or another) settles the step: wait for it (FOL-717, Codex).
         while (filling) await filling;
-        if (settled || detaching) return;
+        if (settled || lettingGo()) return;
         if (oom) return finish({ status: "failed", result: null, costUsd: null, reason: oom });
         const phase = await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.status.phase}"]);
         if (settled) return;
@@ -2899,14 +2913,14 @@ async function runStepInK8sOnce(
         while (checking) await checking;
         // A forced check waits out a gap's search, then looks for itself if the step is still open (Codex r3).
         if (now) while (filling) await filling;
-        if (settled || detaching) return;
+        if (settled || lettingGo()) return;
         checking = checkExitedOnce(now).finally(() => (checking = null));
         return checking;
       };
       // Said once: the exit watcher can see the same re-read many times.
       let missedSaid = false;
       const checkExitedOnce = async (now: boolean) => {
-        if (settled || detaching) return;
+        if (settled || lettingGo()) return;
         // A gap's search is under way: it settles the step when it ends (FOL-717).
         if (filling) return;
         // Every probe has a deadline, so a hung kubectl cannot hold the one
@@ -2999,7 +3013,7 @@ async function runStepInK8sOnce(
         finish({ status: "failed", result: null, costUsd: null, reason });
       };
     });
-    if (detaching) {
+    if (lettingGo()) {
       // Someone else's run now. The pod stays; the record says where we got to.
       return { status: "failed", result: null, costUsd: null, reason: "driver detached — resumed by the next driver" };
     }
@@ -3150,10 +3164,10 @@ async function runStepInK8sOnce(
     // that goes. A resumed step's lease is read off its env. A detached step
     // keeps it: its next driver browses through the same lease.
     const browseToken = browseLease?.token ?? (browseServiceOn() ? leaseTokenOf(args.env.FOLDRUN_EGRESS) : null);
-    if (browseToken && args.tenant && !detaching) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
-    if (created && !detaching) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
+    if (browseToken && args.tenant && !lettingGo()) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
+    if (created && !lettingGo()) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
     // A detached step is finished by the next driver, which pins its base again.
-    if (!detaching) await pinned?.release();
+    if (!lettingGo()) await pinned?.release();
     fs.rmSync(staging, { recursive: true, force: true });
   }
 }
