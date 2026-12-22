@@ -238,6 +238,12 @@ function fakeProvider() {
         res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "OAuth token has been revoked." } }));
         return;
       }
+      // A 403 about the request, not the login (a model the plan cannot use).
+      if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-forbidden") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: "Your plan does not include access to this model." } }));
+        return;
+      }
       if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-used") {
         res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) });
         res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
@@ -1549,6 +1555,17 @@ test("a banned operator login (401) is told to the pool and the call goes on the
     assert.match(text, /supply_busy/);
     assert.doesNotMatch(text, /revoked|authentication_error/);
     assert.equal(up.seen.length, 1);
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("a 403 about the request (not the login) is not a banned login: the pool moves nothing and the caller gets it as it came", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-forbidden" }, { login: "second", token: "tok-ok" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 403);
+    assert.match(await res.text(), /permission_error/);
+    assert.equal(up.seen.length, 1, "no second login is tried");
+    assert.deepEqual(p.picks, [[]], "the pool was not asked for another login");
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
 });
 

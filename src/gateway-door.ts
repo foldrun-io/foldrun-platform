@@ -4014,7 +4014,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // A 401/403 is a login Anthropic refused outright (revoked, disabled,
     // banned: 22 Dec 2026): moved off at once the same way, and never sent
     // back as it came, since the run would read it as its own key gone bad.
-    if (opLogin && reply && LOGIN_REFUSED.has(reply.status) && !isGone() && !res.destroyed) {
+    if (opLogin && reply && (reply.status === 429 || await loginRefusedOutright(reply)) && !isGone() && !res.destroyed) {
       const pool = loginPoolFn();
       triedOpLogins.add(opLogin);
       const refused = reply.status !== 429;
@@ -4044,7 +4044,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // pool hears of it (it sets that login aside), and an admitted call goes
     // at once on another login, else on Bedrock where its route allows,
     // else it is told busy. No try was billed. Bounded: each login once.
-    if (pooled && reply && (reply.status === 401 || reply.status === 403) && !isGone() && !res.destroyed) {
+    if (pooled && reply && (await loginRefusedOutright(reply)) && !isGone() && !res.destroyed) {
       const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
       triedPoolLogins.add(pooled.login);
       opsLog("error", "gateway.pool_login_refused", { provider, status: reply.status, count: triedPoolLogins.size, tenant: who.tenant, key: who.keyId });
@@ -4640,6 +4640,19 @@ async function loadExtras(tenant: string, ids: string[]): Promise<(string | null
 /** What a login's refusal looks like: used up or rate limited (429), its
  *  credential no longer taken (401, 403). Another login or the key may serve. */
 const LOGIN_REFUSED = new Set([401, 403, 429]);
+
+/** Did Anthropic refuse the LOGIN itself (its token revoked, its account
+ *  disabled, suspended or banned), not this request? A 401 always is. A 403
+ *  is only when its error says so: a 403 about the request (a model or beta
+ *  the plan cannot use) would otherwise set every login aside in turn, and
+ *  the pool would be empty for ten minutes from one request (review, 22 Dec
+ *  2026). The body is read from a copy, so a passed-through reply is intact. */
+async function loginRefusedOutright(reply: Response): Promise<boolean> {
+  if (reply.status === 401) return true;
+  if (reply.status !== 403) return false;
+  const text = await reply.clone().text().catch(() => "");
+  return /\b(revoked|disabled|suspended|banned|terminated|deactivated)\b/i.test(text);
+}
 
 /** The operator's subscription logins for other providers (FOL-549). */
 let providerLoginsFn: () => ProviderLogins | null = () => billing().providerLogins?.() ?? null;
