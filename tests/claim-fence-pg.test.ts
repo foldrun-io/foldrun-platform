@@ -206,6 +206,9 @@ test("the worker drives under its own claim: taken over mid-step, it writes noth
     fs.writeFileSync(path.join(ws, "agents", a, "agent.md"), `---\nname: ${a}\ndescription: ${a}\n---\n\nDo it.\n`);
   }
   await orm()!.execute("TRUNCATE queue");
+  // People another live-DB test left (postgres-live's "elsewhere") count as a
+  // second organization too, and an in-process worker then refuses to claim.
+  await orm()!.execute("TRUNCATE users, memberships");
   // Outside the data root: a folder there would count as a second organization.
   const marks = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-marks-"));
   let runId = "";
