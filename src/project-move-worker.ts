@@ -431,8 +431,16 @@ export async function switchMove(tx: Db, move: MoveOffer) {
       WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
     await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
-  } else for (const [tenant, folder] of [[source, project], [target, name]]) {
-    await tx.execute(sql`INSERT INTO platform_marks (tenant, kind, key, data) VALUES (${tenant}, 'organization-git-behind', ${"scope:" + folder}, 'true') ON CONFLICT DO NOTHING`);
+  } else {
+    // Git off: the source's folder leaves main in its place, the target's
+    // folder is brought up to date (revision-store-pg.ts GIT_GONE_SQL).
+    await tx.execute(sql`INSERT INTO platform_marks (tenant, kind, key, data)
+      SELECT ${source}, 'organization-git-behind', 'move-away:' || gen_random_uuid()::text,
+        jsonb_build_object('id', nextval('organization_repo_outbox_id_seq'), 'project', ${project}::text, 'author', ${actor}::text)
+      WHERE EXISTS (SELECT 1 FROM organization_repos WHERE tenant=${source})`);
+    await tx.execute(sql`INSERT INTO platform_marks (tenant, kind, key, data)
+      SELECT ${target}, 'organization-git-behind', ${"scope:" + name}, 'true'
+      WHERE EXISTS (SELECT 1 FROM organization_repos WHERE tenant=${target}) ON CONFLICT DO NOTHING`);
   }
   await setPaused(target, name, { pause: {
     by: actor, reason: "Project move setup", since: new Date(live.execution.startedAt).toISOString(),

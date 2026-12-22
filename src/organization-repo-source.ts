@@ -1,7 +1,7 @@
 import { setting } from "./settings.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, listWorkspaceNames, listWorkspaceFiles, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { readRevisionLocal, snapshotAtLocal } from "../../foldrun-core/src/history.ts";
 import { pgSync } from "./pg-sync.ts";
@@ -114,7 +114,7 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
       INSERT INTO organization_repo_outbox (id, tenant, project, revision, author)
       SELECT (m.data->>'id')::bigint, ${tenant}, coalesce(r.workspace, m.data->>'project'), m.key, coalesce(r.by, m.data->>'author')
       FROM marks m LEFT JOIN workspace_revisions r ON r.tenant=${tenant} AND r.id=m.key
-      WHERE r.id IS NOT NULL OR (m.key LIKE 'local:%' AND m.data->>'project' = ANY(${sql.param([...live, "@library"])}::text[]))
+      WHERE r.id IS NOT NULL OR m.key LIKE 'move-away:%' OR (m.key LIKE 'local:%' AND m.data->>'project' = ANY(${sql.param([...live, "@library"])}::text[]))
       ON CONFLICT (revision) DO NOTHING
     ) SELECT key FROM marks`);
     const scopes = new Set<string>();
@@ -126,8 +126,11 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
     const waiting = await db.execute<{ project: string }>(sql`SELECT DISTINCT project FROM repo_push_jobs WHERE tenant=${tenant}
       AND repo_id=${base.id} AND provider='foldrun' AND status IN ('queued','in_progress')`);
     const pushed = new Set(waiting.rows.map(row => row.project));
+    // A folder whose Project is gone leaves main even with a push waiting for
+    // it: that push is then superseded, as with Git on. Only a live Project's
+    // folder is kept as the push left it.
+    const gone = [...scopes].filter(project => project !== "@library" && !live.has(project) && folders.has(project));
     const touched = [...scopes].filter(project => !pushed.has(project));
-    const gone = touched.filter(project => project !== "@library" && !live.has(project) && folders.has(project));
     if (gone.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       SELECT ${tenant}, project, 'move-away:' || gen_random_uuid()::text, 'system'
       FROM unnest(${sql.param(gone)}::text[]) AS folders(project)
@@ -262,9 +265,11 @@ export async function commitNextSource() {
   const [queued] = await db.select({ tenant: outbox.tenant }).from(outbox)
     .where(waiting.length ? notInArray(outbox.tenant, waiting) : undefined).orderBy(asc(outbox.id)).limit(1);
   const behind = db.select({ tenant: platformMarks.tenant }).from(platformMarks).where(eq(platformMarks.kind, "organization-git-behind"));
-  const repo = queued ?? (await db.select({ tenant: organizationRepos.tenant }).from(organizationRepos)
-    .where(and(waiting.length ? notInArray(organizationRepos.tenant, waiting) : undefined,
-      or(eq(organizationRepos.generation, 0), inArray(organizationRepos.tenant, behind)))).limit(1))[0];
+  const pick = (when: SQL | undefined) => db.select({ tenant: organizationRepos.tenant }).from(organizationRepos)
+    .where(and(waiting.length ? notInArray(organizationRepos.tenant, waiting) : undefined, when)).limit(1).then(rows => rows[0]);
+  // An Organization still behind goes first: catch-up only queues work, and
+  // until it has, its pushes and deploys wait (pendingSource).
+  const repo = await pick(inArray(organizationRepos.tenant, behind)) ?? queued ?? await pick(eq(organizationRepos.generation, 0));
   if (!repo) return;
   const { tenant } = repo;
   await withGit(null, new AbortController().signal, async git => {

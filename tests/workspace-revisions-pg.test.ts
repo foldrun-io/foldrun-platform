@@ -189,7 +189,7 @@ if (!url) {
     });
   });
 
-  for (const scenario of ["folder removed from main", "project pushed, not yet deployed"]) test(`Git catch-up touches only what changed while it was off: ${scenario}`, async t => {
+  for (const scenario of ["folder removed from main", "project pushed, not yet deployed", "pushed project deleted while off"]) test(`Git catch-up touches only what changed while it was off: ${scenario}`, async t => {
     const prior = process.env.FOLDRUN_GIT_ENABLED;
     t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
     const { writeWorkspaceFile, workspaceDir, deleteWorkspaceAsync } = await import("../../foldrun-core/src/store.ts");
@@ -241,24 +241,48 @@ if (!url) {
     await drain();
     assert.deepEqual(await main(), { agents: "Before\n", other: "Other\n", fresh: null });
     const removed = scenario === "folder removed from main";
+    const deleted = scenario === "pushed project deleted while off";
     if (removed) await commitOnMain(other, [], false);
+    else if (deleted) await commitOnMain(other, [{ path: "AGENTS.md", content: "Pushed\n" }], true);
     else await commitOnMain(fresh, [{ path: "AGENTS.md", content: "Pushed\n" }], true);
 
     process.env.FOLDRUN_GIT_ENABLED = "false";
     writeWorkspaceFile(tenant, W, "AGENTS.md", "Edited while off");
     assert.equal((await flushRevisions()).pending, 0);
-    // The pushed Project's name is also one a removal while off names: its
-    // folder in main must still survive, its deployment being still to come.
-    if (!removed) await deleteWorkspaceAsync(tenant, fresh).catch(() => {});
+    // Deleted with its push still waiting: the folder leaves main, so that
+    // push finds it gone and is superseded, as it is with Git on.
+    if (deleted) await deleteWorkspaceAsync(tenant, other);
     assert.equal(await pendingSource(tenant), false, "with Git off nothing waits on the marks");
     process.env.FOLDRUN_GIT_ENABLED = "true";
     assert.equal(await pendingSource(tenant), true, "pushes, fetches and seeds wait until catch-up has queued the work");
     await drain();
     assert.equal(await pendingSource(tenant), false);
-    assert.deepEqual(await main(), removed
+    assert.deepEqual(await main(), removed || deleted
       ? { agents: "Edited while off\n", other: null, fresh: null }
       : { agents: "Edited while off\n", other: "Other\n", fresh: "Pushed\n" });
     if (removed) assert.ok(fs.existsSync(workspaceDir(tenant, other)), "the Project itself lives on");
+  });
+
+  test("an Organization with no repository yet keeps no catch-up marks while Git is off", async t => {
+    const prior = process.env.FOLDRUN_GIT_ENABLED;
+    t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
+    const { writeWorkspaceFile, workspaceDir, deleteWorkspaceAsync } = await import("../../foldrun-core/src/store.ts");
+    const { flushRevisions } = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { pendingSource } = await import("../src/organization-repo.ts");
+    const { db } = await import("../src/db.ts");
+    const tenant = T + "norepo" + W;
+    t.after(async () => { await db()!.query("DELETE FROM platform_marks WHERE tenant=$1", [tenant]); });
+    process.env.FOLDRUN_GIT_ENABLED = "false";
+    for (const project of [W, W + "b"]) {
+      fs.mkdirSync(workspaceDir(tenant, project), { recursive: true });
+      writeWorkspaceFile(tenant, project, "AGENTS.md", "Edited while off");
+    }
+    assert.equal((await flushRevisions()).pending, 0);
+    await deleteWorkspaceAsync(tenant, W + "b");
+    assert.equal((await db()!.query("SELECT 1 FROM platform_marks WHERE tenant=$1 AND kind='organization-git-behind'", [tenant])).rowCount, 0);
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    // Its repository, when first made, is seeded from the current files.
+    assert.equal(await pendingSource(tenant), false);
   });
 
   test("a fresh pod recovers a push receipt after later revisions land", async () => {
