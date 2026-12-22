@@ -69,11 +69,11 @@ export function needsCredits(code?: string): boolean {
     code === "extra_usage_unfunded" || code === "insufficient_credit" || code === "payment_required";
 }
 
-export async function creditErrorFor(tenant: string, name?: string, claude = false): Promise<CreditError | undefined> {
+export async function creditErrorFor(tenant: string, name?: string, claude = false, run = false): Promise<CreditError | undefined> {
   const b = billing();
   if (!b.enabled() || !b.creditError) return;
   try {
-    return await b.creditError(tenant, name, claude);
+    return await b.creditError(tenant, name, claude, run);
   } catch (err) {
     opsError("billing.credits_unreadable", err, { tenant });
     throw new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
@@ -82,10 +82,10 @@ export async function creditErrorFor(tenant: string, name?: string, claude = fal
 
 /** Read after admission has released its locks. Keep the original code
  *  for older API pins and internal callers (owner, 16 Dec 2026). */
-export async function creditFailure(tenant: string, err: unknown, name?: string): Promise<never> {
+export async function creditFailure(tenant: string, err: unknown, name?: string, run = false): Promise<never> {
   const e = err as { status?: number; code?: string };
   if (err instanceof Error && e.status === 402 && needsCredits(e.code)) {
-    Object.assign(err, { creditError: await creditErrorFor(tenant, name) });
+    Object.assign(err, { creditError: await creditErrorFor(tenant, name, false, run) });
   }
   throw err;
 }
