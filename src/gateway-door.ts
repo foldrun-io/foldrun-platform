@@ -3962,7 +3962,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (betas.length) headers["anthropic-beta"] = betas.join(",");
       else delete headers["anthropic-beta"];
     }
-    opsLog(from === "api" && (status === 401 || status === 403) ? "error" : "warn", "gateway.claude_route_moved", { from, to: got.took, status, tenant: who.tenant, key: who.keyId });
+    opsLog(from === "api" && (status === 400 || status === 401 || status === 403) ? "error" : "warn", "gateway.claude_route_moved", { from, to: got.took, status, tenant: who.tenant, key: who.keyId });
     quiet();
     return true;
   };
@@ -4150,7 +4150,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // rate limit, an overload, a key revoked): the next route in the order
     // carries the call; nothing was billed. With none left, the provider's
     // answer goes back as it came.
-    if (onApi && reply && API_MOVES.has(reply.status) && !isGone() && !res.destroyed && (await moveClaudeRoute(reply.status))) {
+    if (onApi && reply && (API_MOVES.has(reply.status) || (reply.status === 400 && (await apiAccountStopped(reply)))) && !isGone() && !res.destroyed && (await moveClaudeRoute(reply.status))) {
       await reply.body?.cancel().catch(() => {});
       tries--;
       continue;
@@ -4759,6 +4759,13 @@ async function loadExtras(tenant: string, ids: string[]): Promise<(string | null
 const LOGIN_REFUSED = new Set([401, 403, 429]);
 /** What the platform's API key answers that another route may not: refused, limited, busy. */
 const API_MOVES = new Set([401, 403, 429, 500, 502, 503, 504, 529]);
+/** The platform's Anthropic account itself stopped (a 400, not the request's
+ *  fault): its credit ran out, or the workspace's spend limit was reached. */
+const API_ACCOUNT_STOPPED = /credit balance is too low|reached your specified API usage limits/i;
+async function apiAccountStopped(reply: Response): Promise<boolean> {
+  const text = await reply.clone().text().catch(() => "");
+  return API_ACCOUNT_STOPPED.test(text.slice(0, 4096));
+}
 
 /** Did Anthropic refuse the LOGIN itself (its token revoked, its account
  *  disabled, suspended or banned), not this request? A 401 always is. A 403

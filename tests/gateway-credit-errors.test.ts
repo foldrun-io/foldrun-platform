@@ -1133,12 +1133,12 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
 }
 
 // The platform's Anthropic API key as a paid route, in the operator's order (22 Dec 2026).
-for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "pool banned to api", "no key", "no offer", "org off", "unset"] as const) {
+for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "api out of credit to pool", "api bad request", "pool banned to api", "no key", "no offer", "org off", "unset"] as const) {
   test(`claude route order — ${scenario}`, async t => {
     const settings = await import("../src/settings.ts");
     const old = settings.readSettingsFile();
     const at = new Date().toISOString();
-    const order = scenario === "api limited to pool" ? "api,pool" : scenario === "pool banned to api" ? "pool,api" : "api,bedrock,pool";
+    const order = scenario === "api limited to pool" || scenario === "api out of credit to pool" || scenario === "api bad request" ? "api,pool" : scenario === "pool banned to api" ? "pool,api" : "api,bedrock,pool";
     if (!settings.settingDef("models.wallet_bedrock")) settings.registerSettings([{ key: "models.wallet_bedrock", env: "FOLDRUN_WALLET_BEDROCK", type: "boolean", default: true, group: "billing", label: "w", help: "w", owner: true, consoleOnly: true }]);
     settings.writeSettingsFile([
       { key: "models.wallet_bedrock", value: true, version: 1, updatedAt: at, updatedBy: "owner" },
@@ -1193,6 +1193,9 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "po
         assert.doesNotMatch(JSON.stringify(body.system ?? ""), /Claude Code/, "the API key is not sent as Claude Code");
         if (scenario === "api busy to bedrock") return new Response("", { status: 529 });
         if (scenario === "api limited to pool") return Response.json({ type: "error", error: { type: "rate_limit_error", message: "limit" } }, { status: 429 });
+        if (scenario === "api out of credit to pool") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }, { status: 400 });
+        // The request's own fault: the same request fails on every route, so it is answered as it came.
+        if (scenario === "api bad request") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "max_tokens: too large" } }, { status: 400 });
       } else {
         attempts.push("pool");
         assert.equal(h.get("authorization"), "Bearer pool-token");
@@ -1205,6 +1208,7 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "po
     const rows = await modelRows();
     const expected = {
       "api": ["api"], "api busy to bedrock": ["api", "bedrock"], "api limited to pool": ["api", "pool"],
+      "api out of credit to pool": ["api", "pool"], "api bad request": ["api"],
       "pool banned to api": ["pool", "api"], "no key": ["bedrock"], "no offer": ["api"],
       // As before: Anthropic via gateway tries the pool first.
       "org off": ["pool"], "unset": ["pool"],
@@ -1213,6 +1217,12 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "po
     assert.equal(rows.length, 1);
     assert.equal(!!rows[0].covered, false);
     assert.notEqual(rows[0].status, "open");
+    if (scenario === "api bad request") {
+      assert.equal(r.status, 400);
+      assert.match(JSON.stringify(r.body), /max_tokens: too large/);
+      assert.equal(rows[0].costUsd, 0);
+      return;
+    }
     if (scenario === "api busy to bedrock" || scenario === "no key") return;
     assert.equal(r.status, 200, JSON.stringify(r.body));
     // Offered: the Bedrock sell price (7); no offer: the list price (1).
