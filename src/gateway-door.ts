@@ -2983,7 +2983,6 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   if (fromPersonsClaudeCode(req.headers["user-agent"]) && !opts.fromLease && !opts.customer && !who.requireCustomer && !opts.batch) {
     runners.person = true;
     runners.lowCredits = async () => (await billing().lowCreditsNotice?.(who.tenant, who.wide === true)) ?? null;
-    runners.lowCreditsUnsaid = async () => { await billing().lowCreditsUnsaid?.(who.tenant); };
   }
   // model_debate and code_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
@@ -5340,7 +5339,7 @@ export function fromClaudeCode(userAgent: string | string[] | undefined): boolea
  *  else, so an entry point not known here is no person. */
 export function fromPersonsClaudeCode(userAgent: string | string[] | undefined): boolean {
   const ua = Array.isArray(userAgent) ? userAgent[0] : userAgent;
-  return fromClaudeCode(ua) && /^\S+ \([a-z]+, (cli|claude-vscode|claude-desktop)[,)]/i.test(ua!.trim()) && !/\bworkload\//i.test(ua!);
+  return fromClaudeCode(ua) && /^\S+ \([a-z]+, (cli|claude-vscode|claude-desktop)[,)]/i.test(ua!.trim()) && !/\bworkload\/|, cli,.*\bagent-sdk\//i.test(ua!);
 }
 
 /** A Messages body whose system prompt opens with Claude Code's identity

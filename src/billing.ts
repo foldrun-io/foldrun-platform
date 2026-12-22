@@ -549,15 +549,16 @@ export type CreditError = {
   top_up_url: string;
 };
 
+/** `unsaid`: the line did not reach the person, so its day is free again. */
+export interface LowCreditsNotice { text: string; unsaid(): Promise<void> }
+
 export interface Billing {
   creditError?(tenant: string, name?: string, claude?: boolean, /** `name` is a run's own (a flow's), so never read as a tool's. */ run?: boolean): Promise<CreditError>;
   /** One sentence for a person whose credits are running low, or null. Asked
    *  after a platform tool ran; it answers at most once a day per
    *  organization, so asking claims the day (owner, 22 Dec 2026). `amount`
    *  false: a key that may not read the balance gets no figure. */
-  lowCreditsNotice?(tenant: string, amount: boolean): Promise<string | null>;
-  /** The line was not delivered: the day is free again. */
-  lowCreditsUnsaid?(tenant: string): Promise<void>;
+  lowCreditsNotice?(tenant: string, amount: boolean): Promise<LowCreditsNotice | null>;
   /** True when this install charges for runs (FOLDRUN_BILLING=1). */
   enabled(): boolean;
 

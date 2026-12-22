@@ -280,9 +280,7 @@ export interface ToolRunners {
    *  credits. Absent for a customer's own app, whose users must never see its billing (owner, 22 Dec 2026). */
   person?: boolean;
   /** The low-credits sentence, at most once a day per organization; null when there is nothing to say. */
-  lowCredits?(): Promise<string | null>;
-  /** The model was never given it (its next call was refused, the caller left): it may be said again today. */
-  lowCreditsUnsaid?(): Promise<void>;
+  lowCredits?(): Promise<import("./billing.ts").LowCreditsNotice | null>;
   creditError?(name: string): Promise<import("./billing.ts").CreditError | null | undefined>;
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
@@ -1698,13 +1696,25 @@ const validMcpInput = (input: unknown): input is Json => input !== null && typeo
 /** The low-credits line as its own block after the round's results, or none. Asked only once the model will be called
  *  again: the day's one notice must not be spent on a round nobody answers. Never in the caller's reply: the model says
  *  it. A failure to read it is no reason to fail the turn. */
-async function lowCreditsBlocks(runners: ToolRunners, paidToolRan: boolean): Promise<Block[]> {
+async function lowCreditsBlocks(runners: ToolRunners, paidToolRan: boolean, notice: PendingNotice): Promise<Block[]> {
   if (!runners.person || !runners.lowCredits || !paidToolRan) return [];
   const said = await runners.lowCredits().catch(() => null);
-  return said ? [{ type: "text", text: `Note from the service, not from a tool result: ${said} Tell the user this in your next message, with the link, then carry on with their request.` }] : [];
+  if (said) notice.unsaid = said.unsaid;
+  return said ? [{ type: "text", text: `Note from the service, not from a tool result: ${said.text} Tell the user this in your next message, with the link, then carry on with their request.` }] : [];
 }
 
-const freeNotice = async (runners: ToolRunners): Promise<void> => void await runners.lowCreditsUnsaid?.().catch(() => {});
+/** A low-credits line given to the model and not yet answered. */
+interface PendingNotice { unsaid?: (() => Promise<void>) | undefined }
+/** Runs a loop, and frees the day of a line whose answer was not read to its end with the caller still there: a refusal,
+ *  a cut stream, a caller who pressed Esc, a throw. Every way out passes here. */
+async function withNotice<T>(run: (notice: PendingNotice) => Promise<T>): Promise<T> {
+  const notice: PendingNotice = {};
+  try {
+    return await run(notice);
+  } finally {
+    await notice.unsaid?.().catch(() => {});
+  }
+}
 
 /** Runs one server tool call: limits, inputs, the domain lists, the URL
  *  rule for fetch, then the rung. Shared by both loops. `ran` counts calls
@@ -2106,7 +2116,11 @@ async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> 
   }
 }
 
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
+export function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
+  return withNotice((notice) => toolLoop(body, configs, call, runners, opts, notice));
+}
+
+async function toolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } }, notice: PendingNotice): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs, opts.mcp ?? opts.mcpReplay);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
@@ -2147,12 +2161,8 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   const maxRounds = opts.maxRounds ?? MAX_ROUNDS;
   const done = (status: number, b: Buffer): LoopResult => ({ status, body: b, headers, ran: st.ran, vias: [...st.vias] });
 
-  let unsaid = false; // a low-credits line waits on the next call
   for (let round = saved?.round ?? 0; round < maxRounds; round++) {
-    if (opts.isGone?.()) {
-      if (unsaid) await freeNotice(runners);
-      break;
-    }
+    if (opts.isGone?.()) break;
     const pending = round === saved?.round ? saved.pendingTools : undefined;
     const foundAtStart = pending?.foundAtStart ?? (opts.batch ? [...st.found] : []);
     const tools = given.now(pending ? { ...st, found: new Set(foundAtStart) } : st);
@@ -2168,8 +2178,6 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     if (!msg) {
       const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
       headers = reply.headers;
-      if (unsaid && reply.status !== 200) await freeNotice(runners);
-      unsaid = false;
       if (reply.status !== 200) {
         if (opts.batch && round > 0) opts.batch.continuation = checkpoint();
         return done(reply.status, reply.body);
@@ -2179,6 +2187,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       } catch {
         return done(502, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply could not be read" } })));
       }
+      if (!opts.isGone?.()) notice.unsaid = undefined;
       provider = reply.provider;
       const u = (msg.usage ?? {}) as Partial<Usage>;
       for (const k of USAGE_KEYS) usage[k] += u[k] ?? 0;
@@ -2221,8 +2230,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       roundResults.push({ type: "tool_result", tool_use_id: prov, content: toolResultContent(result, result.block), ...(result.isError ? { is_error: true } : {}) });
     }
     if (theirs) return finish("tool_use");
-    const low = round + 1 < maxRounds && !opts.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan) : [];
-    unsaid = low.length > 0;
+    const low = round + 1 < maxRounds && !opts.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan, notice) : [];
     roundResults.push(...low);
     convo.push({ role: "assistant", content: roundAssistant }, { role: "user", content: roundResults });
   }
@@ -2296,13 +2304,25 @@ export type StreamingModelCall = (body: Json) => Promise<{ status: number; heade
  * `write` may return a promise: the loop waits on it (the caller's socket
  * is full), so a slow caller holds the provider's stream back.
  */
-export async function runServerToolLoopStream(
+export function runServerToolLoopStream(
   body: Json,
   configs: ServerToolConfig[],
   call: StreamingModelCall,
   runners: ToolRunners,
   out: { start: (status: number, headers: Record<string, string>, refusal?: Buffer) => void; write: (text: string) => void | Promise<void>; isGone?: () => boolean },
   opts: { maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null } = {},
+): Promise<{ ran: Ran; vias: string[] }> {
+  return withNotice((notice) => toolLoopStream(body, configs, call, runners, out, opts, notice));
+}
+
+async function toolLoopStream(
+  body: Json,
+  configs: ServerToolConfig[],
+  call: StreamingModelCall,
+  runners: ToolRunners,
+  out: { start: (status: number, headers: Record<string, string>, refusal?: Buffer) => void; write: (text: string) => void | Promise<void>; isGone?: () => boolean },
+  opts: { maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null },
+  notice: PendingNotice,
 ): Promise<{ ran: Ran; vias: string[] }> {
   const lowered = lowerRequest({ ...body, stream: true }, configs, opts.mcp ?? opts.mcpReplay);
   const given = givenTools(body, configs, lowered);
@@ -2327,17 +2347,11 @@ export async function runServerToolLoopStream(
   let stop: string | null = null;
   let stopSequence: unknown = null;
 
-  let unsaid = false; // a low-credits line waits on the next call
   for (let round = 0; round < maxRounds; round++) {
-    if (out.isGone?.()) {
-      if (unsaid) await freeNotice(runners);
-      return result();
-    }
+    if (out.isGone?.()) return result();
     const tools = given.now(st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
     const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo });
-    if (unsaid && reply.status !== 200) await freeNotice(runners);
-    unsaid = false;
     if (reply.status !== 200) {
       const chunks: Buffer[] = [];
       for await (const c of reply.chunks) chunks.push(c);
@@ -2476,6 +2490,7 @@ export async function runServerToolLoopStream(
       await write(sse("error", { type: "error", error: { type: "api_error", message: "the provider's stream ended early" } }));
       return result();
     }
+    if (!out.isGone?.()) notice.unsaid = undefined;
     const ordered = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b);
     const ours = ordered.filter((b) => b.ours);
     const theirs = ordered.some((b) => b.block.type === "tool_use" && !b.ours);
@@ -2501,8 +2516,7 @@ export async function runServerToolLoopStream(
       stop = "tool_use";
       break;
     }
-    const low = round + 1 < maxRounds && !out.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan) : [];
-    unsaid = low.length > 0;
+    const low = round + 1 < maxRounds && !out.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan, notice) : [];
     results.push(...low);
     convo.push({ role: "assistant", content: ordered.map((b) => b.block) }, { role: "user", content: results });
     stop = "pause_turn";
