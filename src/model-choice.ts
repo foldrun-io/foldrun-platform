@@ -803,7 +803,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const [covers, apiCovers] = await Promise.all([coverOf("steps"), coverOf("api")]);
   // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
   // never covered, whatever the plan. Read once, only when one is listed.
-  const anyWalletOnly = hosted && (cloudRule || platformCatalogue || prices.some((p) => walletOnlyProvider(p.provider)));
+  const anyWalletOnly = hosted && (cloudRule || platformCatalogue || (poolFirst && !managed) || prices.some((p) => walletOnlyProvider(p.provider)));
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
   const unfunded = !(typeof topped === "number" && topped > 0);
@@ -848,6 +848,10 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     const walletReady = !managed || supply === "login-pool" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
+    // A pool-first organization outside the managed rule (the lever's) pays
+    // its API Claude from the wallet as a managed one does: an empty wallet
+    // lists it with the top-up reason, never as callable (independent review).
+    const apiBlocked = blocked || (poolFirst && !managed && p.provider === "anthropic" && !apiCovers[i] && unfunded && walletReady);
     const operatorPaid = platformCatalogue && p.provider !== "anthropic";
     const stepTopUps = wo || cloudRule || operatorPaid;
     const stepBlocked = ((wo || operatorPaid) && unfunded) || cloudUnfunded;
@@ -876,7 +880,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       // also reads as the model's for the person's own /v1/messages calls,
       // which the plan may still pay (koder's /model list; Codex).
       ...(walletReady && stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
-      api: { available: (managed && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !blocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
+      api: { available: (managed && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !apiBlocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(apiBlocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};

@@ -91,3 +91,11 @@ test("a pool-first organization with the platform-key lever lists its Claude on 
   assert.equal(row.api.available, true);
 });
 
+test("a lever organization's empty wallet lists its Claude as needing a top-up, not as callable", async t => {
+  t.mock.method(billing(), "toppedUpUsd", async () => 0);
+  assert.deepEqual(await apiCatalogueModels("lever"), []);
+  const [row] = (await foldrunModelsView("lever")).catalog;
+  assert.equal(row.api.available, false);
+  assert.ok(row.api.reason, "says why");
+});
+
