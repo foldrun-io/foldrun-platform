@@ -432,6 +432,15 @@ export function keptOutcome(spec: RuntimeSpec, log: string[], kept: string[]): {
   return { log: [...log, ...kept], error: kept.find((l) => l.includes("not kept")) ?? "the built environment could not be stored" };
 }
 
+/** How one warm ended, for the ops log. A warm the organization's balance
+ *  or billing refused ("not warmed: …") is not a fault: it was logged as an
+ *  error on every deploy for test organizations with no credits (dev,
+ *  22 Dec 2026). The runtime page still shows the refusal in its words. */
+export function warmOutcome(error: string | null): "ready" | "refused" | "failed" {
+  if (!error) return "ready";
+  return error.startsWith("not warmed:") ? "refused" : "failed";
+}
+
 async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap?: number): Promise<{ log: string[]; error: string | null }> {
   // Warming is best effort. Retry later when billing cannot be read.
   const ent = (await entitlementOf(tenant)).kind;
@@ -653,7 +662,8 @@ export function warmWorkspace(tenant: string, workspace: string): void {
         });
         // An install that failed says so in its own words to the account
         // (the workspace's runtime page); here, which and whether.
-        opsLog(r.error ? "error" : "info", "runtime_warm.layer", { tenant, workspace, fingerprint: entry.fingerprint, outcome: r.error ? "failed" : "ready" });
+        const outcome = warmOutcome(r.error);
+        opsLog(outcome === "failed" ? "error" : "info", "runtime_warm.layer", { tenant, workspace, fingerprint: entry.fingerprint, outcome });
       } catch (err) {
         writeWarmStatus(tenant, entry.fingerprint, {
           ...base,
