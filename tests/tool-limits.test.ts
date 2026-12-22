@@ -346,3 +346,18 @@ test("callers that leave while every slot stays busy are not kept in the queue",
   g.releaseAll();
   await running;
 });
+
+test("file_generate is held to the same caps as file_extract: past the wait it answers too_many_requests without running", async () => {
+  const g = gated();
+  let calls = 0;
+  const r: ToolRunners = { ...g.r, generate: async () => { calls++; return { file_id: "f", name: "a.txt", usd: 0 }; } };
+  const c = withToolLimits("acme", r, { limits: L({ perAccount: 1, waitMs: 30 }) });
+  const first = c.search({ query: "q" }, {});
+  const second = await c.generate!({ format: "txt" }, {});
+  assert.equal((second as { error?: string }).error, "too_many_requests");
+  assert.equal(calls, 0);
+  g.releaseAll();
+  await first;
+  assert.deepEqual(await c.generate!({ format: "txt" }, {}), { file_id: "f", name: "a.txt", usd: 0 });
+  assert.deepEqual(toolLimitsNow(), { total: 0, waiting: 0, accounts: {} });
+});
