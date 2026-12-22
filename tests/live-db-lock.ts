@@ -88,8 +88,13 @@ function alive(pid: number): boolean {
 export function takeTurnsOnLiveDb(url: string | undefined): void {
   if (!url) return;
   let release = () => {};
+  // No hook timeout on the wait: the files queued ahead of this one may take
+  // longer than --test-timeout (180 s) between them — with foldrun-admin laid
+  // over, there are enough live-DB files that later ones timed out in this
+  // hook, some right after taking the lock, and left holding it (22 Dec 2026).
+  // The wait is bounded by STALE_MS instead.
   before(async () => {
     release = await holdLiveDb(url);
-  });
+  }, { timeout: Infinity });
   after(() => release());
 }
