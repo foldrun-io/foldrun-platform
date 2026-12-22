@@ -96,7 +96,7 @@ const recoveryFile = () => path.join(dataRoot(), ".schedule-recovery.json");
 function readScheduleFile(): ScheduleState {
   for (const file of [scheduleFile(), recoveryFile()]) {
     let raw: string;
-    try { raw = fs.readFileSync(file, "utf8"); }
+    try { raw = fs.readFileSync(/*turbopackIgnore: true*/ file, "utf8"); }
     catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw err;

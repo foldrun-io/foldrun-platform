@@ -356,7 +356,7 @@ function localRange(tenant: string, workspace: string, rel: string, offset: numb
   try {
     // A listed path can be renamed while this turn is open. Check each
     // component's live spelling even on a case-insensitive volume.
-    const target = path.join(root, file);
+    const target = path.join(/*turbopackIgnore: true*/ root, file);
     let abs = root;
     for (const name of file.split("/")) {
       if (!fs.readdirSync(abs).includes(name)) return null;

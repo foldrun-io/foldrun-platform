@@ -704,9 +704,9 @@ async function projectsOf(tenant: string): Promise<string[]> {
   // Both trees, when an account has the old one beside the new (a project
   // there is still served from it: Codex s1b d7 #1).
   for (const tree of ["workspaces", "projects"]) {
-    const dir = path.join(root, tree);
-    if (!fs.existsSync(dir)) continue;
-    for (const d of fs.readdirSync(dir, { withFileTypes: true })) if (d.isDirectory() && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(d.name)) names.add(d.name);
+    const dir = path.join(/*turbopackIgnore: true*/ root, tree);
+    if (!fs.existsSync(/*turbopackIgnore: true*/ dir)) continue;
+    for (const d of fs.readdirSync(/*turbopackIgnore: true*/ dir, { withFileTypes: true })) if (d.isDirectory() && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(d.name)) names.add(d.name);
   }
   const r = await ormRequired().execute(sql`
     SELECT workspace FROM workspace_heads WHERE tenant = ${tenant} AND scope = 'workspace'
