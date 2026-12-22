@@ -23,6 +23,7 @@ import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
 import { migrate, databaseEnabled, assertDirectUrlForPooler, assertDatabaseTlsVerified, db, transientReason } from "./db.ts";
 import { loadTenantKeys, ensureTenantKey, rewrapTenantKeys, rootKeyProvider, startTenantKeyRefresh } from "./tenant-keys.ts";
+import { organizationRepo } from "./organization-repo.ts";
 import { rewrapTenantSecrets, sealVaultBindings, vaultWritesBound } from "../../foldrun-core/src/secrets.ts";
 import { listTenants, accountDir } from "../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
@@ -521,6 +522,10 @@ async function prepareOnce(): Promise<void> {
       }
       for (const tenant of listTenants()) {
         if (await ensureTenantKey(tenant)) opsLog("info", "keys.minted", { tenant });
+        // Every Organization has its repository (owner, 22 Dec 2026): signup
+        // makes it, and this makes it for one made before. Its main is seeded
+        // from the files the first time built-in Git runs for it.
+        if (databaseEnabled()) await organizationRepo(tenant).catch((err) => opsError("organization_repo.ensure_failed", err, { tenant }, "warn"));
         const { moved, unreadable } = rewrapTenantSecrets(tenant);
         if (moved) opsLog("info", "keys.secrets_moved", { tenant, count: moved });
         if (unreadable.length) opsLog("error", "keys.secrets_unreadable", { tenant, count: unreadable.length, outcome: "left_alone" });
