@@ -325,6 +325,15 @@ const RUN_UPSERT = `WITH up AS (
            summary = EXCLUDED.summary, record = EXCLUDED.record, updated_at = clock_timestamp()
          RETURNING tenant, workspace, run_id)
        SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`;
+// The run driver's fenced write (core writeRun's unlessEnded): the same
+// upsert, but a stored run that has ended is left as it is — no row comes
+// back, nothing is announced. The check is the update's own WHERE, so no
+// write can end the run between the check and this one.
+const RUN_UPSERT_UNLESS_ENDED = RUN_UPSERT.replace(
+  "updated_at = clock_timestamp()\n         RETURNING",
+  "updated_at = clock_timestamp()\n         WHERE run_records.status NOT IN ('completed', 'failed')\n         RETURNING",
+);
+if (RUN_UPSERT_UNLESS_ENDED === RUN_UPSERT) throw new Error("records-pg: the fenced run upsert was not built");
 const runValues = (tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean) => [
   tenant, workspace, run.id, run.flow ?? null, run.status, live, run.startedAt, run.finishedAt ?? null, JSON.stringify(summary), JSON.stringify(run),
 ];
@@ -538,6 +547,9 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
     },
     runPut(tenant, workspace, run, summary, live) {
       one(RUN_UPSERT, runValues(tenant, workspace, run, summary, live));
+    },
+    runPutUnlessEnded(tenant, workspace, run, summary, live) {
+      return one(RUN_UPSERT_UNLESS_ENDED, runValues(tenant, workspace, run, summary, live)).rows.length === 1;
     },
     runGet(tenant, workspace, id) {
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
