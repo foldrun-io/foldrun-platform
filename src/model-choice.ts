@@ -18,7 +18,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, listedPrice, offeredProviders, priceProblem } from "./model-gateway.ts";
@@ -844,14 +844,19 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     const aliases = names.filter(name => !prices.some(p => p.provider === provider && p.model === name));
     if (aliases.length) aliasesById.set(id, [...new Set(aliases)]);
   }
+  // The platform's Anthropic API key in this organization's route order
+  // (models.claude_route): what the door admits a wallet Claude call on.
+  const routeOrder = hosted && walletBedrockEnabled() && nonPoolCredentialSet("anthropic") ? claudeRouteOrder(tenant) : null;
+  const apiRoute = !routeOrder?.includes("api") ? undefined
+    : !routeOrder.includes("pool") || routeOrder.indexOf("api") < routeOrder.indexOf("pool") ? "first" as const : "after" as const;
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const offer = bedrockOffer(p.provider, p.model);
     const supply = walletSupplyFor(tenant, p.provider, offer, () => {
       const price = listedPrice("anthropic", p.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS.anthropic, price) === null;
-    });
-    const walletReady = !managed || supply === "login-pool" || (!!offer && bedrockInvokeEnabled());
+    }, p.provider === "anthropic" ? apiRoute : undefined);
+    const walletReady = !managed || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
     // A pool-first organization outside the managed rule (the lever's) pays
@@ -870,7 +875,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       ...(offer && (p.provider === "bedrock" || walletBedrockEnabled()) ? {
         walletSupply: supply,
         capabilities: offer.approval.capabilities ?? [], maxOutputTokens: offer.price.maxOutputTokens,
-      } : (managed || poolFirst) && supply === "login-pool" ? { walletSupply: supply } : {}),
+      } : (managed || poolFirst || supply === "api") && (supply === "login-pool" || supply === "api") ? { walletSupply: supply } : {}),
       model: p.model,
       ...(aliases ? { aliases } : {}),
       inputPerMTok: p.inputPerMTok,

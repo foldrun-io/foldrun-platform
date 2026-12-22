@@ -1132,6 +1132,138 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
   });
 }
 
+// The platform's Anthropic API key as a paid route, in the operator's order (22 Dec 2026).
+for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "api out of credit to pool", "api bad request", "pool banned to api", "pool busy to api", "api revoked alone", "api out of credit alone", "no key", "no offer", "org off", "unset"] as const) {
+  test(`claude route order — ${scenario}`, async t => {
+    const settings = await import("../src/settings.ts");
+    const old = settings.readSettingsFile();
+    const at = new Date().toISOString();
+    const order = scenario === "api limited to pool" || scenario === "api out of credit to pool" || scenario === "api bad request" ? "api,pool" : scenario === "pool banned to api" || scenario === "pool busy to api" ? "pool,api" : scenario === "api revoked alone" || scenario === "api out of credit alone" ? "api" : "api,bedrock,pool";
+    if (!settings.settingDef("models.wallet_bedrock")) settings.registerSettings([{ key: "models.wallet_bedrock", env: "FOLDRUN_WALLET_BEDROCK", type: "boolean", default: true, group: "billing", label: "w", help: "w", owner: true, consoleOnly: true }]);
+    settings.writeSettingsFile([
+      { key: "models.wallet_bedrock", value: true, version: 1, updatedAt: at, updatedBy: "owner" },
+      ...(scenario === "unset" ? [] : [{ key: "models.claude_route", value: order, version: 1, updatedAt: at, updatedBy: "owner" }]),
+      ...(scenario === "org off" ? [{ key: "models.claude_route_orgs", value: "acme=; other=api", version: 1, updatedAt: at, updatedBy: "owner" }] : []),
+    ]);
+    await settings.loadSettings();
+    t.after(async () => { settings.writeSettingsFile(old); await settings.loadSettings(); });
+    await switchGateway(t);
+    setup(t, {
+      host: p => p === "bedrock" ? "bedrock-runtime.us-east-2.amazonaws.com" : "api.anthropic.com",
+      key: p => p === "anthropic" && scenario !== "no key" ? "sk-api-key" : null,
+      planCover: async () => ({ kind: "wallet", creditUsed: true }),
+      extraUsage: async () => null, extraUsageRoom: async () => null,
+    });
+    const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
+    const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
+    const id = "anthropic.claude-x-v1:0", target = "us." + id;
+    const offered = scenario !== "no offer";
+    const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+    setBedrockSnapshotForTest({ synced: "today", models: [{
+      id, arn: "arn", name: message.model, provider: "Anthropic", lifecycle: "ACTIVE", streaming: true,
+      inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+      targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+    }] }, { key: "models.bedrock", version: 7, value: JSON.stringify(offered ? { [id]: { model: message.model, target, enabled: true, verified: true,
+      destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } } : {}), updatedBy: "owner", updatedAt: "today" });
+    setBedrockCredentialsForTests(async () => ({ accessKeyId: "ROLE", secretAccessKey: "test", expiresAt: Date.now() + 3600000 }));
+    t.after(() => { setBedrockSnapshotForTest(); setBedrockCredentialsForTests(undefined); });
+    const attempts: string[] = [];
+    let picks = 0;
+    door.setGatewayLoginPoolForTests(() => ({
+      async pick() { assert.fail("legacy pick"); },
+      async acquire(_who, route) {
+        assert.equal(route.payer, "wallet");
+        // One login: once refused, the pool has none left.
+        return picks++ ? { refuse: { status: 503, supply: true, message: "busy" } } : { login: "one", token: "pool-token" };
+      },
+      async record() {}, shareOf: async () => null,
+    }));
+    t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("bedrock-runtime")) {
+        attempts.push("bedrock");
+        return new Response(converseFrame({ messageStart: { role: "assistant" } }), { headers: { "content-type": "application/vnd.amazon.eventstream" } });
+      }
+      const h = new Headers(init.headers);
+      const body = JSON.parse(String(init.body));
+      if (h.get("x-api-key")) {
+        attempts.push("api");
+        assert.equal(h.get("x-api-key"), "sk-api-key");
+        assert.equal(h.has("authorization"), false);
+        assert.doesNotMatch(h.get("anthropic-beta") ?? "", /oauth/);
+        assert.doesNotMatch(JSON.stringify(body.system ?? ""), /Claude Code/, "the API key is not sent as Claude Code");
+        if (scenario === "api busy to bedrock") return new Response("", { status: 529 });
+        if (scenario === "api limited to pool") return Response.json({ type: "error", error: { type: "rate_limit_error", message: "limit" } }, { status: 429 });
+        if (scenario === "api revoked alone") return Response.json({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }, { status: 401 });
+        if (scenario === "api out of credit to pool" || scenario === "api out of credit alone") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }, { status: 400 });
+        // The request's own fault: the same request fails on every route, so it is answered as it came.
+        if (scenario === "api bad request") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "max_tokens: too large" } }, { status: 400 });
+      } else {
+        attempts.push("pool");
+        assert.equal(h.get("authorization"), "Bearer pool-token");
+        assert.match(h.get("anthropic-beta") ?? "", /oauth/);
+        if (scenario === "pool banned to api") return Response.json({ type: "error", error: { type: "authentication_error", message: "revoked" } }, { status: 401 });
+        if (scenario === "pool busy to api") return new Response("", { status: 529 });
+      }
+      return Response.json({ type: "message", usage: { input_tokens: 10, output_tokens: 5 } });
+    });
+    const r = await request("/v1/messages", message);
+    const rows = await modelRows();
+    const expected = {
+      "api": ["api"], "api busy to bedrock": ["api", "bedrock"], "api limited to pool": ["api", "pool"],
+      "api out of credit to pool": ["api", "pool"], "api bad request": ["api"],
+      "pool banned to api": ["pool", "api"], "pool busy to api": ["pool", "api"],
+      "api revoked alone": ["api"], "api out of credit alone": ["api"], "no key": ["bedrock"], "no offer": ["api"],
+      // As before: Anthropic via gateway tries the pool first.
+      "org off": ["pool"], "unset": ["pool"],
+    }[scenario];
+    assert.deepEqual(attempts, expected, JSON.stringify(r.body));
+    assert.equal(rows.length, 1);
+    assert.equal(!!rows[0].covered, false);
+    assert.notEqual(rows[0].status, "open");
+    if (scenario === "api bad request") {
+      assert.equal(r.status, 400);
+      assert.match(JSON.stringify(r.body), /max_tokens: too large/);
+      assert.equal(rows[0].costUsd, 0);
+      return;
+    }
+    if (scenario === "api revoked alone" || scenario === "api out of credit alone") {
+      // foldrun's own key or account, never the caller's: busy, not Anthropic's words.
+      assert.equal(r.status, 503, JSON.stringify(r.body));
+      assert.equal(r.body.error.code, "supply_busy");
+      assert.doesNotMatch(JSON.stringify(r.body), /x-api-key|credit balance|authentication_error/);
+      assert.equal(rows[0].costUsd, 0);
+      return;
+    }
+    if (scenario === "api busy to bedrock" || scenario === "no key") return;
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    // Offered: the Bedrock sell price (7); no offer: the list price (1).
+    assert.equal(rows[0].priceVersion, offered ? 7 : 1);
+    assert.ok(rows[0].costUsd > 0);
+  });
+}
+
+test("claude route settings refuse unknown routes, repeats and bad organization lines", async () => {
+  const settings = await import("../src/settings.ts");
+  assert.equal(settings.claudeRouteError(""), null);
+  assert.equal(settings.claudeRouteError("api,bedrock,pool"), null);
+  assert.match(settings.claudeRouteError("api,openai")!, /not api, bedrock or pool/);
+  assert.match(settings.claudeRouteError("api,api")!, /twice/);
+  assert.equal(settings.claudeRouteOrgsError("acme=api,pool; other=; third=bedrock"), null);
+  assert.match(settings.claudeRouteOrgsError("acme")!, /organization=route/);
+  assert.match(settings.claudeRouteOrgsError("acme=api;acme=pool")!, /twice/);
+  assert.match(settings.claudeRouteOrgsError("Acme Co=api")!, /organization=route/);
+});
+
+test("funded route: the API key is allowed only on a wallet route that admitted it", async () => {
+  const { fundedRoute, assertFundedRoute } = await import("../src/funded-route.ts");
+  const api = fundedRoute(false, "m", "r", false, true);
+  assert.doesNotThrow(() => assertFundedRoute(api, "api", false));
+  assert.throws(() => assertFundedRoute(api, "api", true), /Invalid funded route/, "never with a login's credential");
+  assert.throws(() => assertFundedRoute(fundedRoute(false, "m", "r", true), "api", false), /Invalid funded route/);
+  assert.throws(() => assertFundedRoute(fundedRoute(true, "m", "r", false, true), "api", false), /Invalid funded route/, "a subscription call never");
+  assert.deepEqual(fundedRoute(false, "m", "r"), { payer: "wallet", supply: "bedrock", model: "m", reservationId: "r" }, "off: the route is as it was");
+});
+
 test("managed catalogue and estimated count need no provider key or login", async t => {
   await enableWalletBedrock(t);
   setup(t, { key: () => null });
