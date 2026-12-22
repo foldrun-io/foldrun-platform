@@ -38,7 +38,7 @@ import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCr
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1638,7 +1638,10 @@ async function admit(
   const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
   const poolFirst = claudePoolFirst(who.tenant, provider);
-  const missingWalletSupply = managed && !offer && !poolFirst;
+  // The platform's Anthropic API key as a paid route (models.claude_route,
+  // 22 Dec 2026): only where the order names it and the key is here.
+  const apiRoute = routing && provider === "anthropic" && (claudeRouteOrder(who.tenant)?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
+  const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
@@ -1859,5 +1862,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst) } : {}) };
+  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute) } : {}) };
 }
