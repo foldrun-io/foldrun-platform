@@ -400,13 +400,22 @@ export function killRunPods(runId: string, scope?: { tenant: string; workspace: 
  *  lease. Each call bounded at 10 s. */
 export async function killRunPodsAsync(runId: string, scope?: { tenant: string; workspace: string }): Promise<number> {
   stopWaitingFor(runId);
+  return deleteRunPodsAsync(runId, scope);
+}
+
+// Finishing normally must not leave a stop mark for a retry of this run.
+export async function deleteRunPodsAsync(runId: string, scope?: { tenant: string; workspace: string }): Promise<number> {
   const ns = namespace();
   const got = await kc([
     "get", "pods", "-n", ns, "-l", `${RUN_LABEL}=${runId}`,
     "-o", `jsonpath={range .items[*]}pod/{.metadata.name} {.metadata.labels.${ACCOUNT_LABEL.replaceAll(".", "\\.")}}{"\\n"}{end}`,
   ], undefined, 10_000, { stdoutOnly: true });
-  const list = runPodsToKill(got.out ?? "", scope?.tenant);
-  if (list.length) await kc(["delete", ...list, "-n", ns, "--wait=false"], undefined, 10_000);
+  if (got.status !== 0) throw new Error(`kubectl get pods failed (${got.status}): ${got.out.slice(0, 800)}`);
+  const list = runPodsToKill(got.out, scope?.tenant);
+  if (list.length) {
+    const deleted = await kc(["delete", ...list, "-n", ns, "--wait=false"], undefined, 10_000);
+    if (deleted.status !== 0) throw new Error(`kubectl delete pods failed (${deleted.status}): ${deleted.out.slice(0, 800)}`);
+  }
   return list.length;
 }
 
@@ -414,8 +423,8 @@ export async function killRunPodsAsync(runId: string, scope?: { tenant: string; 
  *  worker's, and those whose runs wait in the queue — each under its own
  *  account's limits, as the room gate's fair order reads them. Read at
  *  most every few seconds, however many steps wait in this worker. */
-let recordedCache: { at: number; list: Promise<RoomWaiter[]> } | null = null;
-function recordedWaiters(): Promise<RoomWaiter[]> {
+let recordedCache: { at: number; list: Promise<RoomWaiter[] | undefined> } | null = null;
+function recordedWaiters(): Promise<RoomWaiter[] | undefined> {
   if (recordedCache && Date.now() - recordedCache.at < 3000) return recordedCache.list;
   const list = (async () => {
     const out: RoomWaiter[] = [];
@@ -438,7 +447,7 @@ function recordedWaiters(): Promise<RoomWaiter[]> {
       }
     }
     return out;
-  })().catch(() => [] as RoomWaiter[]);
+  })().catch(() => undefined);
   recordedCache = { at: Date.now(), list };
   return list;
 }
@@ -1007,7 +1016,7 @@ function kcSync(args: string[], input?: string): { status: number | null; out: s
   // not hold the process's one thread — a run-length stop runs on a worker
   // timer beside every other run's (plan limits slice 4, Codex r2), and two
   // calls together must stay well inside the worker's 30 s lease (r3).
-  const res = spawnSync(kubectl(), args, { encoding: "utf8", input, timeout: 10_000 });
+  const res = spawnSync(/*turbopackIgnore: true*/ kubectl(), args, { encoding: "utf8", input, timeout: 10_000 });
   return { status: res.status, out: (res.stdout ?? "") + (res.stderr ?? "") };
 }
 
@@ -1030,7 +1039,7 @@ function kcSync(args: string[], input?: string): { status: number | null; out: s
  *  byte cap past which it is killed (status null). */
 function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{ status: number | null; stdout: Buffer; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     let size = 0;
     let stderr = "";
@@ -1061,7 +1070,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
 
 export function kc(args: string[], input?: string, timeoutMs?: number, opts: { stdoutOnly?: boolean } = {}): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     const timer = timeoutMs
       ? setTimeout(() => {
@@ -1161,8 +1170,8 @@ export function copyOutOfPod(
   maxBytes = Infinity,
 ): Promise<{ status: number | null; out: string; droppedLinks?: number }> {
   return new Promise((resolve) => {
-    const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
-    const sink = spawn(tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
+    const src = spawn(/*turbopackIgnore: true*/ kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(/*turbopackIgnore: true*/ tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
     streams.add(src);
     streams.add(sink);
     let srcErr = "";
@@ -1249,7 +1258,7 @@ function resolveReal(from: string, rel: string, hops: { n: number }): string | n
       cur = path.dirname(cur);
       continue;
     }
-    const next = path.join(cur, part);
+    const next = path.join(/*turbopackIgnore: true*/ cur, part);
     let target: string;
     try {
       target = fs.readlinkSync(next);
@@ -1301,8 +1310,8 @@ export function unpackIntoPod(
   timeoutMs = 120_000,
 ): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
-    const src = spawn(tarBin(), createArgs, { stdio: ["ignore", "pipe", "pipe"] });
-    const sink = spawn(kubectl(), execArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    const src = spawn(/*turbopackIgnore: true*/ tarBin(), createArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(/*turbopackIgnore: true*/ kubectl(), execArgs, { stdio: ["pipe", "pipe", "pipe"] });
     streams.add(src);
     streams.add(sink);
     let out = "";
@@ -1642,7 +1651,11 @@ export async function accountServiceEnv(opts: {
   // its pod is walled to the egress proxy and DNS, so no account pod is
   // reachable from it — neither is started or addressed, and the trace says
   // so instead of a call timing out. Its browser runs inside the step.
-  if (grantsBrowsing(opts.scripts, env)) env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
+  if (grantsBrowsing(opts.scripts, env)) {
+    env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
+    // Only when an operator set it: browse.mjs has its own default (1 GiB).
+    if (process.env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB) env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB = process.env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB;
+  }
   const confined = env[BROWSER_CONFINED_ENV] === "1";
   if (confined) {
     delete env.FOLDRUN_BROWSER_WS;
@@ -2221,6 +2234,12 @@ async function runStepInK8sOnce(
     const workspaceName = path.basename(args.workspaceRoot);
     const roomAccount = args.tenant ? accountSegment(args.tenant) ?? null : null;
     const limits = args.tenant ? await levelLimits(args.tenant, workspaceName, args.runId ? runPoolOf(args.tenant, workspaceName, args.runId) : null) : roomLimits();
+    // Only indexed flow steps have a record at this workspace (a
+    // consult can run from a scratch folder with its parent's run id).
+    const gone = args.room?.key && args.tenant && args.runId ? () => {
+      const run = readRun(args.tenant!, workspaceName, args.runId!);
+      return !run || run.status === "completed" || run.status === "failed";
+    } : undefined;
     const room = await admitPod({
       account: roomAccount,
       workspace: podLabelValue(workspaceName),
@@ -2231,6 +2250,7 @@ async function runStepInK8sOnce(
       limits,
       runId: args.runId,
       stopped: args.stopRequested,
+      gone,
       // The fair order (pod-room.ts waitYourTurn): this step's place in
       // line, and the account's other steps waiting on the records.
       since: args.room?.since ? Date.parse(args.room.since) : null,
@@ -2262,6 +2282,8 @@ async function runStepInK8sOnce(
       emit: (line) => args.emit("info", line),
     });
     if ("failed" in room) {
+      // Ended elsewhere: no line (emit saves this driver's stale copy).
+      if ("gone" in room && room.gone) return { status: "failed", result: null, costUsd: null, reason: room.failed };
       args.emit("error", room.failed);
       return { status: "failed", result: null, costUsd: null, reason: room.failed };
     }
@@ -2276,31 +2298,30 @@ async function runStepInK8sOnce(
     // (live check 21 Oct: a step that had its room six seconds before the
     // stop created its pod after it, and ran to the end).
     const stoppedHere = (when: string) => {
+      // Ended elsewhere first, and then without a line: stopRequested and
+      // emit both save this driver's copy, which would write the stale
+      // running record back over the finished one.
+      if (gone?.()) return { status: "failed" as const, result: null, costUsd: null, reason: `the run ended ${when}` };
       if (!args.stopRequested?.()) return null;
       const reason = `stopped ${when}`;
       args.emit("error", reason);
       return { status: "failed" as const, result: null, costUsd: null, reason };
     };
-    {
-      const stopped = stoppedHere("before its sandbox was created");
-      if (stopped) {
-        room.release(false);
-        return stopped;
-      }
-    }
-    markNow("room");
-    t0 = Date.now();
-    // The pod's own deadline mirrors the in-process backstop (below), plus a
-    // small margin so the watch loop is normally the one to act — the pod
-    // deadline is the fallback for when the platform is not there to.
-    // A wait for a person's answer does not count against timeout: (FOL-654),
-    // so both deadlines also leave room for every question the step may ask.
-    const deadlineSec = stepDeadlineSec(args.input, 180);
-    if (chosen.pod) args.emit("info", "image: slim — browses through the organization's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
-    else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
-    else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
     let applied: { status: number | null; out: string } | undefined;
     try {
+      const stopped = stoppedHere("before its sandbox was created");
+      if (stopped) return stopped;
+      markNow("room");
+      t0 = Date.now();
+      // The pod's own deadline mirrors the in-process backstop (below), plus a
+      // small margin so the watch loop is normally the one to act — the pod
+      // deadline is the fallback for when the platform is not there to.
+      // A wait for a person's answer does not count against timeout: (FOL-654),
+      // so both deadlines also leave room for every question the step may ask.
+      const deadlineSec = stepDeadlineSec(args.input, 180);
+      if (chosen.pod) args.emit("info", "image: slim — browses through the organization's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
+      else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
+      else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
       // Walled from DNS as well (FOL-128): the proxy's address goes in the
       // pod's /etc/hosts, found now — and when it cannot be, the step does
       // not start rather than start with the resolver it was meant not to have.
@@ -2760,7 +2781,7 @@ async function runStepInK8sOnce(
         let buffer = "";
         let seen = 0;
         // stderr is kubectl's own talk, never the log: discarded, so a full pipe can never stall the stream (Codex r3).
-        const c = spawn(kubectl(), ["logs", "-f", name, "-n", ns], {
+        const c = spawn(/*turbopackIgnore: true*/ kubectl(), ["logs", "-f", name, "-n", ns], {
           stdio: ["ignore", "pipe", "ignore"],
         });
         child = c;
@@ -3130,7 +3151,7 @@ async function runStepInK8sOnce(
     // keeps it: its next driver browses through the same lease.
     const browseToken = browseLease?.token ?? (browseServiceOn() ? leaseTokenOf(args.env.FOLDRUN_EGRESS) : null);
     if (browseToken && args.tenant && !detaching) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
-    if (created && !detaching) await kc(["delete", podRef, "-n", ns, "--wait=false"]);
+    if (created && !detaching) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
     // A detached step is finished by the next driver, which pins its base again.
     if (!detaching) await pinned?.release();
     fs.rmSync(staging, { recursive: true, force: true });

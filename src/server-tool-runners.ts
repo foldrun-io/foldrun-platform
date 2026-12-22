@@ -6,7 +6,7 @@
 //           (never started from here: searxngSearch says why; the search
 //           door's engines and query rules) → SerpApi (Google), the
 //           platform's key (SERPAPI_API_KEY), when there is no pod, the
-//           query is one the door refuses, a domain list or a country is
+//           query is one the door refuses, a domain list or a city/region is
 //           set, or the engines found nothing. No key: `unavailable`.
 //   fetch:  plain HTTP from our own address, through fetchPublic (internal
 //           names and addresses refused, every redirect hop checked, the
@@ -26,7 +26,7 @@ import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
 import { readDocs, safeText } from "./docs-read.ts";
-import { needsCredits } from "./entitlement.ts";
+import { BillingRefusal, needsCredits } from "./entitlement.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -67,8 +67,16 @@ export async function serpApiSearch(
   const key = deps.key ?? process.env.SERPAPI_API_KEY;
   if (!key) return { error: "unavailable" };
   const params = new URLSearchParams({ engine: "google", q: `${q.query}${siteTerms(q.allowed_domains, q.blocked_domains)}`, num: "10", api_key: key });
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
+  // SerpApi accepts a Google location and gl. There is no timezone parameter
+  // and a user's language cannot be inferred from their location.
   const country = typeof q.user_location?.country === "string" ? q.user_location.country.toLowerCase() : "";
   if (/^[a-z]{2}$/.test(country)) params.set("gl", country);
+  const place = [q.user_location?.city, q.user_location?.region].filter(Boolean);
+  if (place.length) {
+    if (/^[a-z]{2}$/.test(country)) place.push(new Intl.DisplayNames(["en"], { type: "region" }).of(country.toUpperCase()));
+    params.set("location", place.join(", "));
+  }
   const doFetch = deps.fetch ?? fetch;
   let res: Response;
   try {
@@ -271,7 +279,7 @@ export function searxngEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
  * loaded (its /config) within the door's fixed general list, the query
  * refused when it carries a directive, a URL or a placeholder, an answer
  * naming any other engine thrown away. Options SearXNG cannot honour as
- * Google does — a domain list, a country — go to SerpApi. Null when it
+ * Google does — a domain list, a city or region — go to SerpApi. Null when it
  * cannot answer now; one deadline over the whole attempt, the requests
  * aborted at it.
  */
@@ -280,7 +288,18 @@ export async function searxngSearch(
   q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json },
   deps: { get?: typeof upstreamGet; url?: (seg: string) => string; waitMs?: number; signal?: AbortSignal; now?: () => number } = {},
 ): Promise<{ results: SearchResult[]; via: string } | null> {
-  if (q.allowed_domains?.length || q.blocked_domains?.length || q.user_location) return null;
+  if (q.allowed_domains?.length || q.blocked_domains?.length) return null;
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
+  // SearXNG has a language-region hint only. Use the region's default
+  // language from CLDR. Leave finer-grained locations to Google's location.
+  const loc = q.user_location;
+  if (loc && (loc.city || loc.region || loc.type !== "approximate")) return null;
+  const params = new URLSearchParams({ q: q.query, categories: "general" });
+  if (typeof loc?.country === "string" && /^[a-z]{2}$/i.test(loc.country)) {
+    const country = loc.country.toUpperCase();
+    const language = new Intl.Locale("und-" + country).maximize().language;
+    if (language) params.set("language", language + "-" + country);
+  }
   const seg = accountSegment(tenant);
   if (!seg) return null;
   const get = deps.get ?? upstreamGet;
@@ -305,7 +324,7 @@ export async function searxngSearch(
       loaded = { at: now(), engines };
       loadedBySeg.set(seg, loaded);
     }
-    const asked = doorSearchParams(new URLSearchParams({ q: q.query, categories: "general" }), loaded.engines);
+    const asked = doorSearchParams(params, loaded.engines);
     if ("refuse" in asked) return null;
     const res = await get(`${base}/search?${asked.params}`, { signal, timeoutMs });
     if (res.status !== 200) return null;
@@ -368,7 +387,7 @@ const MAX_HOPS = 5;
  *  last hop, its body capped at `maxBytes` (read it to find out), and its URL. */
 export async function followHops(
   url: string,
-  opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number },
+  opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number; use_cache?: boolean },
   get: typeof fetchPublic = fetchPublic,
 ): Promise<{ res: Response; url: string } | { error: "url_not_allowed" | "url_not_accessible" }> {
   let current = url;
@@ -376,7 +395,7 @@ export async function followHops(
     if (opts.allow && !opts.allow(current)) return { error: "url_not_allowed" };
     let res: Response;
     try {
-      res = await get(current, { headers: { "user-agent": UA, accept: opts.accept }, redirect: "manual", signal: opts.signal }, { maxBytes: opts.maxBytes });
+      res = await get(current, { headers: { "user-agent": UA, accept: opts.accept, ...(opts.use_cache === false ? { "cache-control": "no-cache, no-store" } : {}) }, redirect: "manual", signal: opts.signal }, { maxBytes: opts.maxBytes });
     } catch (err) {
       // An internal address, a refused connection, a timeout: not reachable.
       void (err instanceof PrivateAddressError);
@@ -398,12 +417,14 @@ export async function followHops(
 /** Plain HTTP from our own address (followHops), a page read as text. */
 export async function directFetch(
   url: string,
-  opts: { maxChars: number; allow?: (url: string) => boolean; signal?: AbortSignal },
+  opts: { maxChars: number; use_cache?: boolean; allow?: (url: string) => boolean; signal?: AbortSignal },
   deps: { fetchPublic?: typeof fetchPublic; now?: () => Date } = {},
 ): Promise<{ page: FetchResult; via: string } | { error: FetchError }> {
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-  const got = await followHops(url, { ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#cache-bypass
+  // tool-cache.ts always passes fetchPage through. Also bypass HTTP caches on every hop.
+  const got = await followHops(url, { ...(opts.use_cache === false ? { use_cache: false } : {}), ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
   if ("error" in got) return got;
   const { res, url: current } = got;
   if (res.status === 429 || blocked(res) || !res.ok) {
@@ -430,15 +451,15 @@ export async function directFetch(
   return { page: { url: current, title, text: text.slice(0, opts.maxChars), mediaType: type || "text/plain", retrievedAt: (deps.now ?? (() => new Date()))().toISOString() }, via: "direct" };
 }
 
-// ------------------------------------------------------------ foldrun_extract (FOL-519)
+// ------------------------------------------------------------ file_extract (FOL-519)
 
-/** How long one foldrun_extract may take, download and reading together. */
+/** How long one file_extract may take, download and reading together. */
 export const EXTRACT_TOOL_MS = 180_000;
 /** The most a file the worker reads may weigh: its bytes travel base64 in a
  *  media_reads row, held to MEDIA_READ_DATA_MAX encoded (32 MiB), so 24 MiB raw. */
 export const EXTRACT_VIA_WORKER_MAX_BYTES = MEDIA_READ_RAW_MAX;
 
-/** Bytes this process may hold for foldrun_extract downloads at once
+/** Bytes this process may hold for file_extract downloads at once
  *  (FOLDRUN_EXTRACT_TOOL_INFLIGHT_MB, default 96): each call reserves its
  *  most before it downloads, so the caps on calls at once (16 an account,
  *  128 a process) never add up past the gateway's memory. */
@@ -531,7 +552,7 @@ export interface ExtractDeps {
 }
 
 /**
- * One foldrun_extract: the same limits as POST /v1/extract — its rate per
+ * One file_extract: the same limits as POST /v1/extract — its rate per
  * credential (`extract:<tenant>:<actor>`, ratePerMinute(); the actor is
  * `key:<id>`, the bucket /v1/extract counts that key in) and one of the
  * account's extraction places (withExtractSlot, accountCap()) — then the
@@ -690,7 +711,19 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
     async fetchPage(url, opts) {
       return directFetch(url, opts);
     },
-    // Charged on the round's payer (ctx.payer, from gateway-door.ts pricedRunners), inside the extraction (FOL-569).
+    async generate(input, ctx) {
+      if (!ctx.outputProject) return {error:"invalid_tool_input",message:"Select a writable project with anthropic-workspace-id."};
+      if (!ctx.payer || ctx.payer.who.tenant !== tenant) return {error:"unavailable",message:"Generate needs a payer."};
+      const {generateApiFile, GenerateError} = await import("./generate.ts");
+      try {
+        return await generateApiFile(input, ctx.payer, ctx.outputProject, keyId, ctx.signal);
+      } catch (e) {
+        if (e instanceof BillingRefusal) return {error:e.status === 402 ? "payment_required" : "unavailable", message:e.message};
+        if (!(e instanceof GenerateError)) return {error:"unavailable", message:"Generate failed."};
+        return {error:e.status === 402 ? "payment_required" : e.status === 429 ? "too_many_requests" : e.status >= 500 ? "unavailable" : "invalid_tool_input",message:e.message};
+      }
+    },
+    // Charged inside the extraction on the round’s payer.
     async extract(input, ctx) {
       return extractUrl(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },

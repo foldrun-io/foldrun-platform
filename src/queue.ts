@@ -81,7 +81,7 @@ import {
   saysUntilMarker,
 } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
-import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
+import { deleteRunPodsAsync, detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { beginSettlement, redriveUnsettled, settleRun } from "./settle.ts";
 import { pruneAuditLog, pruneRunHistory, runRetentionCutoff } from "./retention.ts";
 import { withHousekeeping } from "./housekeeping.ts";
@@ -3039,6 +3039,10 @@ export function startWorker() {
               return;
             }
             if (settled && (settled.status === "completed" || settled.status === "failed")) {
+              // Retry any missed step deletes, including a failed on-fail step.
+              if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
+                await deleteRunPodsAsync(runId, { tenant, workspace }).catch((err) => opsError("worker.pod_cleanup_failed", err, { runId }));
+              }
               // Awaited, retried, and marked unsettled if it still fails:
               // a database blink here used to be an unhandled rejection
               // and a run that was never billed (settle.ts).

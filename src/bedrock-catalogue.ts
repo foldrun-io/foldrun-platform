@@ -1,7 +1,8 @@
+import { billing } from "./billing.ts";
 import { bedrockPages } from "./bedrock.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { bedrockInventory } from "./schema.ts";
-import { announceSettings, bedrockSnapshot, loadSettings } from "./settings.ts";
+import { announceSettings, anthropicViaGateway, bedrockSnapshot, loadSettings } from "./settings.ts";
 import type { ModelPrice } from "./model-gateway.ts";
 
 export interface Target { id: string; arn: string; destinations: string[] }
@@ -110,6 +111,8 @@ export function modelStatus(m: Discovery, a?: Approval) {
   if (a && !m.targets.some(t => t.id === a.target)) return "Unavailable";
   if (!m.streaming || !m.inputs.includes("TEXT") || !m.outputs.includes("TEXT") || !m.targets.length) return "Unsupported";
   if (!a) return "Discovered";
+  const direct = a.target === m.id && m.inference.includes("ON_DEMAND");
+  if (!direct && !/^(us|global)\./.test(a.target)) return "Unsupported";
   const target = m.targets.find(t => t.id === a.target);
   if (!target || JSON.stringify(target.destinations) !== JSON.stringify(a.destinations)) return "Unavailable";
   if (priceError(a)) return "Unpriced";
@@ -174,4 +177,30 @@ export function managedBedrock() {
 
 export function bedrockOffer(provider: string, model: string) {
   return offers().find(o => o.provider === provider && o.model === model);
+}
+
+/** The platform keeps a pool of Claude logins (billing().loginPool): a run's
+ *  Claude calls go on it, metered to the wallet, where there is no Anthropic
+ *  API key (dev and prod hold none; owner, 16 Dec 2026) — only through
+ *  foldrun's model door, which carries them there (providerUnavailable;
+ *  Codex). A hosted install with a database but no logins is not told
+ *  apart here: its calls wait as "busy" (known, 16 Dec 2026). */
+export function claudePoolReady(): boolean {
+  try {
+    return billing().loginPool?.() != null;
+  } catch {
+    return false;
+  }
+}
+
+export function claudePoolFirst(tenant: string, provider: string) {
+  return provider === "anthropic" && anthropicViaGateway(tenant);
+}
+
+/** Discovery needs a usable pool and a callable price only when there is
+ * no Bedrock fallback. Admission quotes the request separately. */
+export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean) {
+  const poolFirst = claudePoolFirst(tenant, provider);
+  if (offer) return poolFirst ? "login-pool-then-bedrock" : "bedrock";
+  return poolFirst && claudePoolReady() && hasClaudePrice() ? "login-pool" : undefined;
 }

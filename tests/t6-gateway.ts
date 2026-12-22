@@ -69,7 +69,7 @@ export function retainedTools(blocks: Json[]) {
     const data = result.content as Json;
     if (i === 0) return Array.isArray(data?.tool_references) && data.tool_references.map((r) => r.tool_name).join() === "web_search,docs_read";
     if (i === 1) return Array.isArray(data) && data[0]?.encrypted_content === seal("Search hit X");
-    return data?.library === "foldrun" && data.text === "Docs hit X";
+    return data?.type === "document" && (data.source as Json)?.data === "Docs hit X";
   });
 }
 export const replayedTools = (messages: Json[]) => retainedTools(messages.flatMap((m) =>

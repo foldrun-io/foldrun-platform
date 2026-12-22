@@ -20,15 +20,19 @@ import { Worker } from "node:worker_threads";
 
 type Json = Record<string, unknown>;
 
+// Survives catalogue spreads but is never serialized into a provider schema.
+export const remoteToolName = Symbol("remoteToolName");
+
 export const TOOL_SEARCH_LIMITS = { pattern: 200, query: 500, limitDefault: 5, limitMax: 10_000, deferredMax: 10_000, regexMs: 1000 } as const;
 export type ToolSearchError = "invalid_tool_input" | "unavailable";
 
 /** The texts a tool is searched by, each matched on its own (so `^get_weather$` finds the name): its name,
  *  description, and every argument's name and description, through `properties`, `items`, `oneOf`, `anyOf`,
  *  `allOf` and local `$ref`s (each schema read once, at most 2,000 of them). */
-export function searchFields(tool: Json): string[] {
+export function searchFields(tool: Json & { [remoteToolName]?: string }): string[] {
   const parts: string[] = [];
   if (typeof tool.name === "string") parts.push(tool.name);
+  if (tool[remoteToolName]) parts.push(tool[remoteToolName]);
   if (typeof tool.description === "string") parts.push(tool.description);
   const root = tool.input_schema;
   const seen = new Set<unknown>();

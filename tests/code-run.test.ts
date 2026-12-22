@@ -676,3 +676,130 @@ test("a split hold settles plan first: the plan's hold up to what it held, the r
   const charge = cj.codeCost(2, SMALL, RATES);
   assert.deepEqual(f.settled, [["plan-h", 0.000001], ["wallet-h", Math.round((charge - 0.000001) * 1e6) / 1e6]]);
 });
+
+async function outputService(t: import("node:test").TestContext, keepProcs = false) {
+  const { Readable, PassThrough } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "code-out-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const token = crypto.randomBytes(24).toString("base64url");
+  const tokenId = crypto.createHash("sha256").update(token).digest("hex");
+  const post = async (body: unknown) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "x-foldrun-code-token": token } });
+    const res = Object.assign(new PassThrough(), { writeHead: (status: number) => assert.equal(status, 200) });
+    const wire = text(res);
+    await svc.call(req, res, { work, tokenId, keepProcs });
+    return { lines: (await wire).trim().split("\n"), startAt: 0, endAt: 1 };
+  };
+  return { work, post };
+}
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#how-generated-files-are-captured
+// https://platform.claude.com/docs/en/build-with-claude/files#downloading-a-file
+test("bash publishes fresh top-level OUTPUT_DIR files through the project's Files API", async (t) => {
+  const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+  const { findApiFile } = await import("../../foldrun-core/src/api-files.ts");
+  const { readRecordBytes } = await import("../../foldrun-core/src/storage.ts");
+  const { codeOutputProject, stripCodeOutputs } = await import("../src/gateway-files.ts");
+  const { work, post } = await outputService(t);
+  const access = { workspaces: ["desk"], mayReadMarked: true, mayWrite: true };
+  const outputProject = codeOutputProject(access, undefined)!;
+  assert.equal(outputProject, "desk");
+  assert.throws(() => codeOutputProject(access, "other"), /access/);
+  assert.equal(codeOutputProject({ ...access, mayWrite: false }, "desk"), undefined);
+  assert.equal(codeOutputProject({ ...access, workspaces: null }, undefined), undefined);
+  assert.equal(codeOutputProject({ ...access, workspaces: null }, "desk"), "desk");
+  const tenant = "outputs";
+  fs.mkdirSync(workspaceDir(tenant, outputProject), { recursive: true });
+  fs.writeFileSync(path.join(work, "input.txt"), "private");
+  const input = { outputProject, command: `
+    echo ignored > scratch.txt
+    ln -s "$PWD/input.txt" "$OUTPUT_DIR/link"
+    ln input.txt "$OUTPUT_DIR/hard"
+    mkdir "$OUTPUT_DIR/sub"
+    echo hidden > "$OUTPUT_DIR/sub/hidden"
+    printf '\\000\\377' > "$OUTPUT_DIR/report.bin"
+    head -c 2097153 /dev/zero > "$OUTPUT_DIR/large"
+  ` };
+  const job = { tenant, input, keyId: "key1" };
+  const body = cj.codeCallBody("outputs", input, 5);
+  assert.ok(!JSON.stringify(body).includes("desk"));
+  cj.resetCodeJobsForTests();
+  const idempotency = "output-test";
+  const meter = (await import("../src/billing.ts")).billing();
+  const storageRoom = meter.storageRoom;
+  t.after(() => { meter.storageRoom = storageRoom; });
+  t.mock.method(meter, "enabled", () => true);
+  const checks: [string, number][] = [];
+  meter.storageRoom = async (team, n = 0) => { checks.push([team, n]); return null; };
+  const queued = await cj.queueCodeJob({ ...job, id: "cj_outputs", customer: null, invocation: idempotency, options: { size: "small", timeout_s: 5 }, size: SMALL, rates: RATES, holdId: "hold-outputs" });
+  const f = fakeDeps({ call: async ({ body }) => post(body) });
+  await cj.drainCodeJobs(f.deps);
+  const answer = await cj.waitCodeJob(queued.id, 5000);
+  assert.ok(answer.ok, JSON.stringify(answer));
+  const content = answer.result.content!;
+  assert.equal(content.length, 1);
+  assert.deepEqual((await cj.findCodeJob(tenant, idempotency))?.result?.content, content);
+  assert.ok(!JSON.stringify(answer).includes("report.bin"));
+  assert.equal(content[0].type, "bash_code_execution_output");
+  const id = content[0].file_id;
+  const found = findApiFile(tenant, "desk", id)!;
+  assert.deepEqual(checks.at(-1), [tenant, 2]);
+  assert.equal(found.file.filename, "report.bin");
+  assert.equal(found.file.downloadable, true);
+  assert.deepEqual(await readRecordBytes(tenant, "desk", found.record), Buffer.from([0, 255]));
+  assert.equal(findApiFile(tenant, "other", id), null);
+  const result = { type: "bash_code_execution_result", content };
+  assert.ok(stripCodeOutputs({ messages: [{ role: "assistant", content: [{ type: "code_run_tool_result", content: result }] }] }));
+  assert.deepEqual(result.content, []);
+  const next = await post({ ...body, id: "outputs2", command: 'ls -A "$OUTPUT_DIR"' });
+  assert.equal(cj.readCodeStream(next, JOB).result?.stdout, "");
+  assert.deepEqual(await cj.storeCodeOutputs(job, next.lines), []);
+  const capped = await post({ ...body, id: "outputs3", command: 'for i in 1 2 3; do echo x > "$OUTPUT_DIR/$i"; done', output: { count: 1, bytes: 4 } });
+  assert.equal(capped.lines.filter(l => l.startsWith('{"t":"output"')).length, 1);
+  assert.deepEqual(await cj.storeCodeOutputs({ ...job, input: { command: "ls" } }, capped.lines), []);
+  assert.deepEqual(await cj.storeCodeOutputs(job, [line({ t: "output", name: "../input.txt", d: b64("x") })]), []);
+});
+
+test("service: bash can recover when a fresh output directory cannot be created", async (t) => {
+  const { post } = await outputService(t, true);
+  const mkdir = t.mock.method(fs, "mkdtempSync", () => { throw new Error("disk full"); });
+  for (const output of [undefined, { count: 1, bytes: 32 }]) {
+    const got = await post({ id: output ? "capture" : "plain", command: 'test -z "$OUTPUT_DIR" && echo recovered', timeout_s: 5, output });
+    assert.equal(cj.readCodeStream(got, JOB).result?.stdout, "recovered\n");
+    assert.equal(mkdir.mock.callCount(), output ? 1 : 0);
+  }
+});
+
+test("a stalled output write releases the pod first and cannot delay the result and charge indefinitely", async (t) => {
+  cj.resetCodeJobsForTests();
+  const tenant = "slow-output";
+  const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+  fs.mkdirSync(workspaceDir(tenant, "desk"), { recursive: true });
+  const meter = (await import("../src/billing.ts")).billing();
+  const storageRoom = meter.storageRoom;
+  t.after(() => { meter.storageRoom = storageRoom; });
+  t.mock.method(meter, "enabled", () => true);
+  const writing = Promise.withResolvers<void>();
+  meter.storageRoom = async () => { writing.resolve(); return new Promise(() => {}); };
+  const job = await cj.queueCodeJob({ id: "cj_slow", tenant, keyId: "k1", customer: null, invocation: null,
+    input: { command: "echo ok", outputProject: "desk" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: "slow" });
+  const f = fakeDeps();
+  const call = f.deps.call;
+  f.deps.call = async (o) => {
+    const got = await call(o);
+    got.lines.splice(-1, 0, line({ t: "output", name: "report.txt", d: b64("ok") }));
+    return got;
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await cj.drainCodeJobs(f.deps);
+  await writing.promise;
+  assert.deepEqual(f.deleted, ["pod-cj_slow"]);
+  t.mock.timers.tick(5_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const done = await cj.getCodeJob(job.id);
+  assert.equal(done?.state, "done");
+  assert.equal(done?.result?.stdout, "ok");
+  assert.deepEqual(done?.result?.content, []);
+  assert.deepEqual(f.settled, [["slow", cj.codeCost(2, SMALL, RATES)]]);
+});

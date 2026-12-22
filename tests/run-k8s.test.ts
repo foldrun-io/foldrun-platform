@@ -1580,7 +1580,7 @@ test("FOL-46 billing: warm → totalMs unchanged; cold → the search wait is cr
 // re-attaching sibling's too, and left a stop word that failed the step
 // it then relaunched ("stopped while waiting for room to start").
 test("the orphan sweep keeps the re-attaching pods and is not a stop; a stop is", async () => {
-  const { killOrphanPods, killRunPods } = await import("../src/run-k8s.ts");
+  const { deleteRunPodsAsync, killOrphanPods, killRunPods } = await import("../src/run-k8s.ts");
   const { admitPod } = await import("../src/pod-room.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-orphans-"));
   const log = path.join(dir, "calls");
@@ -1602,12 +1602,36 @@ case "$1" in get) printf 'pod/foldrun-run-keep\\npod/foldrun-run-orphan\\n' ;; e
     assert.ok(!("failed" in after), "a step of the swept run still starts");
     if (!("failed" in after)) after.release();
 
+    assert.equal(await deleteRunPodsAsync("run-ended", { tenant: "acme", workspace: "desk" }), 2);
+    assert.match(fs.readFileSync(log, "utf8"), /delete pod\/foldrun-run-keep pod\/foldrun-run-orphan -n \S+ --wait=false/);
+    const retry = await admit("run-ended");
+    assert.ok("release" in retry, "finishing a run leaves no stop mark for a retry");
+    retry.release();
+
     killRunPods("run-b");
     const stopped = await admit("run-b");
     assert.ok("failed" in stopped && /stopped while waiting/.test(stopped.failed), "a real stop still reaches its waiting steps");
   } finally {
     for (const [k, v] of Object.entries(env)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("terminal cleanup reports failed listings and deletes, including a killed kubectl", async () => {
+  const { deleteRunPodsAsync } = await import("../src/run-k8s.ts");
+  const stub = browserStub();
+  try {
+    const fake = path.join(stub.tmp, "kubectl");
+    fs.writeFileSync(fake, '#!/bin/sh\necho "list denied" >&2\nexit 1\n');
+    await assert.rejects(deleteRunPodsAsync("run-ended"), /get pods failed .*list denied/);
+    fs.writeFileSync(fake, `#!/bin/sh
+if [ "$1" = get ]; then echo pod/foldrun-run-orphan; exit 0; fi
+echo "delete interrupted" >&2
+kill -KILL $$
+`);
+    await assert.rejects(deleteRunPodsAsync("run-ended"), /delete pods failed \(null\).*delete interrupted/);
+  } finally {
+    stub.done();
   }
 });
 
@@ -2147,6 +2171,40 @@ const webStep = (ws: string, tmp: string) => ({
   test: false,
   size: "small" as const,
 });
+
+for (const during of ["get", "apply"] as const) {
+  test(`a run ending during kubectl ${during} cannot start its step`, async () => {
+    const { runFilePath } = await import("../../foldrun-core/src/store.ts");
+    const stub = browserStub();
+    try {
+      stub.set("FOLDRUN_DATA", stub.tmp);
+      stub.set("FOLDRUN_RUN_MEMORY_GIB", "128");
+      stub.set("FOLDRUN_WORKSPACE", undefined);
+      const runId = "run-ending";
+      const record = runFilePath("acme", "ws", runId);
+      fs.mkdirSync(path.dirname(record), { recursive: true });
+      fs.writeFileSync(record, '{"status":"running"}');
+      const fake = path.join(stub.tmp, "kubectl");
+      fs.renameSync(fake, fake + "-stub");
+      fs.writeFileSync(fake, `#!/bin/sh
+if [ "$1" = "${during}" ]; then echo '{"status":"${during === "get" ? "completed" : "failed"}"}' > "${record}"; fi
+exec "$0-stub" "$@"
+`, { mode: 0o755 });
+      const step = webStep(stub.ws, stub.tmp);
+      const outcome = await runStepInK8s({
+        ...step, input: { ...step.input, scripts: [] }, runId, emit: () => {},
+        room: { key: runId + "#step", since: null, waiting: () => {}, mayDefer: () => true },
+      });
+      assert.equal(outcome.status, "failed");
+      assert.match(outcome.reason ?? "", during === "get" ? /(stopped before|run ended)/ : /(stopped|run ended) as its sandbox/);
+      assert.equal(stub.applied().length, during === "get" ? 0 : 1);
+      if (during === "apply") assert.match(stub.calls(), /^delete pod\/foldrun-run-/m);
+      assert.doesNotMatch(stub.calls(), /^(wait|exec) /m);
+    } finally {
+      stub.done();
+    }
+  });
+}
 
 const imageOf = (manifest: { spec?: { containers?: { image?: string }[] } }) => manifest.spec?.containers?.[0]?.image;
 

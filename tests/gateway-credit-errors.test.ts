@@ -666,6 +666,8 @@ for (const [scenario, decision, status] of [
     assert.deepEqual(records, [[false, true]]);
     assert.equal(rows[0].covered, true);
     assert.equal(result.headers["foldrun-call-id"], rows[0].id);
+    const { callCosts } = await import("../src/model-usage.ts");
+    assert.equal((await callCosts("acme", [rows[0].id!]))[0].payer, "subscription");
   } else {
     assert.ok(rows.every(r => r.costUsd === 0 && r.status !== "open"));
     if (decision === "empty" || decision === "limit") assert.deepEqual(result.body.error, creditError(true));
@@ -673,23 +675,15 @@ for (const [scenario, decision, status] of [
   }
 });
 
-test("wallet routing leaves configured OpenAI calls on OpenAI", async t => {
+test("Anthropic via gateway never authorizes wallet inference on an external key", async t => {
   await enableWalletBedrock(t);
   await switchGateway(t);
   setup(t, { key: p => p === "openai" ? "openai-key" : null, planCover: async () => null });
-  let sent = 0;
-  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
-    sent++;
-    assert.equal(new Headers(init.headers).get("authorization"), "Bearer openai-key");
-    assert.match(String(url), /api.example.com\/v1\/responses/);
-    return Response.json({ id: "resp_1", output: [], usage: { input_tokens: 10, output_tokens: 5 } });
-  });
+  const sent = t.mock.method(hop_, "fetch", async () => Response.json({}));
   const result = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
-  assert.equal(result.status, 200, JSON.stringify(result.body));
-  assert.equal(sent, 1);
-  const rows = await modelRows();
-  assert.equal(rows.length, 1);
-  assert.ok(!rows[0].covered && rows[0].costUsd > 0);
+  assert.equal(result.status, 503, JSON.stringify(result.body));
+  assert.equal(sent.mock.callCount(), 0);
+  assert.deepEqual(await modelRows(), []);
 });
 
 test("funded route: simultaneous calls see pending cover and an upgrade inside the lock", async t => {
@@ -807,7 +801,8 @@ for (const status of [200, 429, 403]) test(`funded route: Bedrock wire and settl
     ].map(e => "data: " + JSON.stringify(e) + "\n\n").join(""), { headers: { "content-type": "text/event-stream" } });
   });
   const r = await request("/v1/messages", { ...message, model: "bedrock/us.amazon.ergo-1.0" });
-  assert.equal(r.status, status, JSON.stringify(r.body));
+  assert.equal(r.status, status === 200 ? 200 : 503, JSON.stringify(r.body));
+  if (status !== 200) assert.equal(r.body.error.code, "unavailable");
   assert.equal(logins + keys, 0);
   assert.equal(sent.length, status === 429 ? 3 : 1);
   for (const [url, headers] of sent) {
@@ -871,7 +866,7 @@ test("funded route: a second model cannot consume subscription credit", async t 
   assert.equal((await modelRows())[0].payerReason, gw.WALLET_TOPUP_REASON);
 });
 
-for (const covered of [true, false]) test(`funded route: queued batch rechecks the key and ${covered ? "uses subscription" : "refuses wallet Claude"}`, async t => {
+for (const covered of [true, false]) test(`funded route: queued batch rechecks the key and uses only the wallet (plan covered: ${covered})`, async t => {
   await enableWalletBedrock(t);
   let acquired = 0;
   setup(t, { planCover: async () => covered ? { kind: "covered" } : { kind: "wallet", creditUsed: true } });
@@ -890,11 +885,11 @@ for (const covered of [true, false]) test(`funded route: queued batch rechecks t
     tenant: "acme", key_id: "queued-key", params: message, headers: {}, customer: null, search: null,
     batch_id: "batch", custom_id: "item", attempt: "attempt", attempts: 1, busyRetries: 0, continuation: null, api_version: null,
   }, new AbortController().signal);
-  assert.equal(answer.status, covered ? 200 : 503, JSON.stringify(answer.body));
-  assert.equal(acquired, Number(covered));
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.equal(acquired, 0);
   const [row] = await modelRows();
-  assert.equal(!!row.covered, covered);
-  assert.equal(row.costUsd > 0, covered);
+  assert.equal(!!row.covered, false);
+  assert.equal(row.costUsd, 0);
 });
 
 test("funded route: a plan-only key blocks the wallet reservation", async t => {
@@ -1014,7 +1009,7 @@ for (const scenario of ["off", "prewarm", "invalid stream", "test direct", "test
       return;
     }
     const r = await request("/v1/messages", { ...message, max_tokens: scenario === "prewarm" ? 0 : message.max_tokens, stream: scenario === "late" });
-    assert.equal(r.status, scenario === "subscription busy" ? 503 : scenario === "Bedrock refused" ? 403 : 200, JSON.stringify(r.body));
+    assert.equal(r.status, scenario === "subscription busy" ? 503 : scenario === "Bedrock refused" ? 503 : 200, JSON.stringify(r.body));
     assert.deepEqual(picks, directBedrock ? [] : [covered ? "login-pool" : "login-pool-then-bedrock"]);
     assert.deepEqual(attempts, scenario === "subscription busy" ? [] : ["used", "overloaded"].includes(scenario) ? ["pool", "bedrock"] :
       ["off", "prewarm", "busy", "Bedrock refused"].includes(scenario) ? ["bedrock"] : ["pool"]);
@@ -1029,3 +1024,159 @@ for (const scenario of ["off", "prewarm", "invalid stream", "test direct", "test
     if (!covered && r.status === 200 && scenario !== "late") assert.ok(rows[0].costUsd > 0);
   });
 }
+
+for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", "unpriced", "offer", "fallback"]) {
+  test(`managed wallet Claude — ${scenario}`, async t => {
+    await enableWalletBedrock(t);
+    if (scenario !== "off") await switchGateway(t);
+    setup(t, {
+      host: p => p === "bedrock" ? "bedrock-runtime.us-east-2.amazonaws.com" : "api.anthropic.com",
+      planCover: async () => ({ kind: "wallet", creditUsed: true }),
+      extraUsage: async () => null, extraUsageRoom: async () => null,
+      ...(scenario === "unpriced" ? { price: () => null } : {}),
+    });
+    const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
+    const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
+    const id = "anthropic.claude-x-v1:0", target = "us." + id;
+    const offered = scenario === "offer" || scenario === "fallback";
+    const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+    const value = JSON.stringify(offered ? { [id]: { model: message.model, target, enabled: true, verified: true,
+      destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } } : {});
+    setBedrockSnapshotForTest({ synced: "today", models: [{
+      id, arn: "arn", name: message.model, provider: "Anthropic", lifecycle: "ACTIVE", streaming: true,
+      inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+      targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+    }] }, { key: "models.bedrock", version: 7, value, updatedBy: "owner", updatedAt: "today" });
+    // A legacy tier must not supply an unapproved fallback on a managed install.
+    const old = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+    process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=" + target;
+    setBedrockCredentialsForTests(async () => ({ accessKeyId: "ROLE", secretAccessKey: "test", expiresAt: Date.now() + 3600000 }));
+    t.after(() => {
+      setBedrockSnapshotForTest();
+      setBedrockCredentialsForTests(undefined);
+      if (old === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+      else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = old;
+    });
+    if (scenario === "admission") {
+      const result = await gw.admitCall({ tenant: "acme", kind: "coding", funding: "wallet" },
+        "anthropic", "POST", "/v1/messages", Buffer.from(JSON.stringify(message)));
+      assert.ok("metered" in result, JSON.stringify(result));
+      assert.equal(result.route?.payer, "wallet");
+      assert.equal(result.route?.supply, "login-pool-then-bedrock");
+      assert.equal(result.target, undefined);
+      await result.call.finish(0, false);
+      return;
+    }
+    const attempts: string[] = [];
+    door.setGatewayLoginPoolForTests(() => ({
+      async pick() { assert.fail("legacy pick"); },
+      async acquire(_who, route) {
+        attempts.push(route.supply);
+        assert.equal(route.payer, "wallet");
+        if (scenario === "busy") return { refuse: { status: 503, supply: true, message: "busy" } };
+        return { login: "one", token: "pool-token" };
+      },
+      async record() {}, shareOf: async () => null,
+    }));
+    t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("bedrock-runtime")) {
+        attempts.push("bedrock");
+        assert.ok(url.includes(encodeURIComponent(target)));
+        return Response.json({ message: "denied" }, { status: 403 });
+      }
+      attempts.push("pool");
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer pool-token");
+      if (scenario === "overloaded" || scenario === "fallback") return new Response("", { status: 529 });
+      if (scenario === "used") return new Response("", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
+      return Response.json({ type: "message", usage: { input_tokens: 10, output_tokens: 5 } });
+    });
+    const r = await request("/v1/messages", message);
+    const rows = await modelRows();
+    if (scenario === "off" || scenario === "unpriced") {
+      assert.equal(r.status, scenario === "off" ? 503 : 402);
+      assert.equal(r.body.error.code, "model_unavailable");
+      assert.deepEqual(attempts, []);
+      assert.deepEqual(rows, []);
+      return;
+    }
+    assert.deepEqual(attempts, ["login-pool-then-bedrock", ...scenario === "busy" ? [] : ["pool"], ...scenario === "fallback" ? ["bedrock"] : []]);
+    assert.equal(rows.length, 1);
+    assert.equal(!!rows[0].covered, false);
+    assert.notEqual(rows[0].status, "open");
+    if (scenario === "ok" || scenario === "offer") {
+      assert.equal(r.status, 200);
+      assert.equal(rows[0].priceVersion, offered ? 7 : 1);
+      assert.equal(rows[0].costUsd, offered ? 30 / 1e6 : 105 / 1e6);
+    } else {
+      assert.equal(r.status, 503);
+      if (!offered) assert.equal(r.body.error.code, "supply_busy");
+      assert.equal(rows[0].costUsd, 0);
+    }
+  });
+}
+
+test("managed catalogue and estimated count need no provider key or login", async t => {
+  await enableWalletBedrock(t);
+  setup(t, { key: () => null });
+  const settings = await import("../src/settings.ts");
+  settings.setBedrockSnapshotForTest({ synced: "now", models: [] });
+  t.after(() => { settings.setBedrockSnapshotForTest(); door.setGatewayCatalogueModelsForTests(null); });
+  door.setGatewayCatalogueModelsForTests(async () => [{
+    type: "model", id: "anthropic/claude-x", display_name: "Claude", created_at: "2026-01-01",
+    provider: "anthropic", covered: true, supply: "login-pool", walletSupply: "bedrock",
+  }]);
+  const list = await request("/v1/models");
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  assert.equal(list.body.data[0].id, "claude-x");
+  assert.equal(list.body.data[0].walletSupply, "bedrock");
+  const count = await request("/v1/messages/count_tokens", message);
+  assert.equal(count.status, 200, JSON.stringify(count.body));
+  assert.ok(count.body.input_tokens > 0);
+  assert.equal(count.headers["x-foldrun-estimate"], "1");
+  assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 503);
+  assert.deepEqual(await modelRows(), []);
+});
+
+test("a refused Bedrock call is unsent only after a confirmed zero close", () => {
+  assert.deepEqual(door.refusalHeaders(true, undefined), {});
+  assert.deepEqual(door.refusalHeaders(true, { landed: false, costUsd: 0 }), {});
+  assert.deepEqual(door.refusalHeaders(true, { landed: true, costUsd: 0 }), { "x-foldrun-unsent": "1" });
+});
+
+test("catalogue honors public Claude mappings and supports Bedrock alone", async t => {
+  await enableWalletBedrock(t);
+  setup(t, { key: () => null });
+  const previous = process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+  const settings = await import("../src/settings.ts");
+  t.after(() => settings.setBedrockSnapshotForTest());
+  t.after(async () => {
+    door.setGatewayCatalogueModelsForTests(null);
+    if (previous === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+    else process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = previous;
+    await loadSettings();
+  });
+  door.setGatewayKeyLookupForTests(async hash => ({ id: "k1", tenant: "acme", hash, purpose: "gateway",
+    gateway: { capUsd: 5, dailyUsd: null, models: { sonnet: "bedrock/us.amazon.ergo-1.0" } } }) as never);
+  door.setGatewayCatalogueModelsForTests(async () => [
+    { type: "model", id: "anthropic/claude-sonnet-5-5", display_name: "Claude", created_at: "2026-01-01", provider: "anthropic", covered: true, supply: "login-pool", walletSupply: "bedrock" },
+    { type: "model", id: "bedrock/us.amazon.ergo-1.0", display_name: "Ergo", created_at: "2026-01-01", provider: "bedrock", covered: false, supply: "bedrock", walletSupply: "bedrock" },
+  ]);
+  for (const providers of ["anthropic,bedrock", "bedrock"]) {
+    process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = providers;
+    await loadSettings();
+    const id = "amazon.ergo-1.0", model = "us." + id;
+    const target = "us." + id;
+    const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+    const value = JSON.stringify({ [id]: { model, target, enabled: true, verified: true,
+      destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } });
+    settings.setBedrockSnapshotForTest({ synced: "today", models: [{
+      id, arn: "arn", name: model, provider: "test", lifecycle: "ACTIVE", streaming: true,
+      inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+      targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+    }] }, { key: "models.bedrock", version: 1, value, updatedBy: "owner", updatedAt: "today" });
+    const list = await request("/v1/models");
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.deepEqual(list.body.data.map((m: { id: string }) => m.id), ["bedrock/us.amazon.ergo-1.0"]);
+  }
+  assert.equal((await request("/v1/messages/count_tokens", message)).status, 403);
+});

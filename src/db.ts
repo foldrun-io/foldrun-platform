@@ -839,12 +839,12 @@ export function hostedMigrationFiles(dir = hostedMigrationsDir()): Migration[] {
 }
 
 export function migrationFiles(dir = migrationsDir()): Migration[] {
-  if (!fs.existsSync(dir)) return [];
+  if (!fs.existsSync(/*turbopackIgnore: true*/ dir)) return [];
   return fs
-    .readdirSync(dir)
+    .readdirSync(/*turbopackIgnore: true*/ dir)
     .filter((f) => /^\d{4}_.*\.sql$/.test(f))
     .sort()
-    .map((f) => ({ name: f.replace(/\.sql$/, ""), sql: fs.readFileSync(path.join(dir, f), "utf8") }));
+    .map((f) => ({ name: f.replace(/\.sql$/, ""), sql: fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dir, f), "utf8") }));
 }
 
 /**

@@ -207,3 +207,17 @@ test("--revert through the revision journal publishes one revision at the head",
   assert.match(head, /resources:/);
   assert.doesNotMatch(head, /compute:/);
 });
+
+test("an agent on a retired model word is renamed to its family in the same pass (prod, 22 Dec 2026)", async (t) => {
+  const { backend, dir } = fixture(t);
+  setRevisionBackend(backend, { journal: () => false, read: () => true });
+  setMirrorGate(() => false);
+  const file = path.join(dir, agent);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "---\nmodel: max\n---\n\nPrompt\n");
+
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend, false), { count: 1, conflicts: [] });
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false), { count: 1, conflicts: [] });
+  assert.equal(fs.readFileSync(file, "utf8"), "---\nmodel: opus\n---\n\nPrompt\n");
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend, false), { count: 0, conflicts: [] });
+});

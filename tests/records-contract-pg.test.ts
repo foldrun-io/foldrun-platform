@@ -179,6 +179,26 @@ if (!url) {
     pgSyncOne("DELETE FROM run_records WHERE tenant = 'cas'");
   });
 
+  test("[postgres] a run driver's fenced write is refused in the statement itself once the run has ended: nothing of the row changes", async () => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { pgSyncOne } = await import("../src/pg-sync.ts");
+    const { summarizeRun } = await import("../../foldrun-core/src/store.ts");
+    pgSyncOne("DELETE FROM run_records WHERE tenant = 'fence'");
+    const port = pgRecords({ routed: false });
+    const at = "2026-12-22T00:00:00.000Z";
+    const rec = (status: string, summary: string) => ({ id: "run-fence", flow: "f", status, startedAt: at, finishedAt: null, summary, steps: [] }) as never;
+    assert.equal(port.runPutUnlessEnded!("fence", "desk", rec("running", "A"), summarizeRun(rec("running", "A")), true), true, "a new run is written");
+    assert.equal(port.runPutUnlessEnded!("fence", "desk", rec("running", "A2"), summarizeRun(rec("running", "A2")), true), true, "a live run is written over");
+    port.runPut("fence", "desk", rec("completed", "B"), summarizeRun(rec("completed", "B")), false);
+    const before = port.runStamp("fence", "desk", "run-fence");
+    assert.equal(port.runPutUnlessEnded!("fence", "desk", rec("running", "stale"), summarizeRun(rec("running", "stale")), true), false);
+    assert.equal(port.runPutUnlessEnded!("fence", "desk", rec("failed", "stale"), summarizeRun(rec("failed", "stale")), false), false);
+    const row = pgSyncOne("SELECT status, live, record->>'summary' AS summary FROM run_records WHERE tenant = 'fence' AND run_id = 'run-fence'").rows[0];
+    assert.deepEqual({ status: row.status, live: row.live, summary: row.summary }, { status: "completed", live: false, summary: "B" }, "the row, its columns and its record are B's");
+    assert.equal(port.runStamp("fence", "desk", "run-fence"), before, "nothing was written");
+    pgSyncOne("DELETE FROM run_records WHERE tenant = 'fence'");
+  });
+
   test("[postgres] the conversation list past its window (Codex round 10): an older conversation still comes when the newest runs are all one", async () => {
     const { pgRecords } = await import("../src/records-pg.ts");
     const { pgSyncOne } = await import("../src/pg-sync.ts");

@@ -354,6 +354,8 @@ export interface RoomWaiter {
   /** `${runId}#${step}` — orders two equal ages, and names one step. */
   key?: string;
   since: number;
+  /** Local registration time. A re-driven step can have a much older since. */
+  joinedAt?: number;
   needGiB: number;
   needCpu: number;
   needDisk?: number;
@@ -384,13 +386,22 @@ export interface RoomWaiter {
  * (`recorded`: another worker's, or one whose run waits in the queue).
  * Pure: the pods are the cluster's answer this round.
  */
-export function waitYourTurn(me: RoomWaiter, others: readonly RoomWaiter[], pods: PodLike[], recorded: readonly RoomWaiter[] = []): string | null {
-  const older = (w: RoomWaiter) => w !== me && (w.since < me.since || (w.since === me.since && !!w.key && !!me.key && w.key < me.key));
+export function waitYourTurn(me: RoomWaiter, others: readonly RoomWaiter[], pods: PodLike[], recorded?: readonly RoomWaiter[], now = Date.now()): string | null {
+  // Registration can precede either step's first refusal. Compare both
+  // published ages from the same scan, including the step asking now.
+  const published = new Map(recorded?.map((w) => [w.key, w.since]));
+  const since = me.key ? published.get(me.key) ?? me.since : me.since;
+  const older = (w: RoomWaiter) => w !== me && (w.since < since || (w.since === since && !!w.key && !!me.key && w.key < me.key));
   const age = (w: RoomWaiter) => {
-    const m = Math.max(0, Math.round((Date.now() - w.since) / 60_000));
+    const m = Math.max(0, Math.round((now - w.since) / 60_000));
     return m < 1 ? "under a minute" : `${m} minute${m === 1 ? "" : "s"}`;
   };
-  const ahead = [...others, ...recorded].filter((w) => older(w) && (!me.key || w.key !== me.key)).sort((a, b) => a.since - b.since || (a.key ?? "").localeCompare(b.key ?? ""));
+  // Allow the first waiting() save and the three-second record cache to
+  // catch up. Once published, use the record's age, not a second local
+  // place in line. A failed scan (undefined) cannot disprove a local wait.
+  const local = others.filter((w) => !recorded || !w.key ||
+    (!published.has(w.key) && now - (w.joinedAt ?? w.since) < 10_000));
+  const ahead = [...local, ...(recorded ?? [])].filter((w) => older(w) && (!me.key || w.key !== me.key)).sort((a, b) => a.since - b.since || (a.key ?? "").localeCompare(b.key ?? ""));
   const blockOf = (w: RoomWaiter) =>
     roomBlock(roomTaken(pods, w.account, w.workspace ?? null, w.runId ?? null), w.needGiB, w.limits, w.needCpu, w.needDisk ?? 0);
   // A waiter's scope: the cap that holds it now — or, when nothing does but
@@ -450,7 +461,7 @@ const waiters = new Set<RoomWaiter>();
 /** Why `me` cannot start now and at which level, or null — the room gate's
  *  whole answer for one look, without waiting or taking the lock (core
  *  platform.roomCheck, before a step waiting in the queue is started again). */
-export function roomFor(me: RoomWaiter, pods: PodLike[], recorded: readonly RoomWaiter[] = []): string | null {
+export function roomFor(me: RoomWaiter, pods: PodLike[], recorded?: readonly RoomWaiter[]): string | null {
   const block = roomBlock(roomTaken(pods, me.account, me.workspace ?? null, me.runId ?? null), me.needGiB, me.limits, me.needCpu, me.needDisk ?? 0);
   return block?.why ?? waitYourTurn(me, [...waiters], pods, recorded);
 }
@@ -471,6 +482,8 @@ export interface AdmitOptions {
    *  only this process's: the stop is usually written by another (the web
    *  tier), and the steps waiting here are the worker's. */
   stopped?: () => boolean;
+  /** The run has finished or disappeared. */
+  gone?: () => boolean;
   limits?: RoomLimits;
   /** The run namespace's pods, or null when the cluster did not answer. */
   listPods: () => Promise<PodLike[] | null>;
@@ -496,7 +509,7 @@ export interface AdmitOptions {
   /** Steps waiting for room on the run records — another worker's, and
    *  those whose runs wait in the queue. Its own is among them; the same
    *  `key` is never ahead of itself. */
-  recorded?: () => Promise<RoomWaiter[]>;
+  recorded?: () => Promise<RoomWaiter[] | undefined>;
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -510,7 +523,7 @@ export interface AdmitOptions {
  * only one no wait can cure (too big, or stopped). A wait for room has no
  * time limit: the 30-minute failure (FOLDRUN_ROOM_WAIT_SEC) is gone.
  */
-export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: boolean) => void; waitedMs: number } | { failed: string } | { deferred: string }> {
+export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: boolean) => void; waitedMs: number } | { failed: string; gone?: true } | { deferred: string }> {
   const limits = o.limits ?? roomLimits();
   const needCpu = o.needCpu ?? 0;
   const needDisk = o.needDisk ?? 0;
@@ -521,7 +534,7 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const pollMs = o.pollMs ?? 2000;
   const start = now();
-  const me: RoomWaiter = { account: o.account, workspace: o.workspace ?? null, runId: o.runId ?? null, ...(o.key ? { key: o.key } : {}), since: o.since ?? start, needGiB: o.needGiB, needCpu, needDisk, limits };
+  const me: RoomWaiter = { account: o.account, workspace: o.workspace ?? null, runId: o.runId ?? null, ...(o.key ? { key: o.key } : {}), since: o.since ?? start, joinedAt: start, needGiB: o.needGiB, needCpu, needDisk, limits };
   waiters.add(me);
   let lastSaid = "";
   let saidAt = 0;
@@ -537,12 +550,18 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
       // it and the other nineteen of a fan-out started anyway, and a stop
       // from the web tier never reached the worker's waiters at all.
       let isStopped = !!o.runId && stopped.has(o.runId);
+      let isGone = false;
+      if (!isStopped && o.gone) {
+        try { isGone = isStopped = o.gone(); } catch { /* a read error cannot establish that the run is gone */ }
+      }
       if (!isStopped && o.stopped) {
         try { isStopped = o.stopped(); } catch { /* an unreadable record is not a stop */ }
       }
       if (isStopped) {
         unlock();
-        return { failed: "stopped while waiting for room to start" };
+        // A run that ended elsewhere gets no line: the caller's emit saves
+        // the run, and its copy is the stale running one.
+        return isGone ? { failed: "the run ended while this step waited for room", gone: true } : { failed: "stopped while waiting for room to start" };
       }
       const pods = await o.listPods();
       // A cluster that does not answer is not a full one: go ahead, and let
@@ -559,9 +578,9 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
       const block = taken ? roomBlock(taken, o.needGiB, limits, needCpu, needDisk) : null;
       let why = unread ?? block?.why ?? null;
       if (!why && pods) {
-        let recorded: RoomWaiter[] = [];
-        try { recorded = (await o.recorded?.()) ?? []; } catch { /* unreadable records order nothing */ }
-        why = waitYourTurn(me, [...waiters], pods, recorded);
+        let recorded: RoomWaiter[] | undefined;
+        try { recorded = await o.recorded?.(); } catch { /* unreadable records order nothing */ }
+        why = waitYourTurn(me, [...waiters], pods, recorded, now());
       }
       let dropReservation: ((created: boolean) => Promise<void>) | null = null;
       if (!why && pods && o.commit) {
@@ -574,8 +593,20 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
           why = "the organization's room could not be reserved just now";
         }
       }
+      if (!why && o.gone) {
+        let ended = false;
+        try { ended = o.gone(); } catch { /* unreadable: not gone */ }
+        if (ended) {
+          unlock();
+          if (dropReservation) void dropReservation(false).catch(() => undefined);
+          return { failed: "the run ended while this step waited for room", gone: true };
+        }
+      }
       if (!why) {
-        if (lastSaid) o.emit(`room: starting after ${Math.round((now() - start) / 1000)}s waiting`);
+        // A failed line must not strand the lock: the caller's release() is the only unlock.
+        try {
+          if (lastSaid || o.since != null) o.emit(`room: starting after ${Math.round(Math.max(0, now() - me.since) / 1000)}s waiting`);
+        } catch { /* the line is a courtesy */ }
         const drop = dropReservation;
         return {
           release: (created = true) => {

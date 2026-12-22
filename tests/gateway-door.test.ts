@@ -1613,12 +1613,12 @@ test("foldrun/<tier>: foldrun code's tier words, from models.code.tiers, else th
   const prev = process.env.FOLDRUN_MODEL_CODE_TIERS;
   try {
     delete process.env.FOLDRUN_MODEL_CODE_TIERS;
-    assert.equal(door.codeTierModel("foldrun/default"), "claude-sonnet-5-5");
+    assert.equal(door.codeTierModel("foldrun/default"), "claude-sonnet-5-6");
     assert.equal(door.codeTierModel("claude-sonnet-5-5"), null, "not a tier word");
     assert.equal(door.codeTierModel("foldrun/huge"), "");
     let r = door.routeOf("POST", "/v1/messages", body("foldrun/max"));
     assert.ok("provider" in r && r.provider === "anthropic");
-    assert.equal(modelOf(r), "claude-opus-5-5");
+    assert.equal(modelOf(r), "claude-opus-5-6");
     process.env.FOLDRUN_MODEL_CODE_TIERS = "fast=deepseek/deepseek-v4-flash,default=kimi/kimi-k3";
     r = door.routeOf("POST", "/v1/messages", body("foldrun/default"));
     assert.ok("provider" in r && r.provider === "moonshot");
@@ -1626,7 +1626,7 @@ test("foldrun/<tier>: foldrun code's tier words, from models.code.tiers, else th
     r = door.routeOf("POST", "/v1/messages", body("foldrun/fast"));
     assert.ok("provider" in r && r.provider === "deepseek");
     r = door.routeOf("POST", "/v1/messages", body("foldrun/max"));
-    assert.equal(modelOf(r), "claude-opus-5-5", "a tier left out keeps its Claude model");
+    assert.equal(modelOf(r), "claude-opus-5-6", "a tier left out keeps its Claude model");
     r = door.routeOf("POST", "/v1/messages", body("foldrun/huge"));
     assert.ok("error" in r && r.status === 400);
   } finally {
@@ -4277,6 +4277,33 @@ test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a
   assert.match(refused, /kind=safeguards/);
 });
 
+test("Messages advertises all web versions and refuses unknown dates", async (t) => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_versions", { id: "versions" });
+  keys(table);
+  t.after(() => door.setGatewayKeyLookupForTests(null));
+  for (const stream of [false, true]) {
+    const type = "web_fetch_20990101";
+    const body = { model: "claude-x", stream, max_tokens: 100, tools: [{ type }], messages: [{ role: "user", content: "hi" }] };
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      url: "/v1/messages", method: "POST", complete: true, headers: { "x-api-key": "mda_versions" },
+    });
+    const res = new door.GatewayResponseForTests();
+    const output = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const raw = await output;
+    assert.equal(res.statusCode, 400, raw);
+    assert.match(raw, /not offered/);
+    const offered = res.getHeader("foldrun-server-tools")!.split(",");
+    for (const current of ["web_search_20250305", "web_search_20260209", "web_search_20260318", "web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318", "model_debate_20261127", "code_review_20261127"]) {
+      assert.ok(offered.includes(current), current);
+    }
+    assert.ok(!offered.includes(type));
+  }
+});
+
 // With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
 test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async (t) => {
   // postgres-live.test.ts drops every table of this database: take turns.
@@ -4318,6 +4345,15 @@ test("a door call writes its row, and the trace keeps the tool input only while 
     setTraceCopy(tenant, null);
   });
 });
+
+for (const type of ["tool", "any"]) {
+  test("forced file_generate selects paid preflight with " + type, async () => {
+    const { serverToolsOf } = await import("../src/server-tools.ts");
+    const file = { type: "file_generate_20261222", name: "file_generate" };
+    const body = { tools: [file], tool_choice: type === "any" ? { type } : { type, name: file.name } };
+    assert.equal(door.forcedPaidTool(body, serverToolsOf(body)!)?.name, file.name);
+  });
+}
 
 test("forcing either code_execution sub-tool selects its paid preflight", async () => {
   const { serverToolsOf, EXEC_BASH, EXEC_EDITOR } = await import("../src/server-tools.ts");
@@ -4718,4 +4754,89 @@ test("approved Converse models retain target cache restrictions under public nam
       assert.equal(JSON.stringify(sent.toolConfig).includes("cachePoint"), keepTool, id);
     }
   });
+});
+
+test("a run's call through the egress proxy is refused against its organization, not anonymously (21 Dec 2026, supply_busy alarm)", async () => {
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => void lines.push(String(a[0]));
+  try {
+    await withDoor({}, {}, async () => {
+      const srv = http.createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://x");
+        void door.serveModelCall(req, res, { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, {
+          method: "POST", pathname: url.pathname, search: url.search, customer: null, isGone: () => false,
+          meterAs: { tenant: "acme", kind: "run", runId: "run-1", step: 0 },
+          fromLease: { provider: "anthropic", test: false, secondModel: null },
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as { port: number }).port;
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: "{not json" });
+        assert.ok(r.status >= 400 && r.status < 500, String(r.status));
+        await r.text();
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    });
+  } finally {
+    console.warn = warn;
+  }
+  const refused = lines.filter((l) => l.startsWith("[ops] gateway.refused"));
+  assert.ok(refused.length > 0, lines.join("\n"));
+  assert.ok(refused.every((l) => /tenant=acme/.test(l) && /surface=egress/.test(l)), refused.join("\n"));
+});
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference
+// https://platform.claude.com/docs/en/api/beta/messages/create
+// https://platform.claude.com/docs/en/api/errors
+test("Messages validates dated tools, names and beta headers before routing or deferred injection", async (t) => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const table: Record<string, ApiKeyRow> = {};
+  const previousRpm = process.env.FOLDRUN_GATEWAY_RPM;
+  process.env.FOLDRUN_GATEWAY_RPM = "300";
+  t.after(() => {
+    if (previousRpm === undefined) delete process.env.FOLDRUN_GATEWAY_RPM;
+    else process.env.FOLDRUN_GATEWAY_RPM = previousRpm;
+  });
+  add(table, "mda_toolrules", { id: "toolrules" });
+  keys(table);
+  t.after(() => door.setGatewayKeyLookupForTests(null));
+  const web = { type: "web_search_20250305", name: "web_search" };
+  const bad: [Record<string, unknown>, RegExp][] = [
+    [{ type: "computer_20990101", name: "computer" }, /tools\.1\.type/],
+    [{ type: "bash_20250124", name: "Bash" }, /tools\.1\.name.*bash/],
+    [{ type: "browser_toolset_20260801", name: "browser" }, /tools\.1\.name/],
+    [{ type: "computer_20251124", name: "computer" }, /computer-use-2025-11-24/],
+    [{ type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" }, /advisor-tool-2026-03-01/],
+    [{ ...web, name: "search" }, /tools\.1\.name.*web_search/],
+    [{ type: web.type }, /tools\.1\.name/],
+    [{ ...web, allowed_domains: [], blocked_domains: ["a.com"] }, /allowed_domains.*blocked_domains/],
+    [{ ...web, blocked_domains: [123] }, /blocked_domains\.0/],
+    [{ ...web, user_location: { type: "approximate", country: "ZZ" } }, /user_location.country/],
+  ];
+  for (const [name, date] of Object.entries({ web_browse: "20251125", file_extract: "20261129", docs_read: "20261201",
+    code_run: "20261201", model_debate: "20261127", code_review: "20261127" })) {
+    bad.push([{ type: name + "_20990101", name }, /tools\.1\.type/], [{ type: name + "_" + date, name: "wrong" }, /tools\.1\.name/]);
+  }
+  for (const [tool, pattern] of bad) {
+    const body = { model: "claude-x", stream: true, max_tokens: 100, tools: [{ name: "mine", input_schema: { type: "object" } }, tool], messages: [{ role: "user", content: "hi" }] };
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      url: "/v1/messages", method: "POST", complete: true,
+      headers: { "x-api-key": "mda_toolrules", "anthropic-beta": "computer-use-2025-01-24", "foldrun-add-tools": "deferred" },
+    });
+    const res = new door.GatewayResponseForTests();
+    const output = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const raw = await output;
+    assert.equal(res.statusCode, 400, raw);
+    const data = JSON.parse(raw);
+    assert.equal(data.type, "error");
+    assert.equal(data.error.type, "invalid_request_error");
+    assert.match(data.error.message, pattern);
+    assert.deepEqual(Object.keys(data.error).sort(), ["message", "type"]);
+    assert.ok(data.request_id);
+  }
 });

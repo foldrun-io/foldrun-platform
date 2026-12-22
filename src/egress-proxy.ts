@@ -153,7 +153,7 @@ import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
-import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
+import { walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
 
@@ -203,6 +203,7 @@ interface Lease {
   /** tools: [text] — the step's agent may send files to the extraction
    *  service through `/text/<lease>`; every other lease is refused there. */
   text?: boolean;
+  generate?: { limits: Record<string, number>; maxUsd: number | null };
   /** tools: [debate, review] (FOL-418) — the only second-model tools, and
    *  the one model, the gateway serves through this lease. The runner wrote
    *  it from the agent file; a call through the lease asking for anything
@@ -637,7 +638,7 @@ export const leaseV2 = () => process.env.FOLDRUN_EGRESS_LEASE_V2 === "1";
 const grantAad = (id: string, tenant: string, runId: string) => `${id}|${tenant}|${runId}`;
 
 /** The lease fields beside the grant, one spelling for both record shapes. */
-type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; meter?: string; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; secondModel?: SecondModelGrant; job?: HostJob };
+type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; meter?: string; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; generate?: { limits: Record<string, number>; maxUsd: number | null }; secondModel?: SecondModelGrant; job?: HostJob };
 const recordOf = (l: Lease): LeaseRecord => ({
   tenant: l.tenant,
   runId: l.runId,
@@ -648,6 +649,7 @@ const recordOf = (l: Lease): LeaseRecord => ({
   ...(l.meter ? { meter: l.meter } : {}),
   ...peerFields(l),
   ...delegateFields(l),
+  ...(l.generate ? { generate: l.generate } : {}),
   ...(l.text === true ? { text: true } : {}),
   ...secondModelFields(l),
   ...jobFields(l),
@@ -667,6 +669,7 @@ const leaseOf = (token: string, key: string, rec: LeaseRecord, grant: EgressGran
   ...(typeof rec.meter === "string" ? { meter: rec.meter } : {}),
   ...peerFields(rec),
   ...delegateFields(rec),
+  ...(rec.generate ? { generate: rec.generate } : {}),
   ...(rec.text === true ? { text: true } : {}),
   ...secondModelFields(rec),
   ...jobFields(rec),
@@ -1098,7 +1101,7 @@ const guardedStore: LeaseStore = {
 const store = (): LeaseStore => (cacheEnabled() ? guardedStore : memoryStore);
 
 /** The doors a lease is opened at (openLease). */
-type LeaseDoor = "forward" | "e" | "live" | "identity" | "operator" | "browse" | "search" | "text" | "second";
+type LeaseDoor = "forward" | "e" | "live" | "identity" | "operator" | "browse" | "search" | "text" | "generate" | "second";
 
 /**
  * A lease, as one door may use it. A lease with a `purpose` (one job with no
@@ -1428,7 +1431,7 @@ export const egressHooks: EgressHooks = {
     for (const id of all) await closeQuestion(tenant, runId, id);
   },
   delegations: serveDelegations,
-  async lease({ tenant, runId, grant, test, step, meter, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number; meter?: string }) {
+  async lease({ tenant, runId, grant, test, step, meter, agent, peers, who, delegates, text, generate, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number; meter?: string }) {
     const base = egressUrl();
     if (!base) return null;
     const token = newToken();
@@ -1459,6 +1462,7 @@ export const egressHooks: EgressHooks = {
       ...(typeof meter === "string" && meter ? { meter } : {}),
       ...peerFields({ agent, peers }),
       ...delegateFields({ delegates }),
+      ...(generate ? { generate } : {}),
       ...(text === true ? { text: true } : {}),
       ...secondModelFields({ secondModel }),
       ...jobFields({ job }),
@@ -3124,7 +3128,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
       return answer(503, { error: "unavailable", message: "second: the step's trail could not be written; nothing was sent" });
     }
     const leaseKey = lease.key;
-    const reserve = (t: "debate" | "review", worstUsd: number) => reserveSecond(leaseKey, t, grant.uses?.[t] ?? null, grant.maxUsd ?? null, worstUsd);
+    const reserve = (t: "debate" | "review", worstUsd: number) => reservePaidTool(leaseKey, t, grant.uses?.[t] ?? null, grant.maxUsd ?? null, worstUsd);
     const out = await secondOpinionOfRun({ req, who, payer, customer, testRun: lease.test === true, isGone: () => gone, firstProvider, model: grant.model, tools: grant.tools, reserve }, body);
     const cost = typeof out.body.cost_usd === "number" ? ` ($${out.body.cost_usd.toFixed(6)})` : "";
     // What the step spent, as the door counted it: the runner adds these up at the step's end, so a reply lost
@@ -3175,15 +3179,20 @@ async function forgetSecond(key: string): Promise<void> {
  * same dollar. Settled afterwards to what the call cost; null gives the hold back (nothing was sent). A
  * store that cannot answer refuses: nothing is sent unheld.
  */
-async function reserveSecond(key: string, tool: "debate" | "review", usesCap: number | null, maxUsd: number | null, worstUsd: number): Promise<{ ok: true; settle: (usd: number | null) => Promise<void> } | { ok: false; why: string }> {
-  const worst = Math.ceil(worstUsd * MICRO);
-  const capMicro = maxUsd === null ? -1 : Math.floor(maxUsd * MICRO);
+async function reservePaidTool(key: string, tool: "debate" | "review" | `generate.${string}`, usesCap: number | null, maxUsd: number | null, worstUsd: number, generateCap?: number): Promise<{ ok: true; settle: (usd: number | null) => Promise<void> } | { ok: false; why: string }> {
+  // Recover exact whole micros only when they round-trip to the quoted dollars.
+  const micros = (usd: number, round: (n: number) => number) => {
+    const nearest = Math.round(usd * MICRO);
+    return nearest / MICRO === usd ? nearest : round(usd * MICRO);
+  };
+  const worst = micros(worstUsd, Math.ceil);
+  const capMicro = maxUsd === null ? -1 : micros(maxUsd, Math.floor);
   const field = `uses:${tool}`;
   const said = (code: number) =>
-    code === -1
+    code === -5 ? "Generate limit reached" : code === -1
       ? `limits: ${tool} ${usesCap} — this step has used every ${tool} it may`
       : code === -3
-        ? "one debate or review at a time in a step — ask again when the last one has answered"
+        ? (tool.startsWith("generate.") ? "one paid tool call at a time in a step" : "one debate or review at a time in a step — ask again when the last one has answered")
         : code === -4
           ? "the step this lease belonged to is over"
         : `this ${tool} could cost up to $${worstUsd.toFixed(4)}, past what the step's budget has left`;
@@ -3197,20 +3206,23 @@ async function reserveSecond(key: string, tool: "debate" | "review", usesCap: nu
 redis.call('EXPIRE', KEYS[1], ARGV[5])
 if redis.call('HGET', KEYS[1], 'closed') == '1' then return -4 end
 if tonumber(redis.call('HGET', KEYS[1], 'busy') or '0') > 0 then return -3 end
+if tonumber(ARGV[6]) >= 0 and tonumber(redis.call('HGET', KEYS[1], 'generated') or '0') >= tonumber(ARGV[6]) then return -5 end
 local u = redis.call('HINCRBY', KEYS[1], ARGV[1], 1)
 if tonumber(ARGV[2]) >= 0 and u > tonumber(ARGV[2]) then redis.call('HINCRBY', KEYS[1], ARGV[1], -1) return -1 end
 local m = redis.call('HINCRBY', KEYS[1], 'micro', ARGV[3])
 if tonumber(ARGV[4]) >= 0 and m > tonumber(ARGV[4]) then redis.call('HINCRBY', KEYS[1], 'micro', -tonumber(ARGV[3])) redis.call('HINCRBY', KEYS[1], ARGV[1], -1) return -2 end
+if tonumber(ARGV[6]) >= 0 then redis.call('HINCRBY', KEYS[1], 'generated', 1) end
 redis.call('HINCRBY', KEYS[1], 'busy', 1)
 return 1`;
-    const code = Number(await cache()!.eval(script, 1, k, field, String(usesCap ?? -1), String(worst), String(capMicro), String(SECOND_COUNT_TTL_SEC)));
+    const code = Number(await cache()!.eval(script, 1, k, field, String(usesCap ?? -1), String(worst), String(capMicro), String(SECOND_COUNT_TTL_SEC), String(generateCap ?? -1)));
     if (code < 0) return { ok: false, why: said(code) };
     return {
       ok: true,
       settle: async (usd) => {
         const m = cache()!.multi().hincrby(k, "busy", -1);
+        if (usd === null && generateCap !== undefined) m.hincrby(k, "generated", -1);
         if (usd === null) m.hincrby(k, "micro", -worst).hincrby(k, field, -1);
-        else m.hincrby(k, "micro", Math.ceil(usd * MICRO) - worst);
+        else m.hincrby(k, "micro", micros(usd, Math.ceil) - worst);
         await m.exec();
       },
     };
@@ -3220,6 +3232,10 @@ return 1`;
   if (st.busy) return { ok: false, why: said(-3) };
   if (usesCap !== null && (st.uses[field] ?? 0) + 1 > usesCap) return { ok: false, why: said(-1) };
   if (capMicro >= 0 && st.micro + worst > capMicro) return { ok: false, why: said(-2) };
+  if (generateCap !== undefined) {
+    if ((st.uses.generated ?? 0) >= generateCap) return {ok:false, why:said(-5)};
+    st.uses.generated = (st.uses.generated ?? 0) + 1;
+  }
   memorySeconds.set(key, st);
   st.uses[field] = (st.uses[field] ?? 0) + 1;
   st.micro += worst;
@@ -3229,9 +3245,10 @@ return 1`;
     settle: async (usd) => {
       st.busy = false;
       if (usd === null) {
+        if (generateCap !== undefined) st.uses.generated = (st.uses.generated ?? 1) - 1;
         st.micro -= worst;
         st.uses[field] = (st.uses[field] ?? 1) - 1;
-      } else st.micro += Math.ceil(usd * MICRO) - worst;
+      } else st.micro += micros(usd, Math.ceil) - worst;
     },
   };
 }
@@ -3489,6 +3506,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (identity) return handleIdentity(req, res, identity, deny);
   const searchDoor = parseSearchDoorPath(req.url ?? "");
   if (searchDoor) return handleSearchDoor(req, res, searchDoor);
+  const generateDoor = /^\/generate\/([A-Za-z0-9_-]{16,})$/.exec(req.url ?? "");
+  if (generateDoor) return handleGenerateDoor(req, res, generateDoor[1]);
   const textDoor = parseTextDoorPath(req.url ?? "");
   if (textDoor) return handleTextDoor(req, res, textDoor);
   const secondDoor = parseSecondDoorPath(req.url ?? "");
@@ -3733,7 +3752,7 @@ async function prepareRequest(
   // A supply grant (foldrun's models) carries no value: the platform's key
   // for its provider is read from this process's environment, here, per
   // request — never from the lease, so Redis never holds it.
-  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? (bedrockEnabled && usesBedrockSupply(g.supply.provider) ? "" : supplyKeyOf(g.supply.provider) ?? "") : g.value;
+  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? (bedrockEnabled ? "" : supplyKeyOf(g.supply.provider) ?? "") : g.value;
   // Each secret's grant value as this request found it: what a rotation
   // during its refresh belongs to, whatever the grant says by then.
   const bases: Record<string, string> = { ...raw };
@@ -3996,7 +4015,7 @@ async function forwardExchange(
     // own login path (serveModelCall), counted in the plan's windows.
     // A lease from before the door (the provider's own host): served as it
     // was until such leases have drained.
-    if (via === "login" || (bedrockEnabled && usesBedrockSupply(providerName))) {
+    if (via === "login" || bedrockEnabled) {
       const placedLogin = placementProblem(provider, name, req.headers);
       if (placedLogin) return refuse(403, placedLogin);
       return forwardToDoor(req, res, lease, parsed.target, name, providerName, via, started, refuse);
@@ -4488,11 +4507,11 @@ async function forwardToDoor(
     // The lease's own decision goes with the call: its provider (a model of
     // another is refused), its credential (never re-decided at the door),
     // and whether it is a test.
-    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => false, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
+    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => res.destroyed || req.aborted, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
   } finally {
     await slot.release();
   }
-  const label = via === "login" ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
+  const label = via === "login" && !walletBedrockEnabled() ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
   await store()
     .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${label})`, ms: Date.now() - started, secrets: [name] })
     .catch(() => {});
@@ -5685,4 +5704,83 @@ export function stopEgressProxy(): Promise<void> {
     closeAllExchanges();
     s.close(() => resolve());
   });
+}
+
+export async function handleGenerateDoor(
+  req: http.IncomingMessage, res: http.ServerResponse, token: string,
+  { append = strictAppend, reserve = reservePaidTool } = {},
+) {
+  let cost: number | undefined = 0;
+  const fail = (status: number, error: string) => {
+    req.resume();
+    res.writeHead(status, {
+      "content-type": "application/json",
+      ...(cost === undefined ? {} : { "x-foldrun-cost-usd": String(cost) }),
+    });
+    res.end(JSON.stringify({error}));
+  };
+  if (req.method !== "POST") return fail(405, "POST a generate request.");
+  const stop = new AbortController();
+  res.once("close", () => {
+    if (!res.writableEnded) stop.abort();
+  });
+  const { generate, GenerateError, GENERATE_MAX, prepareGenerate } = await import("./generate.ts");
+  try {
+    const lease = await openLease(token, "generate");
+    if (!lease) return fail(401,"Expired lease.");
+    if (!lease.generate) return fail(403,"This agent needs tools: [generate].");
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > GENERATE_MAX) return fail(413,"Generate input exceeds 4 MiB.");
+      chunks.push(chunk);
+    }
+    if ((await openLease(token,"generate"))?.key !== lease.key) return fail(401,"Expired lease.");
+    let input;
+    try {
+      // Keep numeric tokens intact through prepareGenerate's JSON.stringify.
+      // Only the top-level budget is consumed as a number by the proxy.
+      // Node 22 supports raw JSON, ahead of the project's ES2023 typings.
+      const json = JSON as JSON & {
+        rawJSON(source: string): object;
+        isRawJSON(value: unknown): boolean;
+      };
+      input = JSON.parse(Buffer.concat(chunks).toString(), (_key, value, context?: { source?: string }) => {
+        if (typeof value !== "number") return value;
+        if (!context?.source) throw new Error("Missing numeric source");
+        return String(value) === context.source ? value : json.rawJSON(context.source);
+      });
+      if (json.isRawJSON(input?.max_usd)) input.max_usd = Number(input.max_usd.rawJSON);
+    } catch { return fail(400,"Send JSON."); }
+    const {format, usd} = prepareGenerate(input);
+    const key = `generate.${format}` as const;
+    const {limits, maxUsd} = lease.generate;
+    const reserved = await reserve(lease.key, key, limits[key] ?? null, maxUsd, usd, limits.generate);
+    if (!reserved.ok) return fail(429,reserved.why);
+    let result: { bytes: Buffer; usd: number } | undefined;
+    try {
+      await append(lease.key, {kind:"line", text:key + " quote USD " + usd});
+      stop.signal.throwIfAborted();
+      result = await generate({...input,max_usd:usd}, {who:leaseToolPayer(lease)}, async (bytes, _name, usd) => {
+        stop.signal.throwIfAborted();
+        // Returning from save starts paid settlement, which may lose its acknowledgement.
+        if (usd > 0) cost = undefined;
+        return { bytes, usd };
+      }, stop.signal);
+      cost = result.usd;
+      await append(lease.key, {kind:"line", text:`generate spent: ${format} $${result.usd.toFixed(6)}`})
+        .catch(err => opsError("egress.generate_spend_line_failed", err, {runId:lease.runId}));
+    } finally {
+      // An unacknowledged paid settlement still consumes the step reservation.
+      await reserved.settle(cost === undefined ? usd : result?.usd ?? null)
+        .catch(err => opsError("egress.generate_settle_failed", err, {runId:lease.runId}));
+    }
+    res.writeHead(200, {"content-type":"application/octet-stream","cache-control":"no-store","x-foldrun-cost-usd":String(result.usd)});
+    res.end(result.bytes);
+  } catch (e) {
+    if (stop.signal.aborted) return;
+    if (e instanceof GenerateError) return fail(e.status,e.message);
+    return fail(503,"Generate unavailable.");
+  }
 }

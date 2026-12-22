@@ -272,8 +272,8 @@ export function certDispatcher(c: ClientCert, bound = false): Agent {
 /** Refuse before connecting when the URL names an internal host outright —
  *  an IP literal skips DNS, so the lookup above would never see it. Null
  *  when the URL may be fetched. */
-export function refuseInternalUrl(url: string): string | null {
-  if (privateAllowed()) return null;
+export function refuseInternalUrl(url: string, publicOnly = false): string | null {
+  if (!publicOnly && privateAllowed()) return null;
   let host: string;
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -480,7 +480,7 @@ let plainAgent: Agent | null = null;
  *  caller says): past it the body errors with ResponseTooLarge, never ends
  *  short as if whole. Infinity for a caller that streams with its own
  *  limits (the egress proxy). */
-export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number; bound?: boolean; count?: WireCount } = {}): Promise<Response> {
+export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number; bound?: boolean; count?: WireCount; publicOnly?: boolean } = {}): Promise<Response> {
   const maxBytes = opts.maxBytes ?? MAX_BYTES;
   const mode = init.redirect ?? "follow";
   let current = url;
@@ -489,9 +489,9 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
   let body = init.body;
   const headers = new Headers(init.headers);
   for (let hop = 0; ; hop++) {
-    const why = refuseInternalUrl(current);
+    const why = refuseInternalUrl(current, opts.publicOnly);
     if (why) throw new PrivateAddressError(hop ? `redirected to ${why}` : why);
-    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert, opts.bound === true, opts.count);
+    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert, opts.bound === true, opts.count, opts.publicOnly);
     const location = res.headers.get("location");
     if (!REDIRECTS.has(res.status) || !location || mode === "manual") return capBody(res, maxBytes, current);
     if (mode === "error") {
@@ -530,13 +530,13 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
  *  "public" first hop in front of a loopback server. */
 export const hop_ = { fetch: fetchOnce };
 
-async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false, count?: WireCount): Promise<Response> {
+async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false, count?: WireCount, publicOnly = false): Promise<Response> {
   const via = (d: Dispatcher) => (count ? counted(d, count) : d);
   // A client certificate rides on its own guarded dispatcher (certDispatcher).
   if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: via(certDispatcher(clientCert, bound)) } as never)) as unknown as Response;
   // A site-bound secret never goes to this machine, whatever the policy.
   if (bound) return (await undiciFetch(url, { ...init, dispatcher: via(boundDispatcher()) } as never)) as unknown as Response;
-  if (privateAllowed()) {
+  if (!publicOnly && privateAllowed()) {
     if (!count) return fetch(url, init);
     // Counted: undici's own fetch on a plain agent of this package, so the
     // counting hook and the fetch are the same version.

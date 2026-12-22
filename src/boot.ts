@@ -17,7 +17,7 @@ import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { blobStore } from "../../foldrun-core/src/blob-store.ts";
-import { verifyProjectMoveRestore } from "./project-move-restore.ts";
+import { moveRestoreCheckApplies, verifyProjectMoveRestore } from "./project-move-restore.ts";
 import { installPlatform } from "./index.ts";
 import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
@@ -475,7 +475,6 @@ async function prepareOnce(): Promise<void> {
       else opsError("db.migration_failed", err);
       throw err;
     }
-    await verifyProjectMoveRestore(blobStore());
     // Where each workspace's records live, followed and acknowledged every
     // second for as long as this process runs, in either FOLDRUN_RECORDS
     // mode: an import (here or on another pod) waits for that acknowledgement
@@ -488,6 +487,10 @@ async function prepareOnce(): Promise<void> {
   // A store that will not answer leaves the environment in charge — the
   // behaviour before settings existed — and the poll keeps trying.
   await startSettings();
+  // A restored database checked against the project moves' witnesses, by the
+  // pods that serve projects and only while moves can run (prod, 22 Dec 2026:
+  // every egress pod exited at boot on the listing, which its role may not do).
+  if (databaseEnabled() && moveRestoreCheckApplies(roleOf(), setting("projects.move_execution") === true)) await verifyProjectMoveRestore(blobStore());
   // A pod with no shared volume needs every storage switch on; one that is
   // off is said at once and whenever the set changes (Kousha's review,
   // 14 Nov 2026: nothing checked, and the fallbacks wrote to the emptyDir).
@@ -759,7 +762,7 @@ async function startLoopsOnce(): Promise<void> {
       if (!x.extractConfigured() && !toolsOnDemand()) return;
       const m = await import("./media-reads.ts");
       // In the account's extraction slot, held while the parser reads (its pod kept up while it does).
-      // The options and the parser's facts travel in the row for foldrun_extract (FOL-519); a gateway call's
+      // The options and the parser's facts travel in the row for file_extract (FOL-519); a gateway call's
       // attached files send none and read only the text.
       // A paid read (FOL-569) is held and charged here, on the payer its row names; a row with none is a gateway
       // call's attached files (media: text, not charged) or an install that does not charge.

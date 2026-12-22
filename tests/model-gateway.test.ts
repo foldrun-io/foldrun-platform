@@ -1402,12 +1402,12 @@ async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: 
   }
 }
 
-test("one door: a lease granted debate (FOL-444) still may not declare foldrun_debate on its own model calls — only the /second door answers it", async () => {
+test("one door: a lease granted debate (FOL-444) still may not declare model_debate on its own model calls — only the /second door answers it", async () => {
   await withDoorLease(undefined, async ({ url, up }) => {
     const res = await fetch(`${url}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": PH },
-      body: JSON.stringify({ model: "claude-x", max_tokens: 4000, tools: [{ type: "foldrun_debate_20261127", name: "foldrun_debate", model: "openai/gpt-x" }], messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "claude-x", max_tokens: 4000, tools: [{ type: "model_debate_20261127", name: "model_debate", model: "openai/gpt-x" }], messages: [{ role: "user", content: "hi" }] }),
     });
     assert.equal(res.status, 400, await res.clone().text());
     assert.match(await res.text(), /server_tool_not_offered/);

@@ -119,7 +119,7 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
   const open = (args: string[], line: (fields: string[]) => void, pause = PAUSE_FIRST_MS) => {
     if (stopped) return;
     const started = Date.now();
-    const child = spawn(kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
     children.add(child);
     let rest = "";
     child.stdout!.on("data", (c: Buffer) => {

@@ -142,7 +142,7 @@ const TRANSFER_MS = 10 * 60_000;
 
 function podSh(p: PodPlace, sh: string): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), execArgs(p, sh, false), { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), execArgs(p, sh, false), { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
@@ -155,7 +155,7 @@ function podSh(p: PodPlace, sh: string): Promise<{ status: number | null; out: s
 /** A local file into a command's stdin in the pod. */
 function fileIntoPod(p: PodPlace, file: string, sh: string): Promise<{ status: number | null; err: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), execArgs(p, sh, true), { stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), execArgs(p, sh, true), { stdio: ["pipe", "ignore", "pipe"] });
     let err = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), TRANSFER_MS);
     child.stderr.on("data", (c: Buffer) => (err = (err + c.toString()).slice(-2000)));
@@ -171,7 +171,7 @@ function fileIntoPod(p: PodPlace, file: string, sh: string): Promise<{ status: n
 /** A command's stdout in the pod into a local file, hashed on the way, and cut off past `max`. */
 function podIntoFile(p: PodPlace, sh: string, dest: string, max: number): Promise<{ ok: boolean; bytes: number; sha256: string; why: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), execArgs(p, sh, false), { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), execArgs(p, sh, false), { stdio: ["ignore", "pipe", "pipe"] });
     const out = fs.createWriteStream(dest);
     const hash = crypto.createHash("sha256");
     let bytes = 0;

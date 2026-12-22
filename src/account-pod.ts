@@ -372,7 +372,7 @@ export function policyManifests(k: AccountPodKind, seg: string): object[] {
 // status null — a caller that might have made something deletes it.
 export function kc(args: string[], input?: string, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<{ status: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     let err = "";
     const stop = () => child.kill("SIGKILL");

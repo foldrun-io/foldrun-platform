@@ -24,6 +24,7 @@ data/
 /src/credits.ts
 /src/operator-levers.ts
 /src/credit-units.ts
+/src/credit-words.ts
 /src/pricing.ts
 /src/model-settle.ts
 /src/stripe-api.ts

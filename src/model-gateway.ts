@@ -36,9 +36,9 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
+import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1235,7 +1235,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1245,6 +1245,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (ent.kind === "exempt" && ent.reason === "operator") return null;
   const sub = await subscriptionRefusal(tenant, null, ent);
   if (sub) return sub;
+  // A local catalogue has no provider or charge to reserve.
+  if (provider === null) return null;
   // A wallet-only model (owner, 10 Dec 2026): top-ups, or nothing — the
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
@@ -1391,9 +1393,14 @@ export type ExtractHold =
  * or no billing: nothing held.
  */
 export async function holdExtractCall(who: CallWho, provider: SupplyProviderName | null, usd: number): Promise<ExtractHold> {
+  return holdFileCall(who, provider, usd, "tool:extract");
+}
+
+/** A single bounded file job. Its ledger label preserves the format for Generate. */
+export async function holdFileCall(who: CallWho, provider: SupplyProviderName | null, usd: number, model: "tool:extract" | `tool:generate.${string}`): Promise<ExtractHold> {
   const none: ExtractHold = { ok: true, holdId: null, touch: async () => {}, settle: async () => {} };
   if (!(usd > 0) || !Number.isFinite(usd)) return none;
-  const held = await holdCodeCall(who, provider, usd, 0, "tool:extract");
+  const held = await holdCodeCall(who, provider, usd, 0, model);
   if (!held.ok) return held;
   if (!held.holdId) return none;
   const first = held.holdId;
@@ -1628,8 +1635,11 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
-  const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
-  if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
+  const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
+  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
+  const poolFirst = claudePoolFirst(who.tenant, provider);
+  const missingWalletSupply = managed && !offer && !poolFirst;
+  if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
@@ -1698,7 +1708,7 @@ async function admit(
   // monthly limit with this call's charge in — read under the plan lock, so
   // calls at once at the last dollar cannot all fit (23 Nov 2026).
   const onExtra = async (reason: string): Promise<Outcome> => {
-    if (managed && (!offer || fast)) return { refuse: unavailable };
+    if (missingWalletSupply) return { refuse: unavailable };
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
     // The balance is a prepaid limit even without a monthly cap. Check and
@@ -1849,5 +1859,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, provider === "anthropic" && anthropicViaGateway(who.tenant)) } : {}) };
+  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst) } : {}) };
 }

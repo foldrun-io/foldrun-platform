@@ -65,7 +65,7 @@ export function accountFolders(root: string = dataRoot()): string[] {
     if (!isDir) continue;
     for (const w of ["workspaces", "projects"]) {
       try {
-        fs.statSync(path.join(dir, w));
+        fs.statSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dir, w));
         out.push(name);
         break;
       } catch (err) {

@@ -77,7 +77,7 @@ export const TOOL_CALLERS = ["foldrun-web", "foldrun-worker", "foldrun-egress"] 
 /** Whisper's callers: the same, and the gateway (`/talk`). */
 export const STT_CALLERS = [...TOOL_CALLERS, "foldrun-gateway"] as const;
 
-export type ToolName = "extract" | "stt-gen" | "stt-fa";
+export type ToolName = "generate" | "extract" | "stt-gen" | "stt-fa";
 
 /** One kind of tool pod: its names, its port, its image, its container. */
 export interface ToolKind {
@@ -165,7 +165,24 @@ export const STT_GEN: ToolKind = {
 
 export const STT_FA: ToolKind = { ...STT_GEN, tool: "stt-fa", prefix: "foldrun-stt-fa", pod: whisper("fa") };
 
-export const KINDS: readonly ToolKind[] = [EXTRACT, STT_GEN, STT_FA];
+export const GENERATE: ToolKind = {
+  tool: "generate", app: "foldrun-generate", prefix: "foldrun-generate", port: 8091,
+  callers: STT_CALLERS, image: env => env.FOLDRUN_GENERATE_IMAGE,
+  fixed: env => !!env.FOLDRUN_GENERATE_URL,
+  pod: env => ({
+    securityContext: EXTRACT.pod(env).securityContext,
+    containers: [{
+      name: "generate", image: env.FOLDRUN_GENERATE_IMAGE, securityContext: locked,
+      ports: [{name:"http", containerPort:8091}],
+      volumeMounts: [{name:"scratch", mountPath:"/tmp"}],
+      resources: {requests:{cpu:"100m",memory:"256Mi"}, limits:{cpu:"1",memory:"1Gi"}},
+      readinessProbe: {httpGet:{path:"/health",port:8091},periodSeconds:3},
+    }],
+    volumes: [{name:"scratch",emptyDir:{sizeLimit:"128Mi"}}],
+  }),
+};
+export const generateOnDemandFor = (tenant: string, env = process.env) => kindOnDemand(GENERATE, env) && listed(tenant, env);
+export const KINDS: readonly ToolKind[] = [EXTRACT, STT_GEN, STT_FA, GENERATE];
 const kindOf = (tool: string) => KINDS.find((k) => k.tool === tool) ?? null;
 
 const num = (v: string | undefined, d: number) => {
@@ -388,7 +405,7 @@ export async function accountsWithLiveExtractions(): Promise<Set<string> | null>
 export async function toolsInUse(): Promise<Map<ToolName, Set<string>> | null> {
   const ex = await accountsWithLiveExtractions();
   if (ex === null) return null;
-  const out = new Map<ToolName, Set<string>>([["extract", ex], ["stt-gen", new Set()], ["stt-fa", new Set()]]);
+  const out = new Map<ToolName, Set<string>>([["generate", new Set()], ["extract", ex], ["stt-gen", new Set()], ["stt-fa", new Set()]]);
   try {
     const { rows } = await orm()!.execute<{ tenant: string; tool: string }>(sql`SELECT DISTINCT tenant, tool FROM tool_leases WHERE lease_until > now()`);
     for (const r of rows) out.get(r.tool as ToolName)?.add(r.tenant);
@@ -581,7 +598,7 @@ export async function waitForTool(tenant: string, signal: AbortSignal, env: Node
       if (signal.aborted) throw err;
       // not up yet: no Service, no endpoint, or the tool still loading
     }
-    if (Date.now() >= deadline) throw new ToolStartError(`the ${kind.tool === "extract" ? "text extraction" : "transcription"} pod did not start within ${Math.round(startMs / 1000)} s — try again`);
+    if (Date.now() >= deadline) throw new ToolStartError(`the ${kind.tool === "extract" ? "text extraction" : kind.tool === "generate" ? "generate" : "transcription"} pod did not start within ${Math.round(startMs / 1000)} s — try again`);
     await new Promise<void>((resolve) => {
       const t = setTimeout(resolve, wait);
       signal.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });

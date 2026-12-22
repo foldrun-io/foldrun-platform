@@ -1,4 +1,7 @@
 // Run against the platform data and revision store before deploying row 12.
+// It also names the model of an agent still on a retired tier word
+// (model: fast/default/max → haiku/sonnet/opus; 74 prod agents, 22 Dec 2026),
+// which every release reads.
 // Dry run: node scripts/migrate-agent-compute.ts
 // Apply:   node scripts/migrate-agent-compute.ts --apply
 // Back:    node scripts/migrate-agent-compute.ts --revert [--apply] — before a
@@ -14,7 +17,7 @@ import { readAll } from "../../foldrun-core/src/blob-types.ts";
 import { blobObjectKey, entryId, sha256Hex } from "../../foldrun-core/src/manifest.ts";
 import { loadManifest, type Deps } from "../../foldrun-core/src/publish.ts";
 import { registerPlatform } from "../../foldrun-core/src/platform.ts";
-import { migrateAgentCompute, revertAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
+import { migrateAgentSource, revertAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
 import { revisionFile } from "../../foldrun-core/src/history.ts";
 import { headsSeen, localDisk, mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import { withSourceLock } from "../../foldrun-core/src/source-lock.ts";
@@ -52,7 +55,7 @@ function* localAgents(root: string) {
 
 function prepare(rel: string, before: Buffer, revert = false) {
   try {
-    const after = (revert ? revertAgentCompute : migrateAgentCompute)(before.toString("utf8"));
+    const after = (revert ? revertAgentCompute : migrateAgentSource)(before.toString("utf8"));
     return after === null ? null : revisionFile(rel, before, Buffer.from(after));
   } catch (err) {
     throw new Error(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
@@ -100,7 +103,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
       return [file];
     });
     if (files.length) {
-      writeSourceFiles(tenant, workspace, root, files, { by: "system", message: revert ? "Revert agent sandbox settings to resources (rollback)" : "Migrate agent sandbox settings to compute", sourceEntries });
+      writeSourceFiles(tenant, workspace, root, files, { by: "system", message: revert ? "Revert agent sandbox settings to resources (rollback)" : "Migrate agent sandbox settings to compute and model names to families", sourceEntries });
       if (store) {
         const { pending } = await flushRevisions({ tenant, workspace });
         if (pending) throw new Error("source revision is still pending");

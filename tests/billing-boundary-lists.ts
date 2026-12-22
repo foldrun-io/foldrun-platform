@@ -9,6 +9,7 @@
 export const PRIVATE = new Set([
   "billing-hosted",
   "credit-units",
+  "credit-words",
   "stripe-api",
   "stripe-events",
   "stripe-log",
