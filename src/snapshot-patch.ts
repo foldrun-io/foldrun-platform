@@ -233,7 +233,7 @@ export async function keepSnapshotOutputs(
     if (!base.split("/").includes("..") && fs.existsSync(from) && fs.lstatSync(from).isDirectory()) copy(from, tmp, base);
     // What a snapshot run cannot do without, said when it is not in what is
     // archived (never "kept" because nothing was refused).
-    const missing = SNAPSHOT_REQUIRED.filter((n) => !fs.existsSync(path.join(tmp, n)));
+    const missing = SNAPSHOT_REQUIRED.filter((n) => !fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ tmp, n)));
     const done = await archiveRunOutputs(tenant, path.basename(workspaceRoot), runId, key, tmp);
     if (done.where === "store") return { refused: done.refused, missing };
     // On the volume: copied beside the archive, then put in its place, so a

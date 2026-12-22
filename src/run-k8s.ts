@@ -1016,7 +1016,7 @@ function kcSync(args: string[], input?: string): { status: number | null; out: s
   // not hold the process's one thread — a run-length stop runs on a worker
   // timer beside every other run's (plan limits slice 4, Codex r2), and two
   // calls together must stay well inside the worker's 30 s lease (r3).
-  const res = spawnSync(kubectl(), args, { encoding: "utf8", input, timeout: 10_000 });
+  const res = spawnSync(/*turbopackIgnore: true*/ kubectl(), args, { encoding: "utf8", input, timeout: 10_000 });
   return { status: res.status, out: (res.stdout ?? "") + (res.stderr ?? "") };
 }
 
@@ -1039,7 +1039,7 @@ function kcSync(args: string[], input?: string): { status: number | null; out: s
  *  byte cap past which it is killed (status null). */
 function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{ status: number | null; stdout: Buffer; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     let size = 0;
     let stderr = "";
@@ -1070,7 +1070,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
 
 export function kc(args: string[], input?: string, timeoutMs?: number, opts: { stdoutOnly?: boolean } = {}): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     const timer = timeoutMs
       ? setTimeout(() => {
@@ -1170,8 +1170,8 @@ export function copyOutOfPod(
   maxBytes = Infinity,
 ): Promise<{ status: number | null; out: string; droppedLinks?: number }> {
   return new Promise((resolve) => {
-    const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
-    const sink = spawn(tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
+    const src = spawn(/*turbopackIgnore: true*/ kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(/*turbopackIgnore: true*/ tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
     streams.add(src);
     streams.add(sink);
     let srcErr = "";
@@ -1258,7 +1258,7 @@ function resolveReal(from: string, rel: string, hops: { n: number }): string | n
       cur = path.dirname(cur);
       continue;
     }
-    const next = path.join(cur, part);
+    const next = path.join(/*turbopackIgnore: true*/ cur, part);
     let target: string;
     try {
       target = fs.readlinkSync(next);
@@ -1310,8 +1310,8 @@ export function unpackIntoPod(
   timeoutMs = 120_000,
 ): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
-    const src = spawn(tarBin(), createArgs, { stdio: ["ignore", "pipe", "pipe"] });
-    const sink = spawn(kubectl(), execArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    const src = spawn(/*turbopackIgnore: true*/ tarBin(), createArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(/*turbopackIgnore: true*/ kubectl(), execArgs, { stdio: ["pipe", "pipe", "pipe"] });
     streams.add(src);
     streams.add(sink);
     let out = "";
@@ -2781,7 +2781,7 @@ async function runStepInK8sOnce(
         let buffer = "";
         let seen = 0;
         // stderr is kubectl's own talk, never the log: discarded, so a full pipe can never stall the stream (Codex r3).
-        const c = spawn(kubectl(), ["logs", "-f", name, "-n", ns], {
+        const c = spawn(/*turbopackIgnore: true*/ kubectl(), ["logs", "-f", name, "-n", ns], {
           stdio: ["ignore", "pipe", "ignore"],
         });
         child = c;

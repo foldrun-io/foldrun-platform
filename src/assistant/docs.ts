@@ -46,7 +46,7 @@ export type DocsSource = () => Record<string, string> | null;
 const bundleSource: DocsSource = () => {
   const file = process.env.FOLDRUN_ASSISTANT_DOCS || path.join(process.cwd(), "assistant-docs.json");
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string>;
+    return JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ file, "utf8")) as Record<string, string>;
   } catch {
     return null;
   }

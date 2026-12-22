@@ -373,7 +373,7 @@ export function watchMemory(ns: string, pod: string, g: RunGrower, read: Reader 
 function readPodMetrics(ns: string): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const args = ["get", "--raw", `/apis/metrics.k8s.io/v1beta1/namespaces/${encodeURIComponent(ns)}/pods?labelSelector=${encodeURIComponent(`${GROWS_LABEL}=true`)}`];
-    const child = spawn(process.env.FOLDRUN_KUBECTL ?? "kubectl", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(/*turbopackIgnore: true*/ process.env.FOLDRUN_KUBECTL ?? "kubectl", args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
@@ -546,7 +546,7 @@ export class RunGrower {
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((t) => clearTimeout(t as NodeJS.Timeout));
     this.now = deps.now ?? Date.now;
-    this.watchFn = deps.watch ?? ((args) => spawn(process.env.FOLDRUN_KUBECTL ?? "kubectl", args, { stdio: ["ignore", "pipe", "ignore"] }));
+    this.watchFn = deps.watch ?? ((args) => spawn(/*turbopackIgnore: true*/ process.env.FOLDRUN_KUBECTL ?? "kubectl", args, { stdio: ["ignore", "pipe", "ignore"] }));
   }
 
   /** The pod's request and limit, read once: a pod that does not grow (made
