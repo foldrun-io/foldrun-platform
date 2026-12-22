@@ -21,6 +21,11 @@ import path from "node:path";
 
 const STALE_MS = 15 * 60_000;
 
+/** A test that takes the lock itself (holdLiveDb) waits for the files ahead
+ *  of it inside its own time: give it this, not --test-timeout's 180 s, or it
+ *  times out waiting — or just after taking the lock, and leaves holding it. */
+export const LIVE_DB_WAIT_MS = STALE_MS + 5 * 60_000;
+
 /** Take the lock now and give back what releases it: for a test that reaches the database in one case of a file that is otherwise
  *  not about it (gateway-door, server-tools), so the others wait only for that case. */
 export async function holdLiveDb(url: string | undefined): Promise<() => void> {
