@@ -3877,6 +3877,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const policy = retryPolicy();
   let upstream: Response;
   const triedLogins = new Set<string>();
+  const triedPoolLogins = new Set<string>();
   // A step that waits on others, on the operator's login: the hour (FOL-456).
   for (let tries = 0; ; tries++) {
     // The physical supplier can change after a login refusal.
@@ -4010,10 +4011,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // left and Anthropic said the login is used up, the caller is told it is
     // foldrun's supply, with the time it comes back, never Anthropic's "your
     // account's rate limit" (which read as the person's own).
-    if (opLogin && reply && reply.status === 429 && !isGone() && !res.destroyed) {
+    // A 401/403 is a login Anthropic refused outright (revoked, disabled,
+    // banned: 22 Dec 2026): moved off at once the same way, and never sent
+    // back as it came, since the run would read it as its own key gone bad.
+    if (opLogin && reply && LOGIN_REFUSED.has(reply.status) && !isGone() && !res.destroyed) {
       const pool = loginPoolFn();
       triedOpLogins.add(opLogin);
-      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: 429, headers: limitHeaders(reply), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+      const refused = reply.status !== 429;
+      if (refused) opsLog("error", "gateway.pool_login_refused", { provider, status: reply.status, count: triedOpLogins.size, tenant: who.tenant, key: who.keyId, operator: true });
+      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: reply.status, headers: limitHeaders(reply), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
       const next = (await pool?.operatorPick?.(who.keyId, new Date(), triedOpLogins).catch((e) => (opsError("gateway.login_pick_failed", e), null))) ?? null;
       if (next && !("refuse" in next) && !abort.signal.aborted) {
         await reply.body?.cancel().catch(() => {});
@@ -4023,7 +4029,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         tries--;
         continue;
       }
-      if (usedUpReply(reply)) {
+      if (refused || usedUpReply(reply)) {
         await reply.body?.cancel().catch(() => {});
         // "Nothing was charged" and UNSENT only once the close landed (Codex).
         const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
@@ -4031,6 +4037,35 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         const freeAt = next && "refuse" in next ? next.refuse : null;
         return fail(res, 503, supplyBusy(freeAt?.when ?? null, free), { "retry-after": retryAfterOf(freeAt?.freeAt ?? null), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
       }
+    }
+    // A pooled login Anthropic refused outright (401/403: a token revoked, an
+    // account disabled or banned; two were, 22 Dec 2026) is never the
+    // caller's answer: Claude Code reads a 401 as its own key gone bad. The
+    // pool hears of it (it sets that login aside), and an admitted call goes
+    // at once on another login, else on Bedrock where its route allows,
+    // else it is told busy. No try was billed. Bounded: each login once.
+    if (pooled && reply && (reply.status === 401 || reply.status === 403) && !isGone() && !res.destroyed) {
+      const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
+      triedPoolLogins.add(pooled.login);
+      opsLog("error", "gateway.pool_login_refused", { provider, status: reply.status, count: triedPoolLogins.size, tenant: who.tenant, key: who.keyId });
+      await reply.body?.cancel().catch(() => {});
+      await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+      const next = admission && !abort.signal.aborted ? await rotateLogin(pooled, caller) : null;
+      if (next && !("refuse" in next) && next.token && !triedPoolLogins.has(next.login)) {
+        pooled = { ...pooled, login: next.login };
+        headers.authorization = `Bearer ${next.token}`;
+        tries--;
+        continue;
+      }
+      if (fallBackToBedrock()) {
+        tries--;
+        continue;
+      }
+      const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
+      clearTimeout(idle);
+      if (isGone() || res.destroyed) return;
+      const busy = next && "refuse" in next ? next.refuse : null;
+      return fail(res, 503, supplyBusy(null, free), { "retry-after": retryAfterOf(busyAt(busy?.freeAt)), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
     }
     const wait = tries < policy.retries && !isGone() && !res.destroyed && !abort.signal.aborted ? retryWaitMs(reply ? reply.status : null, code, reply?.headers.get("retry-after") ?? null, tries, policy) : null;
     if (wait === null) {
