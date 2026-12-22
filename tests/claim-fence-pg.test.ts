@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { sql } from "drizzle-orm";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
@@ -174,4 +175,123 @@ test("boot recovery keeps a live claim on an ended run and drops an unclaimed on
   assert.ok(!rec.dropped.includes("run-held"), "a live claim is kept");
   const left = (await orm()!.execute<{ run_id: string; claimed_by: string | null }>("SELECT run_id, claimed_by FROM queue ORDER BY run_id")).rows;
   assert.deepEqual(left.map((r) => [r.run_id, r.claimed_by]), [["run-held", "worker-a/1"]]);
+});
+
+// The worker itself (startWorker, in a process of its own): it must hand its
+// own claim token to the drive. The run's first step waits in the fake
+// sandbox; meanwhile this test does what a second worker does after a stall —
+// the stale sweep, a claim of its own and a save under it. When the step
+// ends, the first worker's save is refused, it starts no second step, and the
+// record and the claim stay the second worker's.
+test("the worker drives under its own claim: taken over mid-step, it writes nothing more and starts nothing", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { createFlowRun } = await import("../../foldrun-core/src/runner.ts");
+  const { readRun } = await import("../../foldrun-core/src/store.ts");
+  const { registerPlatform, platform } = await import("../../foldrun-core/src/platform.ts");
+  const { pgRecords } = await import("../src/records-pg.ts");
+  const { orm } = await import("../src/db.ts");
+  const q = await import("../src/queue-db.ts");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-worker-"));
+  const prev = { data: process.env.FOLDRUN_DATA, records: platform.records };
+  const tenant = "claim-fence", workspace = "desk";
+  process.env.FOLDRUN_DATA = root;
+  const port = pgRecords({ routed: false });
+  registerPlatform({ records: port });
+  const ws = path.join(root, tenant, "workspaces", workspace);
+  fs.mkdirSync(path.join(ws, "runs"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "AGENTS.md"), `---\nname: ${workspace}\n---\n`);
+  for (const a of ["a", "b"]) {
+    fs.mkdirSync(path.join(ws, "agents", a), { recursive: true });
+    fs.writeFileSync(path.join(ws, "agents", a, "agent.md"), `---\nname: ${a}\ndescription: ${a}\n---\n\nDo it.\n`);
+  }
+  await orm()!.execute("TRUNCATE queue");
+  // Outside the data root: a folder there would count as a second organization.
+  const marks = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-marks-"));
+  let runId = "";
+  let child: ReturnType<typeof spawn> | null = null;
+  t.after(async () => {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    await orm()!.execute("TRUNCATE queue");
+    if (runId) port.runDelete(tenant, workspace, runId);
+    registerPlatform({ records: prev.records });
+    if (prev.data === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = prev.data;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(marks, { recursive: true, force: true });
+  });
+
+  const run = createFlowRun(tenant, workspace, [
+    { agent: "a", instruction: "first", group: 1, optional: false },
+    { agent: "b", instruction: "second", group: 2, optional: false },
+  ], "f", "queued");
+  runId = run.id;
+  await q.enqueueDb({ runId, tenant, workspace });
+
+  // A script file, not --eval: a worker thread inherits the process's flags,
+  // and under --input-type=module the records bridge's thread (CommonJS,
+  // eval'd) cannot start — every records call then waits out its deadline.
+  const here = path.resolve(import.meta.dirname, "..");
+  const script = path.join(marks, "worker.mjs");
+  fs.writeFileSync(script, `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { registerPlatform } from ${JSON.stringify(path.join(here, "../foldrun-core/src/platform.ts"))};
+    import { installPlatform } from ${JSON.stringify(path.join(here, "src/index.ts"))};
+    import { loadSettings } from ${JSON.stringify(path.join(here, "src/settings.ts"))};
+    import { pgRecords } from ${JSON.stringify(path.join(here, "src/records-pg.ts"))};
+    import { startWorker } from ${JSON.stringify(path.join(here, "src/queue.ts"))};
+    installPlatform();
+    if (!await loadSettings()) throw new Error("worker settings unavailable");
+    const marks = process.env.CLAIM_TEST_MARKS;
+    // The sandbox: step a waits for the test's word, every step leaves a mark.
+    const fake = async (args) => {
+      const agent = String(args.input.agentRel).split("/").pop();
+      fs.writeFileSync(path.join(marks, "ran-" + agent), "");
+      while (agent === "a" && !fs.existsSync(path.join(marks, "go"))) await new Promise((r) => setTimeout(r, 50));
+      return { status: "completed", result: "worker A's " + agent, costUsd: 0 };
+    };
+    registerPlatform({ records: pgRecords({ routed: false }), isolation: { fake }, sandboxResumable: () => false });
+    startWorker();
+    setInterval(() => {}, 1000);
+  `);
+  child = spawn(process.execPath, [script], {
+    cwd: here,
+    env: {
+      ...process.env, FOLDRUN_DATA: root, FOLDRUN_RUN_ISOLATION: "fake", FOLDRUN_REDIS_URL: "", FOLDRUN_SECRET_KEY: "test-install-key",
+      FOLDRUN_DISABLE_SCHEDULER: "1", ANTHROPIC_API_KEY: "invalid-test-key", CLAIM_TEST_MARKS: marks,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout!.on("data", (d) => (output += d));
+  child.stderr!.on("data", (d) => (output += d));
+  const until = async (ok: () => boolean, what: string, ms = 30_000) => {
+    const end = Date.now() + ms;
+    while (!ok()) {
+      if (Date.now() > end || child!.exitCode !== null) assert.fail(`${what} — the worker said:\n${output.slice(-4000)}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+
+  await until(() => fs.existsSync(path.join(marks, "ran-a")), "worker A started step a");
+  // A stalled past the stale window: the sweep hands its claim back; B claims the run and saves under its claim.
+  assert.equal(await q.recoverStaleDb(0), 1);
+  assert.equal((await q.claimNextDb("worker-b/1"))?.runId, runId);
+  const b = readRun(tenant, workspace, runId)!;
+  b.summary = "B drives it";
+  const summary = { id: runId, flow: "f", status: b.status, startedAt: b.startedAt, summary: b.summary } as unknown as Parameters<typeof port.runPut>[3];
+  assert.equal(port.runPutClaimed!(tenant, workspace, b, summary, true, "worker-b/1", true), true);
+
+  fs.writeFileSync(path.join(marks, "go"), "");
+  await until(() => output.includes("run.driver_superseded"), "worker A was refused at its step's end save");
+  assert.match(output, /run\.driver_superseded[^\n]*reason=claim_or_ended/, "refused with a claim in hand");
+  // Long enough for a worker that went on to start step b and release its claim.
+  await new Promise((r) => setTimeout(r, 2_000));
+  assert.equal(fs.existsSync(path.join(marks, "ran-b")), false, "worker A started no further step");
+  const after = readRun(tenant, workspace, runId)!;
+  assert.equal(after.summary, "B drives it", "B's record stands");
+  assert.notEqual(after.steps[0].result, "worker A's a");
+  const rows = (await orm()!.execute(sql`SELECT claimed_by FROM queue WHERE run_id = ${runId}`)).rows as { claimed_by: string | null }[];
+  assert.deepEqual(rows.map((r) => r.claimed_by), ["worker-b/1"], "A's release left B's claim alone");
 });
