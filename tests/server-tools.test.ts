@@ -10,7 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { holdLiveDb } from "./live-db-lock.ts";
+import { holdLiveDb, LIVE_DB_WAIT_MS } from "./live-db-lock.ts";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-servertools-"));
 process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
@@ -2840,7 +2840,7 @@ test("POST /v1/docs: the key's requests are bounded before the claim store, repl
   }
 });
 
-test("Postgres keeps a /v1/docs answer with a NUL and split emoji and replays it as a Messages document", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async (t) => {
+test("Postgres keeps a /v1/docs answer with a NUL and split emoji and replays it as a Messages document", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL, timeout: LIVE_DB_WAIT_MS }, async (t) => {
   // postgres-live.test.ts drops every table of this database: take turns.
   t.after(await holdLiveDb(process.env.FOLDRUN_TEST_DATABASE_URL));
   const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
