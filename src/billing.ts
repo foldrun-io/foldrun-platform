@@ -551,6 +551,10 @@ export type CreditError = {
 
 export interface Billing {
   creditError?(tenant: string, name?: string, claude?: boolean): Promise<CreditError>;
+  /** One sentence for a person whose credits are running low, or null. Asked
+   *  after a platform tool ran; it answers at most once a day per
+   *  organization, so asking claims the day (owner, 22 Dec 2026). */
+  lowCreditsNotice?(tenant: string): Promise<string | null>;
   /** True when this install charges for runs (FOLDRUN_BILLING=1). */
   enabled(): boolean;
 

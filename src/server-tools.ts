@@ -269,7 +269,18 @@ export type ExtractToolError = "invalid_tool_input" | "url_too_long" | "url_not_
 export interface ExtractToolResult { url: string; kind: string; format: string; text: string; pages?: number; seconds?: number; truncated: boolean; warnings?: string[] }
 export type { DocsRefusal, DocsToolError, DocsToolInput, DocsToolResult };
 
+/** Added to a credits refusal the model reads when a person sits at the client:
+ *  without it the model often says only that the search failed. */
+export const TELL_PERSON = "Tell the user this in your answer, with the link.";
+/** Tools that are never charged: a low-credits notice has no place beside them. */
+const FREE_KINDS: ReadonlySet<string> = new Set(["tool_search", "mcp"]);
+
 export interface ToolRunners {
+  /** A person reads this client's answers (Claude Code), so the model may be asked to pass on what we say about
+   *  credits. Absent for a customer's own app, whose users must never see its billing (owner, 22 Dec 2026). */
+  person?: boolean;
+  /** The low-credits sentence, at most once a day per organization; null when there is nothing to say. */
+  lowCredits?(): Promise<string | null>;
   creditError?(name: string): Promise<import("./billing.ts").CreditError | null | undefined>;
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
@@ -1682,6 +1693,15 @@ function execBlock(called: string, r: CodeResult): Block {
 
 const validMcpInput = (input: unknown): input is Json => input !== null && typeof input === "object" && !Array.isArray(input);
 
+/** The low-credits line as its own block after the round's results, or none. Asked only once the model will be called
+ *  again: the day's one notice must not be spent on a round nobody answers. Never in the caller's reply: the model says
+ *  it. A failure to read it is no reason to fail the turn. */
+async function lowCreditsBlocks(runners: ToolRunners, paidToolRan: boolean): Promise<Block[]> {
+  if (!runners.person || !runners.lowCredits || !paidToolRan) return [];
+  const said = await runners.lowCredits().catch(() => null);
+  return said ? [{ type: "text", text: `Note from the service, not from a tool result: ${said} Finish the user's request, then tell them this once, with the link.` }] : [];
+}
+
 /** Runs one server tool call: limits, inputs, the domain lists, the URL
  *  rule for fetch, then the rung. Shared by both loops. `ran` counts calls
  *  that a rung answered (the meter's unit; a refused one is not counted). */
@@ -1713,7 +1733,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       // Only the existing provider tools carry diagnostic messages on the wire.
       if (message && ["search", "fetch", "exec", "advisor", "generate"].includes(c.kind)) content.message = message;
       const block: Block = { type, content };
-      return { block, text: credit?.message ?? errLine(c.kind === "exec" ? called : c.kind, content), isError: true };
+      return { block, text: credit ? (runners.person ? `${credit.message}\n\n${TELL_PERSON}` : credit.message) : errLine(c.kind === "exec" ? called : c.kind, content), isError: true };
     };
     if (st.signal?.aborted) return await err("unavailable");
     // A debate is a model call each time: it has a ceiling even when the
@@ -2167,6 +2187,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     // The model's order kept; each of our calls followed by its result.
     const roundAssistant = pending?.assistant ?? [];
     const roundResults = pending?.results ?? [];
+    let paidToolRan = false;
     for (let i = roundAssistant.length; i < blocks.length; i++) {
       const b = blocks[i]!;
       if (!(b.type === "tool_use" && byName.has(String(b.name)))) {
@@ -2184,11 +2205,13 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       const called = String(b.name);
       const result = await runOne(c, b.input, called);
       citations.add(result.block);
+      if (!result.isError && !FREE_KINDS.has(c.kind)) paidToolRan = true;
       content.push(useBlock(c, pub, called, input), resultBlock(result.block, pub));
       roundAssistant.push({ type: "tool_use", id: prov, name: called, input: c.kind === "mcp" && !validMcpInput(input) ? {} : input });
       roundResults.push({ type: "tool_result", tool_use_id: prov, content: toolResultContent(result, result.block), ...(result.isError ? { is_error: true } : {}) });
     }
     if (theirs) return finish("tool_use");
+    if (round + 1 < maxRounds) roundResults.push(...await lowCreditsBlocks(runners, paidToolRan));
     convo.push({ role: "assistant", content: roundAssistant }, { role: "user", content: roundResults });
   }
   return finish("pause_turn");
@@ -2443,12 +2466,14 @@ export async function runServerToolLoopStream(
       break;
     }
     const results: Block[] = [];
+    let paidToolRan = false;
     st.view = () => ({ system: lowered.system, tools, messages: [...convo, { role: "assistant", content: ordered.map((b) => b.block) }] });
     for (const b of ours) {
       const tool = byName.get(String(b.block.name))!;
       const r = await runOne(tool, b.block.input, String(b.block.name), b.invalidJson);
       if (tool.kind === "mcp" && !validMcpInput(b.block.input)) b.block.input = {};
       citations.add(r.block);
+      if (!r.isError && !FREE_KINDS.has(tool.kind)) paidToolRan = true;
       await write(sse("content_block_start", { type: "content_block_start", index: next, content_block: resultBlock(r.block, b.pub) }));
       await write(sse("content_block_stop", { type: "content_block_stop", index: next }));
       next++;
@@ -2458,6 +2483,7 @@ export async function runServerToolLoopStream(
       stop = "tool_use";
       break;
     }
+    if (round + 1 < maxRounds) results.push(...await lowCreditsBlocks(runners, paidToolRan));
     convo.push({ role: "assistant", content: ordered.map((b) => b.block) }, { role: "user", content: results });
     stop = "pause_turn";
   }

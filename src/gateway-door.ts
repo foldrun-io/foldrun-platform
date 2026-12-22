@@ -2978,6 +2978,12 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     outputProject = configureCodeOutputs(req, who, configs);
   } catch (err) { return fileReadFailure(res, who.tenant, err); }
   const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer, holdToolCall, outputProject);
+  // Credits are said to a person, never to a customer's own app or its end
+  // customers, a run, or a batch nobody is watching (owner, 22 Dec 2026).
+  if (fromPersonsClaudeCode(req.headers["user-agent"]) && !opts.fromLease && !opts.customer && !who.requireCustomer && !opts.batch) {
+    runners.person = true;
+    runners.lowCredits = async () => (await billing().lowCreditsNotice?.(who.tenant)) ?? null;
+  }
   // model_debate and code_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
   // and metered to the same key at the second model's own price, paid
@@ -5324,6 +5330,15 @@ export const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official C
 export function fromClaudeCode(userAgent: string | string[] | undefined): boolean {
   const ua = Array.isArray(userAgent) ? userAgent[0] : userAgent;
   return typeof ua === "string" && /^claude-(cli|code)\//i.test(ua.trim());
+}
+
+/** Claude Code with a person at it. An app built on the Agent SDK, and
+ *  `claude -p` in a script, send the same client with an `sdk-…` entry
+ *  point (`claude-cli/2.1.3 (external, sdk-ts)`): those answers may go to
+ *  somebody else. */
+export function fromPersonsClaudeCode(userAgent: string | string[] | undefined): boolean {
+  const ua = Array.isArray(userAgent) ? userAgent[0] : userAgent;
+  return fromClaudeCode(ua) && !/\bsdk\b/i.test(ua!);
 }
 
 /** A Messages body whose system prompt opens with Claude Code's identity
