@@ -25,3 +25,12 @@ test("the operator's families come from the console's tier map", async () => {
   const env = operatorDoorEnv({}, platform.operatorFamilyModels?.());
   assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-5-5");
 });
+
+test("without fable= in the map, fable is not pinned to the max tier (Opus)", async () => {
+  process.env.FOLDRUN_MODEL_SUPPLY_ANTHROPIC_TIERS = "fast=claude-haiku-5-5,default=claude-sonnet-5-5,max=claude-opus-5-5";
+  await loadSettings();
+  const families = platform.operatorFamilyModels?.() ?? {};
+  assert.equal(families.fable, undefined);
+  assert.equal(operatorDoorEnv({}, families).ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-fable-5-2");
+});
+

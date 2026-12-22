@@ -331,7 +331,13 @@ export function installPlatform(): void {
     // What `sonnet` and the other families run as on the operator's credential:
     // the console's map (models.supply.anthropic.tiers), the same one customer
     // runs use, never the SDK binary's own newest (22 Dec 2026).
-    operatorFamilyModels: () => supplyFamilyModels(supplyTiers("anthropic")),
+    // Fable only when the map names it (fable=…): its tier fallback is max,
+    // Opus, which would run and bill Opus for `fable` (the 6 Dec 2026 bug).
+    operatorFamilyModels: () => {
+      const tiers = supplyTiers("anthropic");
+      const { fable, ...families } = supplyFamilyModels(tiers);
+      return tiers.fable ? { ...families, fable } : families;
+    },
     // foldrun's models: what the account chose, and whether it can have it
     // now (model-choice.ts). Hosted only — an install that bills nothing
     // offers nothing, and every call is refused at the gateway anyway.
