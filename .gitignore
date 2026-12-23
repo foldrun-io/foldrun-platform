@@ -91,6 +91,9 @@ data/
 /tests/login-pool.test.ts
 /tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
+/tests/dated-topups-file.test.ts
+/tests/dated-topups-suite.ts
+/tests/dated-topups.test.ts
 /tests/ultra-plan.test.ts
 /tests/one-wallet-terms.test.ts
 /tests/one-wallet-room.test.ts
