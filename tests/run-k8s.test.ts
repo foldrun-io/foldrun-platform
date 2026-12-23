@@ -824,7 +824,7 @@ esac
     assert.ok(!/^delete/m.test(ran), `nothing deleted:\n${ran}`);
   } finally {
     keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); // the stand-in may still be writing its log
   }
 });
 
@@ -876,7 +876,7 @@ esac
     return { out, ran: fs.readFileSync(calls, "utf8"), probes };
   } finally {
     keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); // the stand-in may still be writing its log
   }
 }
 
