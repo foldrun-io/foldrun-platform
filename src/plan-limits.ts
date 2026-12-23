@@ -19,9 +19,10 @@
 const billing = async () => (await import("./billing.ts")).billing();
 
 /** The columns of the locked table: wallet only (also an account with no
- *  plan and no money: the floor), then the three plans. */
-export type PlanTier = "wallet" | "starter" | "pro" | "max";
-export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max"];
+ *  plan and no money: the floor), then the plans, smallest first (Ultra
+ *  since the owner, 23 Dec 2026). */
+export const PLAN_TIERS = ["wallet", "starter", "pro", "max", "ultra"] as const;
+export type PlanTier = (typeof PLAN_TIERS)[number];
 
 /** Slice 1, then slice 2 (work at once), 3 (compute), 4 (run length, lane),
  *  5 (API rate), 8 (storage), 7 (Fable), 1b (end customers) and 6
@@ -233,7 +234,7 @@ export function countHasRoom(allowed: PlanLimitValue, current: number, adding = 
   return current + adding <= allowed;
 }
 
-const PLAN_LABEL: Record<PlanTier, string> = { wallet: "wallet only", starter: "Starter", pro: "Pro", max: "Max" };
+const PLAN_LABEL: Record<PlanTier, string> = { wallet: "wallet only", starter: "Starter", pro: "Pro", max: "Max", ultra: "Ultra" };
 export const planTierLabel = (t: PlanTier): string => PLAN_LABEL[t];
 
 /** Is `v` enough for what is asked? count: room for `needed`; minutes: a
