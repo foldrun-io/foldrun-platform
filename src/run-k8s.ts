@@ -64,6 +64,7 @@ import {
   type StepTiming,
   type StartupPhases,
 } from "../../foldrun-core/src/run-container.ts";
+import { copyForStep, warmTree } from "../../foldrun-core/src/file-sha.ts";
 import { safeTenantSegment, rootEnvShell, ROOT_SHELL_GUARD_SH } from "../../foldrun-core/src/runtime.ts";
 import { POD_EVENTS_ENV, POD_EVENTS_FILE, POD_ONLY_ENV, slimBrowseBlocker } from "../../foldrun-core/src/browser-pod.ts";
 import { BROWSER_CONFINED_ENV } from "../../foldrun-core/src/browse-egress.ts";
@@ -2108,11 +2109,7 @@ async function runStepInK8sOnce(
     if (args.pinned) stagePinned(args.pinned, wsIn, libIn);
     const fromHead = args.pinned ? true : args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
-      fs.cpSync(args.workspaceRoot, wsIn, {
-        recursive: true,
-        preserveTimestamps: true,
-        filter: (src) => !skipStaged(path.relative(args.workspaceRoot, src)),
-      });
+      await copyForStep(args.workspaceRoot, wsIn, skipStaged);
     }
     // A test run: what its earlier steps wrote, over the real files, before
     // the times and the baseline are taken (core test-mode#overlayTestWrites).
@@ -2179,6 +2176,9 @@ async function runStepInK8sOnce(
     // The copy-in's fingerprint, kept on the host beside the run, so a driver
     // that inherits this step can tell what it changed without this staging
     // directory, which dies with this process (FOL-96: no longer in the pod).
+    // The large files a piece at a time: gigabytes of video hashed in one go
+    // held up every other run on this worker (core file-sha.ts).
+    await warmTree(wsIn);
     if (args.runId) await writeHandedIn(args.workspaceRoot, args.runId, name, hashTree(wsIn), args.tenant);
     // The account's own service pods — search, browser — for the steps that
     // grant the tools that use them, started now if they are not up. A
@@ -3083,6 +3083,8 @@ async function runStepInK8sOnce(
     fs.mkdirSync(wsOut);
     const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(copyBackDisk));
     if (back.status !== 0) await checkRunnerOom();
+    // Before the checks below, so none of them is old when the files land.
+    else await warmTree(wsOut);
     if (oom && back.status !== 0) args.emit("error", "the sandbox ran out of memory before its file changes could be copied back");
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };

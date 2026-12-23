@@ -16,6 +16,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { copyForStep } from "../../foldrun-core/src/file-sha.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { readHeadTree, requestReconcile } from "../../foldrun-core/src/workspace-revisions.ts";
 
@@ -33,14 +34,7 @@ export async function stageFromHead(
   if (!tree) return false;
   const staged = tree.filter((f) => !skip(f.path));
   const inHead = new Set(staged.map((f) => f.path));
-  fs.cpSync(root, into, {
-    recursive: true,
-    preserveTimestamps: true,
-    filter: (src) => {
-      const rel = path.relative(root, src);
-      return !skip(rel) && !inHead.has(rel);
-    },
-  });
+  await copyForStep(root, into, (rel) => skip(rel) || inHead.has(rel));
   const differs: string[] = [];
   for (const f of staged) {
     const dest = path.join(into, f.path);
