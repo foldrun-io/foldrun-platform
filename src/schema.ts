@@ -1401,6 +1401,11 @@ export const modelUsage = pgTable(
      *  unattributed (automation, a key not minted for a person, rows from
      *  before). Not `payer_reason`, which says plan or wallet. */
     payer: text("payer"),
+    /** One wallet (docs/one-wallet-plan.md): the start of the subscription
+     *  period whose credits pay for this covered call, set when it is held.
+     *  It is counted there and in the week of created_at, whenever it
+     *  closes. NULL: not paid that way. */
+    subPeriod: timestamp("sub_period", { withTimezone: true }),
     /** FOL-660: the run step's own meter id (StepRecord.meterId), from the
      *  lease the call came through: which step of the run made it, stable
      *  across its leases and retries, where `step` is only the index it had

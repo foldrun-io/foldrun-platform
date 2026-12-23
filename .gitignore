@@ -92,6 +92,8 @@ data/
 /tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
 /tests/ultra-plan.test.ts
+/tests/one-wallet-terms.test.ts
+/tests/one-wallet-room.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
 /tests/tracked-customers-hosted.test.ts

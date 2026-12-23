@@ -65,6 +65,8 @@ export const BILLING_TESTS = new Set([
   "codex-logins.test.ts",
   "coding-plans.test.ts",
   "ultra-plan.test.ts",
+  "one-wallet-terms.test.ts",
+  "one-wallet-room.test.ts",
   "plan-allowance.test.ts",
   "plan-limits-hosted.test.ts",
   "tracked-customers-hosted.test.ts",

@@ -84,6 +84,8 @@ export interface ModelUsageRow {
   payer?: string | null;
   /** FOL-660: the run step that made it (its meterId, schema.ts meter). */
   meter?: string | null;
+  /** The subscription period whose credits pay for it (schema.ts subPeriod). */
+  subPeriod?: string;
 }
 
 export interface OpenCall {
@@ -128,6 +130,9 @@ export interface OpenCall {
   /** FOL-660: the run step's meter id, from its lease (schema.ts meter):
    *  which step made the call. Recorded only; nothing is held by it. */
   meter?: string | null;
+  /** The subscription period whose credits pay (schema.ts subPeriod); with
+   *  `covered` only. */
+  subPeriod?: string;
 }
 
 export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
@@ -167,6 +172,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ...(billingEstimate !== null ? { estimateUsd: billingEstimate } : {}),
     ...(call.payer ? { payer: call.payer } : {}),
     ...(call.meter ? { meter: call.meter } : {}),
+    ...(call.subPeriod ? { subPeriod: call.subPeriod } : {}),
   };
   // What this call is held at, charged.
   const heldCharge = row.costUsd * (call.margin ?? 1);
@@ -262,6 +268,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
           ...(call.payer ? { payer: call.payer } : {}),
           ...(call.meter ? { meter: call.meter } : {}),
+          ...(call.subPeriod ? { subPeriod: new Date(call.subPeriod) } : {}),
         });
       });
       if (got === "ok") return { ok: true as const, id };
@@ -936,7 +943,8 @@ export async function runsWithUnsettledCalls(tenant: string): Promise<Set<string
  *  settlement has added it to the sums (covered_counted_at), so it counts
  *  once; a sum that failed leaves it here, weighing, for a day. An open
  *  call, or one closed at its estimate, holds the estimate in costUsd and no
- *  tokens (`estimated`). */
+ *  tokens (`estimated`). Calls paid in credits (sub_period) are not here:
+ *  they weigh their charge, in the period they were held in. */
 export interface PendingCovered {
   provider: string;
   model: string;
@@ -969,7 +977,7 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
         SELECT provider, model, (status IN ('open', 'estimated')) AS estimated, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
           ${prompt} AS prompt, ${band} AS band
         FROM model_usage
-        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
+        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL AND sub_period IS NULL
           AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
       ) u
       GROUP BY provider, model, estimated, band`);
@@ -985,7 +993,7 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
   const dayAgo = Date.now() - 86_400_000;
   const out = new Map<string, PendingCovered>();
   for (const x of readFile()) {
-    if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt) continue;
+    if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt || x.subPeriod) continue;
     if (x.settledKey !== null && Date.parse(x.settledAt ?? x.createdAt) <= dayAgo) continue;
     const estimated = x.status === "open" || x.status === "estimated";
     const band = cut.filter((l) => promptOf(x.tokens) > l).length;
@@ -1210,6 +1218,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.meter ? { meter: r.meter } : {}),
+    ...(r.subPeriod ? { subPeriod: r.subPeriod.toISOString() } : {}),
   };
 }
 
