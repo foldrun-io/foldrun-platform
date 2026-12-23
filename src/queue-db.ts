@@ -20,7 +20,6 @@
 // to be checked against the SQL anyway. Drizzle's `sql` template keeps it
 // typed at the edges and verbatim in the middle.
 
-import os from "node:os";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { isDeletionFence } from "./organization-deletion.ts";
@@ -42,7 +41,7 @@ export interface QueueJobRow {
   /** The account's share when the fleet is contended: high 3, normal 2,
    *  low 1 (wallet.ts accountWeight). Null is normal. */
   accountWeight?: number | null;
-  /** On a claimed job: workers that died in a row collecting its files. */
+  /** On a claimed job: workers that died in a row collecting the same files of it. */
   collectDeaths?: number;
 }
 
@@ -56,10 +55,11 @@ interface ClaimedRow extends Record<string, unknown> {
   model_override: string | null;
   tags: unknown;
   not_before: Date | string | null;
-  collect_deaths: number;
+  collect_deaths: Record<string, number> | null;
 }
 
 function toJob(r: ClaimedRow): QueueJobRow {
+  const deaths = Math.max(0, ...Object.values(r.collect_deaths ?? {}));
   return {
     tenant: r.tenant,
     workspace: r.workspace,
@@ -67,7 +67,7 @@ function toJob(r: ClaimedRow): QueueJobRow {
     ...(r.model_override ? { modelOverride: r.model_override } : {}),
     ...(Array.isArray(r.tags) && r.tags.length ? { tags: r.tags as string[] } : {}),
     ...(r.not_before ? { notBefore: new Date(r.not_before).toISOString() } : {}),
-    ...(r.collect_deaths ? { collectDeaths: r.collect_deaths } : {}),
+    ...(deaths ? { collectDeaths: deaths } : {}),
   };
 }
 
@@ -111,7 +111,7 @@ export async function enqueueDb(job: QueueJobRow, on?: Db): Promise<void> {
         claimedBy: null,
         resumeRequested: false,
         // collect_deaths stays: lining a run up again is not progress.
-        collecting: false,
+        collecting: [],
       },
     });
 }
@@ -216,7 +216,7 @@ export async function claimNextDb(owner: string, defaultAccountCap = 0): Promise
     WITH load AS (
       SELECT tenant, count(*)::int AS n FROM queue WHERE claimed_at IS NOT NULL GROUP BY tenant
     ), claimed AS (
-    UPDATE queue SET claimed_at = now(), claimed_by = ${owner}, resume_requested = false, collecting = false
+    UPDATE queue SET claimed_at = now(), claimed_by = ${owner}, resume_requested = false, collecting = '[]'::jsonb
      WHERE id = (
        SELECT q.id FROM queue q
          LEFT JOIN load l ON l.tenant = q.tenant
@@ -269,7 +269,7 @@ export async function releaseDb(runId: string, owner?: string): Promise<void> {
     const [row] = await t.select({ id: queue.id, resume: queue.resumeRequested }).from(queue).where(mine).for("update");
     if (!row) return;
     if (row.resume) {
-      await t.update(queue).set({ claimedAt: null, claimedBy: null, resumeRequested: false, collecting: false }).where(eq(queue.id, row.id));
+      await t.update(queue).set({ claimedAt: null, claimedBy: null, resumeRequested: false, collecting: [] }).where(eq(queue.id, row.id));
       return;
     }
     await t.delete(queue).where(eq(queue.id, row.id));
@@ -314,27 +314,30 @@ export async function takeJobDb(runId: string, scope?: { tenant: string; workspa
   return gone.length ? { claimed: gone[0].claimedAt !== null } : null;
 }
 
-/** A claim whose worker is gone. If that worker was collecting the run's
- *  files, the run is counted as having (possibly) taken it down. A clean
+/** A claim whose worker is gone. Whatever that worker was collecting of the
+ *  run is counted as having (possibly) taken it down. A clean
  *  shutdown hands back through handBackDb and is never counted. */
 const LOST_CLAIM = {
   claimedAt: null,
   claimedBy: null,
-  collectDeaths: sql`${queue.collectDeaths} + (CASE WHEN ${queue.collecting} THEN 1 ELSE 0 END)`,
-  collecting: false,
+  collectDeaths: sql`${queue.collectDeaths} || COALESCE((
+    SELECT jsonb_object_agg(k, COALESCE((${queue.collectDeaths} ->> k)::int, 0) + 1)
+      FROM jsonb_array_elements_text(${queue.collecting}) AS k), '{}'::jsonb)`,
+  collecting: [],
 };
 
-/** The worker on this host starts (true) taking a step's files out of its
- *  sandbox, or has started the run's next step (false): the run got past its
- *  files, so what was counted is forgotten. Only on a claim this host holds. */
-export async function markCollectingDb(runId: string, on: boolean, host = os.hostname()): Promise<void> {
+/** The holder of this claim starts (true) collecting `key` of the run, or has
+ *  it safe (false): what was counted against it is forgotten. Never on a claim
+ *  another worker holds. */
+export async function markCollectingDb(runId: string, owner: string, key: string, on: boolean): Promise<void> {
   const q = orm();
   if (!q) return;
   await q
     .update(queue)
-    .set(on ? { collecting: true } : { collecting: false, collectDeaths: 0 })
-    .where(and(eq(queue.runId, runId), sql`split_part(${queue.claimedBy}, ':', 1) = ${host}`,
-      ...(on ? [] : [sql`(${queue.collecting} OR ${queue.collectDeaths} > 0)`])))
+    .set(on
+      ? { collecting: sql`(${queue.collecting} - ${key}::text) || jsonb_build_array(${key}::text)` }
+      : { collecting: sql`${queue.collecting} - ${key}::text`, collectDeaths: sql`${queue.collectDeaths} - ${key}::text` })
+    .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
     .catch(err => { if (!isDeletionFence(err)) throw err; });
 }
 
@@ -393,7 +396,7 @@ export async function handBackDb(runId: string, owner: string, notBefore?: strin
   if (!q) return false;
   const rows = await q
     .update(queue)
-    .set({ claimedAt: null, claimedBy: null, collecting: false, ...(notBefore !== undefined ? { notBefore: notBefore ? new Date(notBefore) : null } : {}) })
+    .set({ claimedAt: null, claimedBy: null, collecting: [], ...(notBefore !== undefined ? { notBefore: notBefore ? new Date(notBefore) : null } : {}) })
     .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
     .returning({ id: queue.id }).catch(err => {
       if (isDeletionFence(err)) return [];

@@ -12,6 +12,7 @@
 // boot, before anything runs a step or reads a secret. A process that does
 // not is a local install, which is the safe failure.
 
+import { markCollecting, STORAGE_KEY } from "./collect-mark.ts";
 import { pgReuseStore } from "./step-reuse-pg.ts";
 import { localReuseStore } from "../../foldrun-core/src/step-reuse.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -307,6 +308,7 @@ export function installPlatform(): void {
     // A k8s step pod keeps its log and files until a driver acks: a driver
     // that inherits the run re-attaches instead of running the step again.
     sandboxResumable: (kind) => kind === "k8s",
+    savingFiles: (runId, on) => markCollecting(runId, STORAGE_KEY, on),
     // FOL-110 phase 3: a browsing step held to its list where the k8s tier
     // walls its pod and FOLDRUN_BROWSE_ENFORCE=1 (browse-confine.ts).
     confinesBrowsing,

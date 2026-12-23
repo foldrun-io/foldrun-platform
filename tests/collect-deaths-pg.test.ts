@@ -49,7 +49,7 @@ test("three workers in a row that died collecting a run's files are counted on i
   await q.enqueueDb(job("bad"));
   for (let n = 1; n <= 3; n++) {
     assert.equal((await q.claimNextDb(owner(n)))?.collectDeaths ?? 0, n - 1);
-    await q.markCollectingDb("bad", true, `host-${n}`);
+    await q.markCollectingDb("bad", owner(n), "step", true);
     // Found dead by its lease, or by the stale window: counted the same.
     if (n === 2) assert.equal(await q.recoverStaleDb(-1_000_000), 1);
     else assert.equal(await q.deadClaimBackDb("bad", owner(n)), true);
@@ -64,7 +64,7 @@ test("not counted: a clean shutdown while collecting, a worker that died doing s
   await q.enqueueDb(job("r"));
   for (let n = 1; n <= 4; n++) {
     assert.equal((await q.claimNextDb(owner(n)))?.collectDeaths ?? 0, 0);
-    if (n < 4) await q.markCollectingDb("r", true, `host-${n}`);
+    if (n < 4) await q.markCollectingDb("r", owner(n), "step", true);
     if (n < 4) assert.equal(await q.handBackDb("r", owner(n)), true); // the shutdown's hand-back
     else assert.equal(await q.deadClaimBackDb("r", owner(n)), true); // died, collecting nothing
   }
@@ -74,7 +74,7 @@ test("not counted: a clean shutdown while collecting, a worker that died doing s
   for (let n = 1; n <= 3; n++) {
     for (const id of ["bad", "neighbour"]) if (n === 1) await q.enqueueDb(job(id));
     const got = [await q.claimNextDb(`host-${n}:1-a/1`), await q.claimNextDb(`host-${n}:1-a/2`)];
-    await q.markCollectingDb("bad", true, `host-${n}`);
+    await q.markCollectingDb("bad", `host-${n}:1-a/${got.findIndex((g) => g!.runId === "bad") + 1}`, "step", true);
     for (const [i, g] of got.entries()) assert.equal(await q.deadClaimBackDb(g!.runId, `host-${n}:1-a/${i + 1}`), true);
   }
   const last = [await q.claimNextDb(owner(8)), await q.claimNextDb(owner(9))];
@@ -82,20 +82,106 @@ test("not counted: a clean shutdown while collecting, a worker that died doing s
   assert.equal(last.find((j) => j!.runId === "neighbour")!.collectDeaths ?? 0, 0);
 });
 
-test("a run that got to its next step starts from zero again; another worker's note changes nothing", opts, async () => {
+test("the count is the step's own: a sibling saved safely does not clear it, its own safe save does; a claim that is gone notes nothing", opts, async () => {
   const q = await import("../src/queue-db.ts");
   await q.enqueueDb(job("r"));
+  for (let n = 1; n <= 2; n++) {
+    assert.equal((await q.claimNextDb(owner(n)))?.collectDeaths ?? 0, n - 1);
+    // A sibling of the same group, or the next each: item, comes and goes.
+    await q.markCollectingDb("r", owner(n), "small", true);
+    await q.markCollectingDb("r", owner(n), "big", true);
+    await q.markCollectingDb("r", owner(n), "small", false);
+    await q.deadClaimBackDb("r", owner(n));
+  }
+  assert.equal((await q.claimNextDb(owner(3)))?.collectDeaths, 2);
+  // The old worker, not dead after all: it holds no claim.
+  await q.markCollectingDb("r", owner(2), "big", false);
+  await q.markCollectingDb("r", owner(2), "small", true);
+  await q.deadClaimBackDb("r", owner(3)); // died with nothing being collected
+  assert.equal((await q.claimNextDb(owner(4)))?.collectDeaths, 2);
+  await q.markCollectingDb("r", owner(4), "big", true);
+  await q.markCollectingDb("r", owner(4), "big", false);
+  // Safe, and then a crash for another reason: nothing is counted.
+  await q.deadClaimBackDb("r", owner(4));
+  assert.equal((await q.claimNextDb(owner(5)))?.collectDeaths ?? 0, 0);
+});
+
+test("a run's save to storage/ is noted while it runs, under the claim that drives it", opts, async (t) => {
+  const q = await import("../src/queue-db.ts");
+  const { orm } = await import("../src/db.ts");
+  const m = await import("../src/collect-mark.ts");
+  const collecting = async () => (await orm()!.execute("SELECT collecting FROM queue WHERE run_id = 'r'")).rows[0].collecting;
+  await q.enqueueDb(job("r"));
   await q.claimNextDb(owner(1));
-  await q.markCollectingDb("r", true, "host-1");
-  await q.deadClaimBackDb("r", owner(1));
-  assert.equal((await q.claimNextDb(owner(2)))?.collectDeaths, 1);
-  await q.markCollectingDb("r", false, "host-1"); // the old worker, not dead after all
-  await q.markCollectingDb("r", true, "host-1");
-  await q.deadClaimBackDb("r", owner(2));
-  assert.equal((await q.claimNextDb(owner(3)))?.collectDeaths, 1);
-  await q.markCollectingDb("r", false, "host-3");
-  await q.deadClaimBackDb("r", owner(3));
-  assert.equal((await q.claimNextDb(owner(4)))?.collectDeaths ?? 0, 0);
+  await m.markCollecting("r", m.STORAGE_KEY, true);
+  assert.deepEqual(await collecting(), [], "this process does not drive it");
+  m.drivenUnder("r", owner(1));
+  t.after(() => m.notDriven("r", owner(1)));
+  await m.markCollecting("r", m.STORAGE_KEY, true);
+  await m.markCollecting("r", "step", true);
+  assert.deepEqual(await collecting(), ["storage", "step"]);
+  await m.markCollecting("r", m.STORAGE_KEY, false);
+  assert.deepEqual(await collecting(), ["step"]);
+  m.notDriven("r", "another claim");
+  await m.markCollecting("r", "step", false);
+  assert.deepEqual(await collecting(), []);
+});
+
+// A whole step against a stub kubectl that writes down what the claim says at
+// the moment the files are copied out.
+test("a step's pod is noted before its files are copied out, and cleared once they are in the project; resumed or not", opts, async (t) => {
+  const q = await import("../src/queue-db.ts");
+  const { orm } = await import("../src/db.ts");
+  const m = await import("../src/collect-mark.ts");
+  const { runStepInK8s } = await import("../src/run-k8s.ts");
+  const { spawnSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-collect-pod-"));
+  const ws = path.join(dir, "ws"), pod = path.join(dir, "pod"), seen = path.join(dir, "copying");
+  fs.mkdirSync(path.join(ws, "agents", "a"), { recursive: true });
+  fs.mkdirSync(path.join(pod, "storage"), { recursive: true });
+  fs.writeFileSync(path.join(pod, "storage", "out.txt"), "made");
+  const tar = path.join(dir, "pod.tar");
+  assert.equal(spawnSync("tar", ["-cf", tar, "-C", pod, "."]).status, 0);
+  const done = JSON.stringify({ e: "done", status: "completed", result: "ok", costUsd: 0 });
+  const fake = path.join(dir, "kubectl");
+  fs.writeFileSync(fake, `#!/bin/sh
+case "$1" in
+  get) echo '{"status":{"phase":"Running"}}' ;;
+  exec) case "$*" in
+    *"tar -cf -"*) : > '${seen}'; while [ ! -e '${seen}.ok' ]; do sleep 0.05; done; exec cat '${tar}' ;;
+  esac ;;
+  logs) echo '${done}' ;;
+esac
+`, { mode: 0o755 });
+  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE"] as const;
+  const prev = keys.map((k) => process.env[k]);
+  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUNNER_IMAGE: "img" });
+  await q.enqueueDb(job("r"));
+  await q.claimNextDb(owner(1));
+  m.drivenUnder("r", owner(1));
+  t.after(() => {
+    m.notDriven("r", owner(1));
+    keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const collecting = async () => (await orm()!.execute("SELECT collecting FROM queue WHERE run_id = 'r'")).rows[0].collecting;
+  const input = { agentRel: "agents/a", prompt: "make it" };
+  const errors: string[] = [];
+  const step = runStepInK8s({
+    workspaceRoot: ws, libraryRoot: path.join(dir, "library"), runId: "r", input: input as never, env: {},
+    emit: (type, text) => void (type === "error" && errors.push(text)),
+    resume: { ref: "foldrun-run-held", consumed: 0 },
+  });
+  for (const end = Date.now() + 20_000; !fs.existsSync(seen); await new Promise((r) => setTimeout(r, 25)))
+    assert.ok(Date.now() < end, `the copy-out began: ${errors.join(" | ")}`);
+  assert.deepEqual(await collecting(), [m.stepKey(input)]);
+  assert.equal(fs.existsSync(path.join(ws, "storage", "out.txt")), false);
+  fs.writeFileSync(`${seen}.ok`, "");
+  assert.equal((await step).status, "completed", errors.join(" | "));
+  assert.equal(fs.readFileSync(path.join(ws, "storage", "out.txt"), "utf8"), "made");
+  assert.deepEqual(await collecting(), []);
+  assert.equal(m.stepKey(input), m.stepKey({ ...input }), "the same step after a worker's death");
+  assert.notEqual(m.stepKey(input), m.stepKey({ ...input, prompt: "make the next one" }));
 });
 
 test("the run is failed and says why; one that ended meanwhile is left as it is", opts, async (t) => {
@@ -136,7 +222,7 @@ test("the run is failed and says why; one that ended meanwhile is left as it is"
     const got = readRun(tenant, workspace, id)!;
     assert.equal(got.status, "failed");
     assert.deepEqual(got.steps.map((s) => s.status), ["completed", "failed", "skipped"]);
-    assert.match(String(got.steps[1].result), /its files could not be saved: collecting them stopped the server 3 times/);
+    assert.match(String(got.steps[1].result), /saving its files took the server down 3 times\. Files this run wrote, those of its finished steps too, may not have been saved/);
   }
   const done = start("completed");
   writeRun(tenant, workspace, { ...readRun(tenant, workspace, done)!, status: "completed" });
@@ -193,7 +279,7 @@ test("a run that kills three workers while collecting is failed by the fourth, a
     import { installPlatform } from ${from("src/index.ts")};
     import { loadSettings } from ${from("src/settings.ts")};
     import { pgRecords } from ${from("src/records-pg.ts")};
-    import { markCollectingDb } from ${from("src/queue-db.ts")};
+    import { markCollecting } from ${from("src/collect-mark.ts")};
     import { startWorker } from ${from("src/queue.ts")};
     installPlatform();
     if (!await loadSettings()) throw new Error("worker settings unavailable");
@@ -205,7 +291,7 @@ test("a run that kills three workers while collecting is failed by the fourth, a
       fs.writeFileSync(mark(agent + "-here-" + process.pid), "");
       if (agent === "bad") {
         await wait("good-here-" + process.pid);
-        await markCollectingDb(args.runId, true);
+        await markCollecting(args.runId, "step", true);
         process.kill(process.pid, "SIGKILL");
       }
       await wait("finish-good");
@@ -244,7 +330,7 @@ test("a run that kills three workers while collecting is failed by the fourth, a
   worker();
   const [good, bad] = ids;
   await until(() => readRun(tenant, workspace, bad)?.status === "failed", "the fourth worker failed the run");
-  assert.match(String(readRun(tenant, workspace, bad)!.steps[0].result), /its files could not be saved/);
+  assert.match(String(readRun(tenant, workspace, bad)!.steps[0].result), /saving its files took the server down/);
   fs.writeFileSync(path.join(marks, "finish-good"), "");
   await until(() => readRun(tenant, workspace, good)?.status === "completed", "the neighbour finished");
   assert.equal(fs.readFileSync(path.join(marks, "ran-bad"), "utf8").length, 3, "the bad run was not started a fourth time");

@@ -23,8 +23,8 @@ import { startTicker } from "./start-ticker.ts";
 import { watchPlacement, type PlacementWatch } from "./placement-watch.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
-import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
-import { markCollectingDb } from "./queue-db.ts";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { markCollecting, stepKey } from "./collect-mark.ts";
 import { stepWaitAllowanceSec } from "../../foldrun-core/src/operator.ts";
 import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
@@ -350,21 +350,6 @@ export function detachFromRunPods(): void {
   streams.clear();
 }
 const streams = new Set<ReturnType<typeof spawn>>();
-
-/** Pod → run, while the pod's files are being collected here. */
-const collectingNow = new Map<string, string>();
-
-/** The queue's note that a run's files are being collected. Never what stops a
- *  step: without it a crash is only not counted. */
-async function collectingFiles(runId: string, pod: string): Promise<void> {
-  collectingNow.set(pod, runId);
-  await markCollectingDb(runId, true).catch((err) => opsError("worker.collect_mark_failed", err, { runId }, "warn"));
-}
-async function startedStep(runId: string): Promise<void> {
-  // A step beside it is having its files collected right now: that note stays.
-  if ([...collectingNow.values()].includes(runId)) return;
-  await markCollectingDb(runId, false).catch((err) => opsError("worker.collect_mark_failed", err, { runId }, "warn"));
-}
 
 /** Why a pod that is no longer running ended, in the cluster's words —
  *  OOMKilled, Evicted, the deadline — or null when it is still running or
@@ -1985,7 +1970,6 @@ async function runStepInK8sOnce(
     return { status: "failed", result: null, costUsd: null };
   }
 
-  if (args.runId && !args.resume) await startedStep(args.runId);
   const ns = namespace();
   await kc(["create", "namespace", ns]); // idempotent-by-outcome; AlreadyExists is fine
 
@@ -3080,6 +3064,10 @@ async function runStepInK8sOnce(
       }
     }
 
+    // Noted before anything of it comes here: if it takes this worker down, the
+    // claim shows it, and the run is not tried for ever (collect-mark.ts).
+    const collectKey = stepKey(args.input);
+    await markCollecting(args.runId, collectKey, true);
     // A snapshot step's patch, made in the still-held pod by our own script
     // after the agent is done, against a fresh copy of what it was handed
     // (snapshot-patch.ts). Before the copy-out, so it rides back in outputs/.
@@ -3098,10 +3086,6 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    // Said before the files come: if they take this worker down, the claim shows
-    // it, and the run is not tried for ever (COLLECT_DEATHS_MAX). Not cleared at
-    // the ack: they are still to be saved to storage/. The next step clears it.
-    if (args.runId) await collectingFiles(args.runId, name);
     const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(copyBackDisk));
     if (back.status !== 0) await checkRunnerOom();
     // Before the checks below, so none of them is old when the files land.
@@ -3181,6 +3165,9 @@ async function runStepInK8sOnce(
       if (!oom && args.stopRequested?.()) args.emit("error", "stopped by a person mid-step — its sandbox was destroyed, so the step's file changes were not kept");
       else if (!oom) args.emit("error", `copy-out failed — the step's file changes were lost:\n${back.out.slice(0, 500)}`);
     }
+    // Its files are in the project. A collection that failed said so above and
+    // is not tried again.
+    await markCollecting(args.runId, collectKey, false);
     // What the step built of its runtime, kept for the next sandbox — out of
     // the still-held pod, like the files above.
     if (!oom && runtimeState && args.tenant && !args.stopRequested?.() && !abandoned()) {
@@ -3213,7 +3200,6 @@ async function runStepInK8sOnce(
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
-    collectingNow.delete(name);
     reportRunnerOom(); // also on an early return after Kubernetes confirmed the OOM
     placement?.stop();
     ended = true;

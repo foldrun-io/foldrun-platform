@@ -81,6 +81,7 @@ import {
   saysUntilMarker,
 } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
+import { drivenUnder, notDriven } from "./collect-mark.ts";
 import { deleteRunPodsAsync, detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { beginSettlement, redriveUnsettled, settleRun } from "./settle.ts";
 import { pruneAuditLog, pruneRunHistory, runRetentionCutoff } from "./retention.ts";
@@ -645,7 +646,8 @@ export async function failUncollectable(tenant: string, workspace: string, runId
   const run = readRun(tenant, workspace, runId);
   if (!stamp || !run) return false;
   if (run.status === "completed" || run.status === "failed") return true;
-  const why = `its files could not be saved: collecting them stopped the server ${deaths} times. ` +
+  const why = `the run was stopped: saving its files took the server down ${deaths} times. ` +
+    `Files this run wrote, those of its finished steps too, may not have been saved. ` +
     `Write less or smaller files in one step, or delete the ones no later step needs, then run it again`;
   const now = new Date().toISOString();
   // The step whose files it was: the one still running, else the last that ran.
@@ -2892,6 +2894,7 @@ export function startWorker() {
       if (!claim) return;
 
       driving.set(claim.job.runId, { job: claim.job, token: claim.token });
+      drivenUnder(claim.job.runId, claim.token);
       void (async () => {
         // Set while this worker must not let the job go (FOL-713 B3b-4c).
         let keepClaim = false;
@@ -3145,6 +3148,7 @@ export function startWorker() {
           opsError("worker.run_threw", err, { runId: claim.job.runId });
         } finally {
           driving.delete(claim.job.runId);
+          notDriven(claim.job.runId, claim.token);
           renewal.active = false;
           claimRenewals.delete(renewal);
           clearInterval(heartbeat);

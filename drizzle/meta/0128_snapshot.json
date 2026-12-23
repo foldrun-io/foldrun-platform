@@ -1,5 +1,5 @@
 {
-  "id": "30044012-7ca5-4cb1-a05e-47ef9382af12",
+  "id": "afc07f37-367e-4e57-9afa-7ef5bf2abeb9",
   "prevId": "e4e6db0e-0c68-440a-bfaa-393be1fffd01",
   "version": "7",
   "dialect": "postgresql",
@@ -6279,17 +6279,17 @@
         },
         "collecting": {
           "name": "collecting",
-          "type": "boolean",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": true,
-          "default": false
+          "default": "'[]'::jsonb"
         },
         "collect_deaths": {
           "name": "collect_deaths",
-          "type": "integer",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": true,
-          "default": 0
+          "default": "'{}'::jsonb"
         }
       },
       "indexes": {

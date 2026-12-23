@@ -195,12 +195,12 @@ export const queue = pgTable(
      *  landing as the run parked. Releasing the claim then puts the job
      *  back instead of deleting it. */
     resumeRequested: boolean("resume_requested").notNull().default(false),
-    /** This claim's worker is taking a step's files out of its sandbox, or has
-     *  not started another step since. */
-    collecting: boolean("collecting").notNull().default(false),
-    /** Workers that died in a row while collecting this run's files. At
-     *  COLLECT_DEATHS_MAX the run is failed instead of taking down another. */
-    collectDeaths: integer("collect_deaths").notNull().default(0),
+    /** What this claim's worker is collecting right now: a key for each step
+     *  whose files are coming out of its sandbox, "storage" for the run's save. */
+    collecting: jsonb("collecting").notNull().default(sql`'[]'::jsonb`),
+    /** key → workers that died in a row while collecting it, until it is safe.
+     *  One at COLLECT_DEATHS_MAX fails the run instead of taking down another. */
+    collectDeaths: jsonb("collect_deaths").notNull().default(sql`'{}'::jsonb`),
   },
   (t) => [
     unique("queue_run_id_key").on(t.runId),

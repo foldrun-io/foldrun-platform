@@ -1,2 +1,2 @@
-ALTER TABLE "queue" ADD COLUMN "collecting" boolean DEFAULT false NOT NULL;--> statement-breakpoint
-ALTER TABLE "queue" ADD COLUMN "collect_deaths" integer DEFAULT 0 NOT NULL;
+ALTER TABLE "queue" ADD COLUMN "collecting" jsonb DEFAULT '[]'::jsonb NOT NULL;--> statement-breakpoint
+ALTER TABLE "queue" ADD COLUMN "collect_deaths" jsonb DEFAULT '{}'::jsonb NOT NULL;
