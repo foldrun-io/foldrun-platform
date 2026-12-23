@@ -306,7 +306,9 @@ export async function rewrapTenantKeys(): Promise<{ moved: number; unreadable: s
       .set({ wrapped: next, rotatedAt: new Date() })
       .where(and(eq(tenantKeys.tenant, r.tenant), eq(tenantKeys.wrapped, r.wrapped)))
       .returning({ tenant: tenantKeys.tenant });
-    if (got.length) moved++;
+    // No row matched: another pod moved it (loaded already) or destroyed it.
+    if (!got.length) continue;
+    moved++;
     keys.set(r.tenant, dataKey);
   }
   return { moved, unreadable };

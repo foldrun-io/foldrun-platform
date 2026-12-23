@@ -8,6 +8,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
@@ -24,15 +26,52 @@ if (!url) {
   process.env.FOLDRUN_SECRET_KEY = "boot-state-copies-test-install-key";
   process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-copies-"));
 
+  // A stand-in KMS that holds every Decrypt until told: a reload has read its
+  // rows and is stopped before it stores a key. Its address and made-up
+  // credentials are set before anything can make the KMS client (the client is
+  // kept, and would otherwise be this machine's own AWS account's).
+  let release = () => {};
+  let asked = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const reading = new Promise<void>((r) => (asked = r));
+  const kms = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const c of req) body += c;
+    const b = JSON.parse(body);
+    const decrypt = String(req.headers["x-amz-target"]).endsWith("Decrypt");
+    if (decrypt) {
+      asked();
+      await gate;
+    }
+    res.setHeader("content-type", "application/x-amz-json-1.1");
+    res.end(JSON.stringify(decrypt ? { KeyId: "k", Plaintext: b.CiphertextBlob } : { KeyId: "k", CiphertextBlob: b.Plaintext }));
+  });
+  const forget = async () => {
+    const { pgSyncOne } = await import("../src/pg-sync.ts");
+    pgSyncOne("DELETE FROM tenant_keys WHERE tenant LIKE 'copies%'"); // also what a failed run left
+  };
+
   before(async () => {
+    await new Promise<void>((r) => kms.listen(0, "127.0.0.1", r));
+    delete process.env.AWS_PROFILE;
+    Object.assign(process.env, {
+      AWS_ENDPOINT_URL_KMS: `http://127.0.0.1:${(kms.address() as AddressInfo).port}`,
+      AWS_REGION: "us-east-2", AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test",
+      FOLDRUN_KMS_KEY_ID: "k",
+    });
+    delete process.env.AWS_SESSION_TOKEN;
     const { migrate } = await import("../src/db.ts");
     await migrate();
+    await forget();
   });
   after(async () => {
     const { stopRoutingWatch } = await import("../src/records-routing.ts");
     await stopRoutingWatch();
     const { closePgSync, pgSyncOne } = await import("../src/pg-sync.ts");
     pgSyncOne("DELETE FROM records_routing");
+    await forget();
+    kms.closeAllConnections();
+    kms.close();
     await closePgSync();
     const { db } = await import("../src/db.ts");
     await db()?.end();
@@ -59,16 +98,27 @@ if (!url) {
     await keys.loadTenantKeys();
     assert.equal(keys.tenantKey("copies2"), null);
     assert.ok(keys.tenantKey("copies3"), "an account still there keeps its key");
-    const reload = keys.loadTenantKeys();
     await keys.destroyTenantKey("copies3");
-    await reload;
-    assert.equal(keys.tenantKey("copies3"), null);
-    // Minted while a read that cannot have seen it is under way.
-    const late = keys.loadTenantKeys();
-    await keys.ensureTenantKey("copies4");
-    await late;
-    assert.ok(keys.tenantKey("copies4"));
-    await keys.destroyTenantKey("copies4");
+  });
+
+  test("a key destroyed or minted here while a reload is opening keys stays as it is now", async () => {
+    const keys = await import("../src/tenant-keys.ts");
+    process.env.FOLDRUN_ROOT_KEY = "kms";
+    try {
+      await keys.ensureTenantKey("copies5");
+      const reload = keys.loadTenantKeys();
+      await reading;
+      await keys.destroyTenantKey("copies5");
+      await keys.ensureTenantKey("copies6"); // the read under way never saw its row
+      release();
+      await reload;
+      assert.equal(keys.tenantKey("copies5"), null, "not brought back");
+      assert.ok(keys.tenantKey("copies6"), "not dropped");
+      await keys.destroyTenantKey("copies6");
+    } finally {
+      release();
+      delete process.env.FOLDRUN_ROOT_KEY;
+    }
   });
 
   test("a route's copy answers on the routing boot follows, and acknowledges what it reads itself", async () => {
