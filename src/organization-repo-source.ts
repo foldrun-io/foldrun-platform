@@ -12,6 +12,7 @@ import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
 import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
 import { readRevisionDetail, revisionJournalOn, snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { readPlain } from "../../foldrun-core/src/safe-open.ts";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { ormRequired, tx } from "./db.ts";
 import { platformMarks, organizationRepos, repoPushJobs, organizationRepoOutbox as outbox } from "./schema.ts";
 import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
@@ -311,11 +312,13 @@ export async function commitNextSource() {
   const repo = await pick(inArray(organizationRepos.tenant, behind)) ?? queued ?? await pick(eq(organizationRepos.generation, 0));
   if (!repo) return;
   const { tenant } = repo;
+  let project: string | undefined;
   await withGit(null, new AbortController().signal, async git => {
     const base = await loadOrganizationMain(git, tenant);
     // Catch-up can restore work older than the entry that woke the worker.
     const [entry] = await db.select().from(outbox).where(eq(outbox.tenant, tenant)).orderBy(asc(outbox.id)).limit(1);
     if (!entry) return;
+    project = entry.project;
     const movedAway = entry.revision.startsWith("move-away:");
     const [waiting] = await ormRequired().select({ id: repoPushJobs.id }).from(repoPushJobs).where(and(
       eq(repoPushJobs.tenant, entry.tenant), eq(repoPushJobs.project, entry.project), eq(repoPushJobs.repoId, base.id),
@@ -325,7 +328,12 @@ export async function commitNextSource() {
     await stageSourceRevision(git, entry.project, source.files, movedAway, waiting ? source.changed : undefined);
     const sha = await commitIndex(git, base, entry.author, "Update " + entry.project + " from revision " + entry.revision);
     await publishBundle(base, sha, await git.bundle(), { actor: entry.author, projects: [], outboxId: entry.id, localReceipt: entry.revision.startsWith("local:") ? entry.revision : undefined }, git.signal);
-  }).catch(error => { retryAfter.set(tenant, Date.now() + 5000); throw error; });
+  }).catch(error => {
+    retryAfter.set(tenant, Date.now() + 5000);
+    // Whose commit it was: the worker's own line says only that one failed.
+    opsError("repo_source.commit_failed", error, { tenant, workspace: project });
+    throw error;
+  });
 }
 
 export { pendingSource } from "./organization-repo.ts";
