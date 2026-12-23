@@ -60,6 +60,8 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   login_key_unfunded: { fix: "Top up the organization's wallet (foldrun billing top-up <usd>), then sign in again for a new key: it pays as it goes from the wallet", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   login_key_retired: { fix: "Make a new key (sign in again): it pays as it goes from the wallet", command: "foldrun login", command_kind: "repair", docs: DOCS },
   allowance_used: { fix: "Take the way on the message names: a bigger plan, or a wallet top-up", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
+  // No top-up named: this is said only where credits have no route to the model.
+  plan_window_full: { fix: "Your plan has no room for this call now, and credits cannot pay for this model yet", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   model_not_in_plan: { fix: "Pick a model your plan includes, or top up the wallet", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up the wallet, or raise the extra-usage limit", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   wallet_only_unfunded: { fix: "Top up the wallet: this is paid from wallet top-ups only, never from a plan's credit (a non-Claude model, a tool, compute, storage, or Claude past the plan)", command: "koder billing", command_kind: "diagnose", docs: DOCS },

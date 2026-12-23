@@ -352,7 +352,7 @@ export function customerFail(res: http.ServerResponse, err: unknown, customer: s
 
 /** A refusal about what was asked, not about money: said alone, never
  *  behind "the wallet cannot pay" (FOL-591, FOL-603). */
-const NOT_THE_WALLET = new Set(["model_unavailable", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
+const NOT_THE_WALLET = new Set(["model_unavailable", "plan_window_full", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
 const notTheWallet = (code: string | undefined): boolean => code !== undefined && NOT_THE_WALLET.has(code);
 /** A model this install does not offer stays unoffered on the next try: a
  *  503 that says so is marked not to retry. Without it Claude Code read the

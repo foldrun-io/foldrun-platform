@@ -290,7 +290,9 @@ export interface OperatorWaive {
  *  20 Nov 2026): the call waits and is tried again. */
 /** `final` on a refusal: not even a run in flight finishes on the plan —
  *  the model itself is outside it (Fable on Pro, or past Max's Fable part). */
-export type PlanCover = { kind: "covered" } | { kind: "wallet"; creditUsed?: true } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
+/** `limit` on wallet: the plan's limit this call is past, with when it resets,
+ *  said to the caller when the wallet cannot serve the model either. */
+export type PlanCover = { kind: "covered" } | { kind: "wallet"; creditUsed?: true; limit?: string } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
 
 /** An account pod's session (search, browser) as it is charged: its life,
  *  its bytes, and the prices stamped on it when it was made. */

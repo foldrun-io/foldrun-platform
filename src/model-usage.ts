@@ -999,6 +999,31 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
   return [...out.values()];
 }
 
+/** The most prompt tokens one of a key's plan-covered calls on a model left in
+ *  the provider's cache, among those closed inside the cache's five minutes.
+ *  The most, not the last: a failed call or a small side call caches nothing
+ *  and says nothing about the conversation. 0 while another covered call of
+ *  the key on that model is open, so one record discounts one call at a time.
+ *  Read under the plan lock, and only when a worst-case hold does not fit. */
+export async function warmPromptTokens(tenant: string, job: string, provider: string, model: string, now = new Date()): Promise<number> {
+  const since = new Date(now.getTime() - 5 * 60_000);
+  // `day` is when the call was held: one that ran over midnight has the day before's.
+  const days = [new Date(now.getTime() - 86_400_000), now].map((d) => d.toISOString().slice(0, 10));
+  if (databaseEnabled()) {
+    const [row] = await ormRequired()
+      .select({
+        warm: sql<number>`coalesce(max(${modelUsage.cacheReadTokens} + ${modelUsage.cacheWriteTokens}) FILTER (WHERE ${modelUsage.status} = 'closed' AND ${modelUsage.closedAt} > ${since.toISOString()}::timestamptz), 0)::float8`,
+        open: sql<number>`(count(*) FILTER (WHERE ${modelUsage.status} = 'open'))::int`,
+      })
+      .from(modelUsage)
+      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.job, job), inArray(modelUsage.day, days), eq(modelUsage.provider, provider), eq(modelUsage.model, model), eq(modelUsage.covered, true)));
+    return row && Number(row.open) === 0 ? Number(row.warm) : 0;
+  }
+  const rows = readFile().filter((r) => r.tenant === tenant && r.job === job && days.includes(r.day) && r.provider === provider && r.model === model && r.covered === true);
+  if (rows.some((r) => r.status === "open")) return 0;
+  return Math.max(0, ...rows.filter((r) => r.status === "closed" && Date.parse(r.closedAt ?? "") > since.getTime()).map((r) => r.tokens.cacheRead + r.tokens.cacheWrite));
+}
+
 /** Settlement keys whose covered calls have a ledger line more than two
  *  minutes old and were never moved into the plan's sums: a move that
  *  failed or could not get its lock. The sweep moves them again (every row
