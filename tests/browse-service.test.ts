@@ -277,7 +277,8 @@ startClock(false); enter("actions");`);
     FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "http://egress.example:8090",
     FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "scratch"), FOLDRUN_BROWSE_SINGLE_USE: "1",
   }, () => import("../src/browse-service.mjs?timeout"));
-  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 1500, env: {}, files: [] };
+  // The budget covers the child's start too: 1.5 s was not enough under a whole-suite load.
+  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 6000, env: {}, files: [] };
   const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "x-foldrun-lease": TOKEN } });
   const res = Object.assign(new PassThrough(), { writeHead: (status: number) => assert.equal(status, 200) });
   await call(req, res);

@@ -144,7 +144,7 @@ test("refused before any work: no price for a unit the file needs (not for sale)
   x.setExtractPricesForTests(() => ({ pageUsd: null, scannedPageUsd: null, mediaMinuteUsd: null }));
   let holds = fakeHold();
   let calls = fakeParser({ bound: { pages: 1, scanned_pages: 0, seconds: 0 } });
-  await assert.rejects(x.extractFile("acme", unique("unpriced"), { charge: { who: WHO } }), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "not_priced" && e.message === "extract is not priced on this platform yet");
+  await assert.rejects(x.extractFile("acme", unique("unpriced"), { charge: { who: WHO } }), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "not_priced" && e.message === "extract is not available yet");
   assert.equal(calls.length, 0);
   assert.equal(holds.length, 0);
   // Pages priced, minutes not: a document reads, a recording is refused after /probe and before /extract.
@@ -169,7 +169,7 @@ test("refused before any work: no price for a unit the file needs (not for sale)
     throw new Error("db down");
   });
   calls = fakeParser({ bound: { pages: 1, scanned_pages: 0, seconds: 0 } });
-  await assert.rejects(x.extractFile("acme", unique("meterdown"), { charge: { who: WHO } }), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && /meter did not answer/.test(e.message));
+  await assert.rejects(x.extractFile("acme", unique("meterdown"), { charge: { who: WHO } }), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && /credits could not be checked just now/.test(e.message));
 });
 
 test("nothing is held where nothing is charged: a free read, an install without billing, every price 0", async () => {

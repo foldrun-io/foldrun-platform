@@ -3385,7 +3385,7 @@ test("POST /v1/docs, FOL-629: a library read with no price is not for sale on a 
     b.toolPrice = () => 0;
     const unpriced = await fetch(url, { method: "POST", headers, body });
     assert.equal(unpriced.status, 503, "billed install, no price: refused");
-    assert.match(String(((await unpriced.json()) as { error: { message: string } }).error.message), /not priced/);
+    assert.match(String(((await unpriced.json()) as { error: { message: string } }).error.message), /not available yet/);
     assert.deepEqual(ran, [], "Context7 was never asked");
     assert.deepEqual(await docRows(), []);
 

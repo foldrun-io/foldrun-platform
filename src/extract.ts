@@ -721,7 +721,7 @@ async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOp
   try {
     held = await holdPricedExtract(charge.who, charge.provider ?? "anthropic", holdUsd);
   } catch {
-    throw new ExtractError(503, "unavailable", "foldrun's tools: the meter did not answer — try again in a moment", 5);
+    throw new ExtractError(503, "unavailable", "your credits could not be checked just now, so nothing ran. Try again in a moment", 5);
   }
   if (!held.ok) {
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
@@ -760,7 +760,7 @@ export function setExtractPricesForTests(fn: (() => ExtractPrices | null) | null
   pricesFn = fn ?? billedPrices;
 }
 
-const notPriced = () => new ExtractError(503, "not_priced", "extract is not priced on this platform yet");
+const notPriced = () => new ExtractError(503, "not_priced", "extract is not available yet");
 
 /** What a finished read is settled at: its counts at the prices it was held at, never more than the hold. */
 function settleUsd(billed: ExtractCounts, prices: ExtractPrices, holdUsd: number, tenant: string): number {

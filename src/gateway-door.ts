@@ -54,8 +54,6 @@ import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
-/** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
-const TOP_UP_HINT = "top up under Billing → Balance (or `foldrun billing top-up <usd>`)";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
@@ -234,7 +232,14 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
 // x-foldrun-notice*: the operator's notice is the gateway's own (FOL-402); an upstream never sets or replaces it.
 const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|content-length|set-cookie|anthropic-organization-id|anthropic-workspace-id|anthropic-ratelimit-.*|retry-after-ms|foldrun-paid-from|x-foldrun-notice(-id)?)$/i;
 
-const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
+const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 423: "permission_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
+
+/** The 503s that are a real wait for Claude. Claude Code answers any
+ *  `overloaded_error` with "Repeated 529 Overloaded errors. The API is at
+ *  capacity" and drops the message, whatever the status or x-should-retry
+ *  (seen on 2.1.357, 23 Dec 2026), so no other 503 is called that: a fault
+ *  of ours is an `api_error`, which clients retry as well. */
+const BUSY_REASONS = new Set(["supply_busy"]);
 
 /** Who a response is for, once the gateway key is resolved (or found and
  *  refused): what a refusal is recorded against in the operations log, so
@@ -275,6 +280,9 @@ function refusalId(): string {
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
+  // A model that is not offered is Anthropic's 404, which a client reads as
+  // "pick another model" — not a server fault to wait out.
+  if ((status === 503 || status === 402 || status === 400) && reason === "model_unavailable") status = 404;
   const who = callers.get(res);
   if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
     extra = { "retry-after": "5", ...extra };
@@ -291,7 +299,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   }
   const body = () => reason === "org_rpm" || reason === "org_concurrency"
     ? JSON.stringify({ type: "error", error: { type: "rate_limit_error", code: reason, message }, request_id: requestId })
-    : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
+    : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError((status === 503 && !(reason && BUSY_REASONS.has(reason)) ? undefined : ERR_TYPES[status]) ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -352,13 +360,15 @@ export function customerFail(res: http.ServerResponse, err: unknown, customer: s
 
 /** A refusal about what was asked, not about money: said alone, never
  *  behind "the wallet cannot pay" (FOL-591, FOL-603). */
-const NOT_THE_WALLET = new Set(["model_unavailable", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
+const NOT_THE_WALLET = new Set(["model_unavailable", "plan_window_full", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
 const notTheWallet = (code: string | undefined): boolean => code !== undefined && NOT_THE_WALLET.has(code);
 /** A model this install does not offer stays unoffered on the next try: a
  *  503 that says so is marked not to retry. Without it Claude Code read the
  *  503 as overloaded and retried a run's step for minutes on dev (23 Dec
  *  2026: a wallet Claude call with no Bedrock target, 3 min per attempt). */
-const permanentRefusal = (code: string | undefined): Record<string, string> => code === "model_unavailable" ? { "x-should-retry": "false" } : {};
+/** The status line tells "no key set" from a bad key by these words. */
+const NO_KEY_SENT = "no API key was sent";
+const permanentRefusal = (code: string | undefined): Record<string, string> => code === "model_unavailable" || code === "plan_share_unset" ? { "x-should-retry": "false" } : {};
 
 export interface GatewayWho {
   fileAccess?: FileAccess;
@@ -430,7 +440,7 @@ export interface GatewayRefusal { status: number; message: string; reason: strin
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const keys = presentedKeys(headers);
-  if (!keys.length) return { status: 401, message: "send your foldrun API key with model access as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  if (!keys.length) return { status: 401, message: NO_KEY_SENT, reason: "no_key" };
   // Both headers: the first that opens the door wins; else the refusal of
   // the first one foldrun knows (revoked, expired, no model access), else
   // unknown — never an answer that says which header held what.
@@ -465,7 +475,7 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   // A suspended or paused account's keys are held, not only its new runs
   // (FOL-237): from the pod's snapshot of the operator records, no query.
   const halt = await accountHalt(record.tenant);
-  if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
+  if (halt) return { status: 423, message: `this organization is ${halt.kind === "suspended" ? "suspended" : "paused"}, so its keys do not work. ${halt.kind === "suspended" ? "Contact support" : "An admin can resume it under Settings"}`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
   const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer", mayWrite: record.role !== "viewer" } : undefined;
@@ -740,7 +750,7 @@ export function refusalLine(status: number, message: string, brand: Brand = "fol
   if (status === 403) return `${name} · key cannot call models`;
   if (/revoked/.test(message)) return `${name} · key revoked`;
   if (/expired/.test(message)) return `${name} · key expired`;
-  if (/^send your (foldrun|CloudAgent) (?:API key with model access|gateway key)/.test(message)) return `${name} · no key set`;
+  if (message === NO_KEY_SENT || /^send your (foldrun|CloudAgent) gateway key/.test(message)) return `${name} · no key set`;
   if (status === 401) return `${name} · key not valid`;
   if (status === 429) return `${name} · usage asked too often`;
   return `${name} · usage not available`;
@@ -762,7 +772,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
     res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...extra });
     res.end(refusalLine(status, message, brandOf(res)) + "\n");
   };
-  if (!keyLookupReplaced() && !databaseEnabled()) return refuse(503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return refuse(503, "the service could not answer just now. Try again in a few seconds");
   let u: GatewayUsage;
   try {
     const auth = await authenticate(req.headers);
@@ -808,7 +818,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
       cancel.abort();
     }
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const lang = new URLSearchParams((req.url ?? "").split("?")[1] ?? "").get("lang") ?? "auto";
   const bad = langProblem(lang);
   if (bad) return fail(res, 400, bad);
@@ -843,7 +853,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
     const rate = await rateLimit(`gwt:${who.keyId}`, TRANSCRIBE_RPM, 60);
     if (!rate.allowed) return fail(res, 429, `this key may send ${TRANSCRIBE_RPM} recordings a minute — wait a moment`, { "retry-after": String(rate.retryAfter) });
     const slot = await takeSlot(who.keyId, limits().concurrency);
-    if (!slot.ok) return fail(res, 429, `this key has ${limits().concurrency} calls open at once already — wait for one to finish`, { "retry-after": "2" }, "too_many_open");
+    if (!slot.ok) return fail(res, 429, `this key already has ${limits().concurrency} calls open at once`, { "retry-after": "2" }, "too_many_open");
     // Held until the transcription settles, not until the caller leaves: a
     // caller that sends and hangs up must not free its slot while Whisper
     // still works on what it sent.
@@ -862,7 +872,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
         const { seconds } = validateRecording(wav);
         const prices = extractPrices();
         const usd = prices ? extractCost({ pages: 0, scannedPages: 0, seconds }, prices) : 0;
-        if (usd === "unpriced") return fail(res, 503, "audio extraction is not priced on this platform yet", {}, "not_priced");
+        if (usd === "unpriced") return fail(res, 503, "audio extraction is not available yet", {}, "not_priced");
         const held = usd > 0
           ? await toolPayerOf(who, customer)
             .then((payer) => holdPricedExtract(payer, null, usd))
@@ -915,7 +925,7 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
   res.on("close", () => {
     if (!res.writableFinished) cancel.abort();
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "browse" });
@@ -1087,7 +1097,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
       cancel.abort();
     }
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "review" });
@@ -1274,7 +1284,7 @@ export async function secondOpinionOfRun(
       await settle(maybe ? worst : null);
       const message =
         got.error === WALLET_ONLY_UNFUNDED
-          ? (("message" in got && got.message) || `${c.model} is paid from wallet top-ups and there is not enough topped up — top up under Billing`)
+          ? (("message" in got && got.message) || `${c.model} is paid from credits, and you do not have enough — top up under Billing`)
           : got.error === "model_not_allowed"
           ? `${c.model} may not answer: a second opinion comes from another provider than this step's${c.testRun ? ", and a test run reaches read-safe hosts only" : ""}`
           : got.error === "payment_required" || Object.hasOwn(SECOND_LIMITS, got.error)
@@ -1330,7 +1340,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   res.on("close", () => {
     if (!res.writableFinished) cancel.abort();
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "docs" });
@@ -1417,14 +1427,14 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     // Not for sale without a price (FOL-629): refused before the hold, so Context7 is never asked for free.
     if (!own && docsNotPriced()) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
-      return fail(res, 503, "foldrun's tools: library docs are not priced on this platform yet — nothing was read", {}, "unavailable");
+      return fail(res, 503, "library docs are not available yet", {}, "unavailable");
     }
     const held = own
       ? { ok: true as const, close: async (_charged: boolean) => {} }
       : await holdToolCall(await toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
     if (!held.ok) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
-      if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
+      if ("unanswered" in held) return fail(res, 503, "your credits could not be checked just now, so nothing ran. Try again in a moment", { "retry-after": "5" }, "unavailable");
       // The meter's own status (FOL-784): a billing read that failed is a 503, a limit a 429, money a 402 with its code.
       if (held.status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
       if (held.status === 503) return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
@@ -1451,7 +1461,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
           ? got.error === "no_results"
             ? 'foldrun\'s docs have no such page or part, and nothing for that topic: ask with no topic for the list of pages'
             : "foldrun's docs are not on this server: read them at https://docs.foldrun.io"
-          : got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
+          : got.error === "library_not_found" ? "no library of that name was found. Try its full name, or read its docs site with web_fetch" : got.error === "no_results" ? "nothing was found for that topic. Try other words" : got.error === "too_many_requests" ? "library docs are busy. Try again in a minute" : "library docs did not answer. Try again in a few minutes";
         answer = { id, tool: "docs", status: "failed", error: { type: got.error, message: sayInBrand(message, brandOf(res)) }, usage: { requests: 0 } };
       } else {
         answer = { id, tool: "docs", status: "succeeded", result: got.result, usage: { requests: 1 } };
@@ -1532,7 +1542,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   res.on("close", () => {
     if (!res.writableFinished) cancel.abort();
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "code" });
@@ -1613,7 +1623,7 @@ async function codeGetRoute(req: http.IncomingMessage, res: http.ServerResponse,
   res.on("close", () => {
     if (!res.writableFinished) cancel.abort();
   });
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
   const { who } = auth;
@@ -1733,7 +1743,7 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
  * answer, refuses another input with 422 and a call still running with 409 (tool-calls.ts).
  */
 async function directToolRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool): Promise<void> {
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: tool });
@@ -1949,7 +1959,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
  *  any other caller — another account, another key of the same account, another customer — and a call that answered
  *  200 at once are told there is no such call. Free: polling never charges. */
 async function directToolGetRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool, id: string): Promise<void> {
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
   const auth = await authenticate(req.headers);
   if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
   const { who } = auth;
@@ -2041,7 +2051,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !/^code_(run|execution)_/.test(t)).join(","));
   if (known) sayTools(false);
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
-  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
   const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
   if ("status" in auth) {
@@ -2106,9 +2116,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // and the free routes included — none of those are held by a dollar
   // limit). A real rate limit is a 429 with Retry-After: waiting does help.
   const rate = await rateLimit(`gw:${who.keyId}`, limits().rpm, 60);
-  if (!rate.allowed) return fail(res, 429, `this key's request rate is reached (${limits().rpm} a minute) — slow down, or ask for a higher limit`, { "retry-after": String(rate.retryAfter) });
+  if (!rate.allowed) return fail(res, 429, `this key has reached its limit of ${limits().rpm} requests a minute`, { "retry-after": String(rate.retryAfter) });
   const slot = await takeSlot(who.keyId, limits().concurrency);
-  if (!slot.ok) return fail(res, 429, `this key has ${limits().concurrency} calls open at once already — wait for one to finish`, { "retry-after": "2" }, "too_many_open");
+  if (!slot.ok) return fail(res, 429, `this key already has ${limits().concurrency} calls open at once`, { "retry-after": "2" }, "too_many_open");
   res.on("close", () => void slot.release());
   // Gone while the checks above waited: the close event already fired, so
   // the listener above never will (Codex review, 10 Nov 2026).
@@ -2170,7 +2180,7 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
     if ("error" in route) continue;
     // Preflight only. Each queued item re-enters admission with the current grant.
     const asked = namedModel(route.body);
-    if (bedrockEnabled && !usesBedrockSupply(route.provider)) return { status: 503, code: "model_unavailable", message: "Choose an enabled model from the Amazon Bedrock catalogue", name: asked ?? undefined };
+    if (bedrockEnabled && !usesBedrockSupply(route.provider)) return { status: 503, code: "model_unavailable", message: "that model is not available right now", name: asked ?? undefined };
     const funded = bedrockEnabled;
     const metered = funded ? !!customer || !!who.requireCustomer : route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
       && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
@@ -2196,7 +2206,7 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
     if (!id && method === "POST") {
       const bytes = Number(setting("gateway.batch_max_bytes"));
       const body = await readBody(req, bytes);
-      if (body === "too-large") return fail(res, 413, `the batch body exceeds ${bytes} bytes`);
+      if (body === "too-large") return fail(res, 413, `the batch is over ${Math.floor(bytes / 1048576)} MB. Split it into smaller batches`);
       const kept: Record<string, string> = {};
       for (const name of ["anthropic-beta", "user-agent", "foldrun-server-tools", "host", PROJECT_HEADER]) {
         const v = req.headers[name];
@@ -3216,7 +3226,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const walletRouting = walletBedrockEnabled();
   const managedWallet = walletRouting && managedBedrock();
   if (walletRouting && pathname === "/v1/messages" && !usesBedrockSupply(provider) && !(opts.operatorRun && !opts.operatorMetered)) {
-    return fail(res, 503, "Choose an enabled model from the Amazon Bedrock catalogue", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
+    return fail(res, 503, "that model is not available right now", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
   }
   const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && walletRouting;
   const funded = enforce && !(opts.operatorRun && !opts.operatorMetered);
@@ -3291,7 +3301,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   } else if (opts.operatorRun) {
     if (provider !== "anthropic") return fail(res, 403, `the operator's model credential is for Claude models only — ${provider} is not served on it`, { "x-should-retry": "false" });
     operator = operatorOrPool();
-    if (!operator) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
+    if (!operator) return fail(res, 503, "this model is not available right now, and trying again will not help", { "x-should-retry": "false" }, "no_operator_credential");
   } else if (!opts.fromLease && who.grant.credential !== "login" && provider === "anthropic" && !ownModelKeysOn()) {
     const askedName = namedModel(mapped);
     const want = { provider, ...(askedName ? { model: providerOfModel(askedName)?.model ?? askedName } : {}) };
@@ -3381,7 +3391,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // file either. A run's step has nothing else to go on; a direct call goes
     // on as it did before the placeholder, to the supply key (Codex, 8 Dec).
     if (!operator.value) {
-      if (opts.operatorRun) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
+      if (opts.operatorRun) return fail(res, 503, "this model is not available right now, and trying again will not help", { "x-should-retry": "false" }, "no_operator_credential");
       operator = null;
     }
   }
@@ -3489,8 +3499,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // wallet's next time (Codex), so it is told to try again.
       if (routedLogin && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 503, "this organization's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
       if (e.kind === "none" && (routedLogin || opts.fromLease)) return paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, { code: TOP_UP_REQUIRED, message: TOP_UP_REQUIRED_MESSAGE }, { [UNSENT]: "1" });
-      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this organization pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, "login_key_unfunded");
-      if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this organization pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
+      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this older key no longer works, and this organization has no credits yet`, { [UNSENT]: "1" }, "login_key_unfunded");
+      if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this older key no longer works. A new one is paid from your credits", { [UNSENT]: "1" }, "login_key_retired");
       return fail(res, 403, "this key runs on a foldrun subscription and this organization has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
   }
@@ -3522,7 +3532,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         opsLog("warn", "gateway.run_on_platform_key", { tenant: who.tenant, status: picked.refuse.status });
         onPlatform = true;
         token = null;
-      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, { [UNSENT]: "1" }, picked.refuse.code ?? "login_share"); // nothing sent: a second model frees what it held (D12, Codex)
+      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, { [UNSENT]: "1", ...permanentRefusal(picked.refuse.code) }, picked.refuse.code ?? "login_share"); // nothing sent: a second model frees what it held (D12, Codex)
       else if ("refuse" in picked) {
         onWallet = { message: picked.refuse.message };
         token = null;
@@ -3532,10 +3542,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         if (picked.extra) extraOnLogin = picked.extra;
         if (picked.creditUsed) meterPaid = { ...meterPaid, pooledCreditUsed: true };
       }
-    } else if (poolOnly) return fail(res, 503, "the Claude subscription cannot be served on this installation", { "x-should-retry": "false" });
+    } else if (poolOnly) return fail(res, 503, "Claude is not available here right now", { "x-should-retry": "false" });
     else token = loginToken();
     if (!onWallet && !onPlatform) {
-      if (!token) return fail(res, 503, supplyBusy(), {}, undefined, "no_login_configured"); // the caller reads busy, no Retry-After (nothing resets); only the operator log says what is missing (Codex)
+      if (!token) return fail(res, 503, supplyBusy(), {}, "supply_busy", "no_login_configured"); // the caller reads busy, no Retry-After (nothing resets); only the operator log says what is missing (Codex)
       credential = { authorization: `Bearer ${token}` };
       betaExtra = OAUTH_BETA;
     }
@@ -3646,7 +3656,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // provider's format: the translator would leave it behind and the
       // answer would come back as if checked (Codex review, FOL-603).
       if (jsonObject(routedBody)?.safeguards !== undefined) {
-        return fail(res, 400, `foldrun's models: the request field safeguards is not offered on ${provider} (it asks the provider to run a safety classifier) — pick a Claude model, or turn auto mode off`, {}, "unpriced_field", "safeguards");
+        return fail(res, 400, `Claude Code's auto mode does not work with ${provider} models. Turn auto mode off, or pick a Claude model`, {}, "unpriced_field", "safeguards");
       }
       xlate = await translateRequest(who.tenant, provider, routedBody, opts.toolCallExtras);
       outBody = xlate.body;
@@ -3663,10 +3673,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // The wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
-      const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}; the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
+      const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}. Credits can't pay for it either: ${admitted.refuse.message}` : admitted.refuse.message;
       // Refused before any hold or send: said so, so a caller inside the
       // door (review, debate) keeps nothing claimed (Codex).
-      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1", ...permanentRefusal(admitted.refuse.code) }, admitted.refuse.code ?? (opts.secondModel && admitted.refuse.status === 429 ? "key_limit" : undefined), admitted.refuse.detail);
+      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1", ...permanentRefusal(admitted.refuse.code) }, admitted.refuse.code ?? (admitted.refuse.status === 429 ? "key_limit" : undefined), admitted.refuse.detail);
     }
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
@@ -3675,7 +3685,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const approvedTarget = "metered" in admitted ? admitted.target : undefined;
     if (funded && !admission) {
       await metered?.finish(0, false);
-      return fail(res, 503, "model admission is unavailable", { [UNSENT]: "1" }, "unavailable");
+      return fail(res, 503, "this call could not be started. Nothing was charged; try again in a moment", { [UNSENT]: "1" }, "unavailable");
     }
     // A managed pool-first call without an offer cannot fall back to a legacy tier.
     const poolOnly = managedWallet && admission?.supply === "login-pool-then-bedrock" && !approvedTarget;
@@ -3702,7 +3712,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (!("took" in got)) {
         await metered?.finish(0, false);
         if (got.freeAt !== undefined) return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(got.freeAt ?? undefined)), [UNSENT]: "1" }, "supply_busy");
-        return fail(res, 503, "foldrun's models: Claude has no paid route open right now", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
+        return fail(res, 503, supplyBusy(), { "retry-after": "60", [UNSENT]: "1" }, "supply_busy");
       }
     } else if (admission && provider === "anthropic") {
       const pool = admission.supply === "bedrock" ? null : loginPoolFn();
@@ -3718,7 +3728,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         sendBody = walletClaude.body;
       } else if (admission.payer === "wallet" && !poolOnly) {
         await metered?.finish(0, false);
-        return fail(res, 503, "foldrun's models: Claude on Amazon Bedrock is not available yet", { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
+        return fail(res, 503, "this model is not available right now", { "x-should-retry": "false", [UNSENT]: "1" }, "model_unavailable");
       } else {
         await metered?.finish(0, false);
         const when = got && "refuse" in got ? got.refuse.freeAt : undefined;
@@ -3728,7 +3738,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         (!approvedTarget && !Object.values(supplyTiers("bedrock")).includes(admission.model)))) {
       // No guessed mapping, pinned-version substitution or Claude via Converse.
       await metered?.finish(0, false);
-      return fail(res, 503, `foldrun's models: ${provider === "anthropic" ? "Claude" : admission.model} on Amazon Bedrock is not available yet`, { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
+      return fail(res, 503, `${provider === "anthropic" ? "this model" : admission.model} is not available right now`, { "x-should-retry": "false", [UNSENT]: "1" }, "model_unavailable");
     } else if (operator) {
       // Admitted and metered above; sent on the operator's credential.
       credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
@@ -3745,7 +3755,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // The same rule the catalogue offers it by (its tier map), and this pod's role.
         if (!bedrockReady() || !supplyCredentialSet("bedrock") || !xlate || !sendBody) {
           await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
-          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/organization/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+          return fail(res, 503, "foldrun's models: this model is not available right now, and trying again will not help", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
         }
         try {
           const bh = supplyHostOf(provider);
@@ -3768,7 +3778,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } else if (!key) {
         await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
         // Past a plan's limit with nowhere metered to go: the limit, said as it is.
-        if (onWallet) return fail(res, 402, `${onWallet.message}; wallet billing is unavailable (no Claude API key on this platform)`, {}, "login_share");
+        if (onWallet) return fail(res, 402, `${onWallet.message.split(". To keep going now")[0]!.replace(/\.$/, "")}. Credits can't pay for this model yet.`, {}, "login_share");
         // The platform can carry this provider, but nothing has room for the
         // call this minute: a passing state, said with a time to come back
         // (FOL-549, Codex) — not the "no key" below.
@@ -3778,7 +3788,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // nothing. It said "for a
         // moment" and sent people to retry (dev, 20 Nov 2026). Still 503 — the
         // service, not the caller — with its own reason for the ops log.
-        return fail(res, 503, `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help; a model from another provider may work (foldrun organization model prices, or GET /v1/organization/model, lists what can be had)`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+        return fail(res, 503, `foldrun's models: ${provider}'s models are not available right now, and trying again will not help`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
       }
       // Each provider's key in its own header, in its exact shape.
       else credential = sp.auth === "bearer" ? { authorization: `Bearer ${key}` } : { "x-api-key": key };
@@ -3898,7 +3908,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       customerBody(),
     );
     if ("refuse" in admitted && admitted.refuse.creditError) return admitted.refuse;
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: source === "paid" || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}), ...(admitted.refuse.code === "model_unavailable" ? { headers: permanentRefusal(admitted.refuse.code) } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: source === "paid" || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}. Credits can't pay for it either: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}), headers: permanentRefusal(admitted.refuse.code) };
     admittedExtra = true;
     admittedSource = source;
     metered = "metered" in admitted ? admitted.call : null;
@@ -3906,16 +3916,16 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (res instanceof CaptureResponse) res.meterWho = { who: payerFor(source), provider };
     return null;
   };
-  const toWallet = async (limit: string, supplyBusy: boolean): Promise<Refused | null> => {
-    if (admission) return { status: 503, message: "This call cannot change its funding source.", code: "supply_busy" };
+  const toWallet = async (limit: string, fromBusy: boolean): Promise<Refused | null> => {
+    if (admission) return { status: 503, message: supplyBusy(), code: "supply_busy" };
     const key = supplyKeyOf(provider);
     if (!key) {
       // Nowhere metered to go: a hold already taken closes at nothing.
       await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
       metered = null;
-      return supplyBusy
-        ? { status: 503, message: `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help`, code: "no_supply_key", headers: { "x-should-retry": "false" } }
-        : { status: 402, message: `${limit}; wallet billing is unavailable (no Claude API key on this platform)` };
+      return fromBusy
+        ? { status: 503, message: `foldrun's models: ${provider}'s models are not available right now, and trying again will not help`, code: "no_supply_key", headers: { "x-should-retry": "false" } }
+        : { status: 402, message: `${limit.split(". To keep going now")[0]!.replace(/\.$/, "")}. Credits can't pay for this model yet.` };
     }
     const no = await meterExtra(limit, "paid");
     if (no) return no;
@@ -4242,7 +4252,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
       clearTimeout(idle);
       if (bedrockCall) return fail(res, 503, "The model is temporarily unavailable.", { "retry-after": "5" }, "unavailable");
-      return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`, free ? { [UNSENT]: "1" } : {}, reason);
+      return fail(res, 502, "the model could not be reached. Try again in a moment", free ? { [UNSENT]: "1" } : {}, reason);
     }
     opsLog("warn", "gateway.upstream_retry", { provider, status: reply ? reply.status : 0, ...(code ? { code } : {}), tenant: who.tenant, key: who.keyId });
     if (reply) {
@@ -4344,7 +4354,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const invalid = upstream.status === 400;
     const retry = upstream.status === 429 || upstream.status >= 500;
     opsLog("warn", "gateway.bedrock_refused", { status: upstream.status, model: admission?.model, tenant: who.tenant });
-    return fail(res, invalid ? 400 : 503, invalid ? "The model does not support this request. Check its features and token limits." : "The model is temporarily unavailable.",
+    return fail(res, invalid ? 400 : 503, invalid ? "This model can't take this request. It may be too long, or use something the model does not have. Shorten it, or pick another model." : "The model is temporarily unavailable.",
       { ...refusalHeaders(metered != null, settlement), ...(retry ? { "retry-after": "5" } : { "x-should-retry": "false" }) }, invalid ? "invalid_request" : "unavailable");
   }
   if (xlate) {
@@ -5768,11 +5778,11 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
   if (tier === "") return { error: `${named}: foldrun's tiers are fast, default and max`, status: 400 };
   const leaseNamed = leaseProvider && tier == null && !named.includes("/") ? `${leaseProvider}/${named}` : null;
   const r = providerOfModel(tier ?? leaseNamed ?? named);
-  if (!r) return { code: "model_unavailable", error: `${named}: no provider of that name — write anthropic/, openai/, gemini/, deepseek/, kimi/, zai/, qwen/, minimax/, mimo/ or bedrock/ before the model, or a model name with a known prefix (claude-, gpt-, gemini-, deepseek-, kimi-, glm-, qwen, minimax-, mimo-)`, status: 400 };
-  if (!SERVED.has(r.provider)) return { code: "model_unavailable", error: `${r.provider}'s models are not offered through the gateway`, status: 400 };
+  if (!r) return { code: "model_unavailable", error: `there is no model named ${named}. Write it as provider/model, for example anthropic/claude-opus-5-6`, status: 400 };
+  if (!SERVED.has(r.provider)) return { code: "model_unavailable", error: `${r.provider}'s models are not offered here`, status: 400 };
   const resolved = resolveCatalogueFamily(r.provider, r.model);
   if (!resolved && r.provider !== "anthropic" && MODEL_FAMILY_PROVIDERS.get(r.model.toLowerCase()) === r.provider) {
-    return { code: "model_unavailable", error: `${named}: no enabled model of that family in the catalogue`, status: 400 };
+    return { code: "model_unavailable", error: `there is no ${named} model available right now`, status: 400 };
   }
   const model = resolved ?? r.model;
   const sp = SUPPLY_PROVIDERS[r.provider];
@@ -5935,7 +5945,7 @@ export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "u
   if (e.kind === "active") return e.source === "subscription" ? "yes" : "no";
   return e.kind === "exempt" && e.reason !== "self-hosted" ? "yes" : "no";
 }
-export const LOGIN_STANDING_UNREADABLE = "this organization's subscription could not be read just now — nothing was sent or charged; try again in a moment";
+export const LOGIN_STANDING_UNREADABLE = "your plan and balance could not be read just now. Nothing was sent or charged; try again in a moment";
 export function setGatewayLoginAllowedForTests(fn: ((tenant: string) => boolean) | null): void {
   loginAllowedFn = fn ?? ((tenant) => platformKeyAllowedFor(tenant, edition() === "hosted"));
 }
@@ -5984,10 +5994,10 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
             lastDbDownLog = Date.now();
             opsError("gateway.database_unavailable", err);
           }
-          return fail(res, 503, "foldrun's database is not answering, so the call was not made — retry in a few seconds", { "retry-after": "5" });
+          return fail(res, 503, "the call was not made and nothing was charged. Try again in a few seconds", { "retry-after": "5" });
         }
         opsError("gateway.door_failed", err);
-        fail(res, 500, "the gateway failed on this request");
+        fail(res, 500, "something went wrong on our side. Try again in a moment");
       });
     });
     s.requestTimeout = 0; // a model call streams for minutes

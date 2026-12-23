@@ -48,7 +48,7 @@ test("an account key with no wallet budget is the plan's alone: covered calls pa
   assert.equal(covered.ok, true, "the plan pays: the wallet budget does not count it");
   const paid = await usage.reserveCall({ ...call(), jobLimits: limits, payerReason: "wallet-extra-usage" }, 1000);
   assert.equal(paid.ok, false);
-  assert.match((paid as { reason: string }).reason, /paid by the plan only/);
+  assert.match((paid as { reason: string }).reason, /may not spend credits/);
 });
 
 test("a wallet budget holds wallet calls at their hold, frees what a close did not cost, and ignores covered calls", live, async () => {
@@ -140,7 +140,7 @@ test("a wallet call still open when settled is billed at its estimate, not its b
   assert.equal(counters.job, 0.3);
   const free = await usage.reserveCall({ ...call(), estimateUsd: 0, jobLimits: { capUsd: 100, dailyUsd: null, walletUsd: 0 }, payerReason: "wallet" }, 1000);
   assert.equal(free.ok, false);
-  assert.match((free as { reason: string }).reason, /paid by the plan only/);
+  assert.match((free as { reason: string }).reason, /may not spend credits/);
 });
 
 test("an older release's settlement (which does not know estimate_usd) still bills a still-open wallet call at its estimate", live, async () => {

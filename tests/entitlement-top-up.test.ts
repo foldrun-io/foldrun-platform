@@ -27,7 +27,7 @@ test("no entitlement where plans are sold: subscription_required, as before", ()
 test("the error catalog's fix for top_up_required is a top-up", () => {
   const f = foldrunError(TOP_UP_REQUIRED, 402);
   assert.ok(f);
-  assert.match(JSON.stringify(f), /billing top-up/);
+  assert.match(JSON.stringify(f), /Top up credits/);
 });
 
 test("a direct tool refusal keeps top_up_required (Codex)", async () => {

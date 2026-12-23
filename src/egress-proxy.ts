@@ -3025,7 +3025,7 @@ export async function answerCreditRefusal(res: http.ServerResponse, tenant: stri
     if (!(err instanceof BillingRefusal) || err.status !== 503) throw err;
     if (res.headersSent || res.destroyed) return true;
     res.writeHead(err.status, { ...headers, "retry-after": String(err.retryAfter) });
-    res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", code: err.code, message: err.message }, message: err.message }));
+    res.end(JSON.stringify({ type: "error", error: { type: "api_error", code: err.code, message: err.message }, message: err.message }));
   }
   return true;
 }
@@ -4230,7 +4230,7 @@ async function forwardExchange(
     // A 503 is "try again" (the plan or the balance could not be read just
     // now) unless it says the model is not offered: that does not change on
     // the next try (23 Dec 2026, a step retried for minutes on dev).
-    if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503 && admitted.refuse.code !== "model_unavailable");
+    if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503 && admitted.refuse.code !== "model_unavailable" && admitted.refuse.code !== "plan_share_unset");
     const fastMode = "metered" in admitted && admitted.call.fastMode;
     const upstreamHeaders = modelRequestHeaders(headers, credentials, supplyProvider.format === "anthropic" ? "anthropic" : "other", fastMode);
     if (supplyProvider.format === "anthropic") logDroppedBetas(headers, lease.tenant, "egress", fastMode);

@@ -1259,11 +1259,11 @@ export function platformKeyAllowedFor(tenant: string, hosted: boolean, env: Node
  *  nothing is granted — a refusal or a switch-off must land within a poll
  *  even through an outage. Without a database (a test, a self-host) the
  *  snapshot is the settings file's and the levers are empty. */
-export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number } | { ok: false; reason: string } {
+export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number } | { ok: false; reason: string; /** Passing: ask again. */ moment?: true } {
   if (setting("models.supply.enabled") !== true) return { ok: false, reason: "foldrun's models are switched off on this platform" };
   const snap = reg.snap;
   if (!snap || (databaseEnabled() && now - snap.at > PLATFORM_KEY_MAX_AGE_MS)) {
-    return { ok: false, reason: "foldrun's models are unavailable for a moment (the platform's settings could not be confirmed)" };
+    return { ok: false, reason: "models are unavailable for a moment. Try again in a few seconds", moment: true };
   }
   if (snap.supplyDenied.has(tenant)) return { ok: false, reason: "foldrun's models are not available to this organization — contact support" };
   const own = snap.supplyDailyUsd.get(tenant);

@@ -40,7 +40,7 @@ import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalog
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
 import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { cloudPayerMark, cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
@@ -120,6 +120,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** Subscription cover for direct Claude messages (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
+  /** Prompt tokens this key's recent covered calls left in the provider's cache (0: none, cold, or one still open). */
+  warmPrompt(tenant: string, job: string, provider: string, model: string): Promise<number>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
    *  across every copy of the gateway): the plan's room is read again and
    *  the call held in one step (Codex review, 20 Nov 2026). */
@@ -212,6 +214,7 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
+  warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
   entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
@@ -405,7 +408,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
   // Anthropic accepts a zero output limit for a non-streamed cache pre-warm.
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && (v > 0 || (p.name === "anthropic" && v === 0)) ? Math.floor(v) : null);
   const paid = paidExtra(p, json);
-  if (paid) return { status: 400, message: `foldrun's models: ${paid.what} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it`, code: paid.code, detail: paid.detail };
+  if (paid) return { status: 400, message: `${paid.what} is not supported here. Remove it and send the request again${paid.detail === "safeguards" ? ". In Claude Code, turn auto mode off" : ""}`, code: paid.code, detail: paid.detail };
   // One completion per call: n > 1 would multiply what the call can spend
   // past what it was held at (Codex review, 3 Nov 2026).
   if (json.n !== undefined && json.n !== null && json.n !== 1) return { status: 400, message: "foldrun's models: one completion per call (n must be 1)" };
@@ -426,7 +429,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
     changed = true;
   }
   const media = mediaOf(p, json);
-  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
+  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} is not supported here. Put the file itself in the request (base64) instead`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
   const inference = (json.inferenceConfig && typeof json.inferenceConfig === "object" ? json.inferenceConfig : {}) as Record<string, unknown>;
   let maxTokens =
     p.format === "openai" ? num(json.max_completion_tokens) ?? num(json.max_tokens) : p.format === "responses" ? num(json.max_output_tokens) : p.format === "converse" ? num(inference.maxTokens) : num(json.max_tokens);
@@ -843,6 +846,15 @@ export function estimateOf(bodyBytes: number, maxTokens: number | null, rate: Mo
   return (input * dearestIn + output * price.outputPerMTok) / 1_000_000;
 }
 
+/** `estimateOf` with the part of the prompt the provider still has cached at
+ *  the cache's price. The rest, and the whole output, stay at the worst case. */
+export function warmEstimateOf(estimate: number, bodyBytes: number, warmTokens: number, rate: ModelPrice): number {
+  const card = rate.over ? priceForHold(rate, promptBoundOf(bodyBytes)) : rate;
+  const cached = Math.min(Math.max(0, warmTokens), Math.ceil(bodyBytes / 3), 1_000_000);
+  const dearestIn = Math.max(card.inputPerMTok, card.cacheWritePerMTok ?? 0, card.cacheReadPerMTok ?? 0);
+  return estimate - (cached * (dearestIn - (card.cacheReadPerMTok ?? dearestIn))) / 1_000_000;
+}
+
 // ------------------------------------------------------------- the meter
 
 /**
@@ -1203,7 +1215,7 @@ function readModelName(body: Buffer | null): string | undefined {
   }
 }
 
-const OUT_OF_CREDITS = "foldrun's models: out of credits — nothing covers this call and there are no bought credits behind it; buy credits to keep using them";
+const OUT_OF_CREDITS = "you're out of credits, so this call was not sent and nothing was charged";
 
 /** No subscription, no new paid call (23 Nov 2026, entitlement.ts). A run
  *  already admitted that has calls behind it finishes as before (its
@@ -1222,7 +1234,7 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
  *  has bought credit behind the call. `deps.balance` is the bought pot. */
 async function standingOf(tenant: string, provider: SupplyProviderName | null): Promise<{ refuse: Refusal } | { funded: boolean }> {
   const standing = supplyStanding(tenant);
-  if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
+  if (!standing.ok) return { refuse: { status: standing.moment ? 503 : 403, message: standing.moment ? standing.reason : `foldrun's models: ${standing.reason}`, ...(standing.moment ? { code: "unavailable" } : {}) } };
   // Asked per call, so taking a provider off the list stops leases already
   // handed out, not only new steps (Codex review).
   if (provider !== null && !offeredProviders().includes(provider)) return { refuse: { status: 403, message: `foldrun's models: ${provider} is no longer offered on this platform` } };
@@ -1489,9 +1501,9 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   // on a Pro key with room read as a money problem). The status stays 402:
   // the runner's second supply, the review route's unsent claim and older
   // callers branch on it (Codex review).
-  if (!fixed && !modelPrice) return { status: 402, message: `foldrun's models: ${read.model} is not offered on ${provider} — pick a model on the price list`, code: "model_unavailable" };
+  if (!fixed && !modelPrice) return { status: 402, message: `${read.model} is not offered here`, code: "model_unavailable" };
   const bad = modelPrice ? priceProblem(p, modelPrice) : null;
-  if (bad) return { status: 402, message: `foldrun's models: ${read.model} on ${provider} cannot be used yet (${bad})` };
+  if (bad) return { status: 402, message: `${read.model} is not available yet`, code: "model_unavailable" };
   // Narrowed for the model path below; a tool call never reads it.
   const price = modelPrice as ModelPrice;
   // The rate card a two-card model is held at comes from the call's true
@@ -1560,7 +1572,7 @@ async function admit(
   const { fast, refuse } = fixed ? {} : inspectMessage(provider, pathname, body);
   if (refuse) return { refuse };
   const standing = supplyStanding(who.tenant);
-  if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
+  if (!standing.ok) return { refuse: { status: standing.moment ? 503 : 403, message: standing.moment ? standing.reason : `foldrun's models: ${standing.reason}`, ...(standing.moment ? { code: "unavailable" } : {}) } };
   // Price the fast hold synchronously with messageSpeed's margin check, before
   // an account read or the wallet lock can span a pricing change.
   const fastQuote = fast ? quoteCall(provider, body, fast) : null;
@@ -1634,9 +1646,10 @@ async function admit(
   // Price both possible outcomes before the allowance lock. Only the plan
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
-  const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
-  const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
-  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
+  const named = readModelName(body) ?? "";
+  const offer = managed ? bedrockOffer(provider, named) : undefined;
+  const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
+  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
   const poolFirst = claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
@@ -1667,7 +1680,7 @@ async function admit(
     if (!(spent > 0)) return { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
     const grace = deps.finishGraceUsd();
     const next = spent + chargeOf(estimate);
-    if (next > grace) return { status: 402, code: "extra_usage_unfunded", message: `foldrun's models: out of credits — this run used up its $${grace.toFixed(2)} allowance to finish after the balance reached zero; buy credits and run it again` };
+    if (next > grace) return { status: 402, code: "extra_usage_unfunded", message: `you ran out of credits and this run could not finish. Top up and run it again` };
     return null;
   };
   // A pooled Claude call checks bought credits fresh under the lock
@@ -1685,11 +1698,11 @@ async function admit(
   // it, so the key's usage line and its limits read what the plan counts.
   // Only what the wallet pays carries the console's margin (FOL-590).
   const walletMargin = () => offer ? 1 : fast?.margin ?? chargeMargin();
-  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound) => {
+  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound, planHold = subscription?.estimate ?? estimate) => {
     if (covered && subscription) ({ read, price, standardEstimate, requestedEstimate } = subscription);
     const result = await reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? subscription?.estimate ?? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? planHold : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(fast ? { speed: "fast" } : {}),
         ...(covered ? { covered: true } : {}),
@@ -1710,8 +1723,10 @@ async function admit(
   // A subscriber's extra usage: the wallet's rule, then the account's own
   // monthly limit with this call's charge in — read under the plan lock, so
   // calls at once at the last dollar cannot all fit (23 Nov 2026).
-  const onExtra = async (reason: string): Promise<Outcome> => {
-    if (missingWalletSupply) return { refuse: unavailable };
+  const onExtra = async (reason: string, limit?: string): Promise<Outcome> => {
+    // No wallet route to this model: a plan's limit is why the call stops,
+    // so that is said, never "no Bedrock target" (23 Dec 2026).
+    if (missingWalletSupply) return { refuse: limit ? { status: 402, message: `${limit} Credits can't pay for this model yet.`, code: "plan_window_full" } : unavailable };
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
     // The balance is a prepaid limit even without a monthly cap. Check and
@@ -1746,12 +1761,27 @@ async function admit(
           paidFromCredits = true;
           return onExtra(PAYG_TOPUP_REASON);
         }
-        const again = await deps.planCover(who.tenant, provider, { model: read.model, estimateUsd: subscription.estimate, ...(pooledClaude ? { pooled: true } : {}) });
+        const coverAt = (estimateUsd: number) => deps.planCover(who.tenant, provider, { model: subscription.read.model, estimateUsd, ...(pooledClaude ? { pooled: true } : {}) });
+        let planHold = subscription.estimate;
+        let again = await coverAt(planHold);
+        // The worst case prices the whole prompt as new. A long conversation
+        // is nearly all cached, so near a limit that hold is many times the
+        // call's cost and refuses one that fits (23 Dec 2026): ask once more
+        // with what this key's recent calls left cached at the cache's price.
+        // A key with its own dollar cap keeps the worst case: that cap is a promise.
+        if (again?.kind === "wallet" && directClaude && !fast && who.job && jobLimits?.capUsd == null && jobLimits?.dailyUsd == null) {
+          const warm = await deps.warmPrompt(who.tenant, who.job, provider, subscription.read.model).catch(() => 0);
+          const hold = warm > 0 ? warmEstimateOf(planHold, subscription.read.body.byteLength, warm, subscription.price) : planHold;
+          if (hold < planHold) {
+            const warmCover = await coverAt(hold);
+            if (warmCover?.kind === "covered") [again, planHold] = [warmCover, hold];
+          }
+        }
         if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
-        if (again?.kind === "covered") return { held: await reserve(true, "plan") };
+        if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold) };
         if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
           paidFromCredits = true;
-          return onExtra(PAYG_TOPUP_REASON);
+          return onExtra(PAYG_TOPUP_REASON, again.kind === "wallet" ? again.limit : undefined);
         }
         if (routing && again?.kind === "refused" && again.final) return { refuse: { status: 503, code: "plan_share_unset", message: again.message } };
         if (again?.kind === "refused") {
@@ -1759,7 +1789,7 @@ async function admit(
         }
         if (again?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
         // Past the allowance or the plan just ended: the wallet, by its rule.
-        return onExtra(reasonOf(false, again));
+        return onExtra(reasonOf(false, again), again?.kind === "wallet" ? again.limit : undefined);
       })
     : extraOnly && !onPlan
       ? await deps.planLock(who.tenant, () => onExtra(reasonOf(false, cover)))
@@ -1785,7 +1815,7 @@ async function admit(
         : { held: await reserve(walletOnlyCall ? false : onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse, directClaude };
   const held = outcome.held;
-  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}` }, directClaude };
+  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: "key_limit" }, directClaude };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any

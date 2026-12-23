@@ -607,10 +607,10 @@ const modelRows = async () => {
 
 for (const [scenario, decision, status] of [
   ["direct subscriber", "covered", 200], ["local Claude", "covered", 200],
-  ["busy subscription", "busy", 503], ["monthly exhaustion", "monthly", 503],
-  ["weekly or Fable limit", "wallet", 503], ["wallet only", "only", 503],
+  ["busy subscription", "busy", 503], ["monthly exhaustion", "monthly", 404],
+  ["weekly or Fable limit", "wallet", 404], ["wallet only", "only", 404],
   ["empty credits", "empty", 402], ["spending limit", "limit", 402],
-  ["unreadable allowance", "unreadable", 503], ["disabled model", "disabled", 402],
+  ["unreadable allowance", "unreadable", 503], ["disabled model", "disabled", 404],
   ["unsupported field", "unsupported", 400],
 ] as const) test(`funded route: ${scenario}`, async t => {
   await enableWalletBedrock(t);
@@ -671,8 +671,118 @@ for (const [scenario, decision, status] of [
   } else {
     assert.ok(rows.every(r => r.costUsd === 0 && r.status !== "open"));
     if (decision === "empty" || decision === "limit") assert.deepEqual(result.body.error, creditError(true));
-    if (["monthly", "wallet", "only"].includes(decision)) assert.match(result.body.error.message, /not available yet/);
+    if (["monthly", "wallet", "only"].includes(decision)) assert.match(result.body.error.message, /not available right now/);
   }
+});
+
+// 23 Dec 2026: a Pro account at 98% of its week was refused as "This model has
+// no enabled, verified Bedrock target": its long, cached chat was held at the
+// price of a new one, and the plan's limit was never named.
+const OPUS = { version: 1, inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5, maxOutputTokens: 32000 };
+const LIMIT = "This request is too large for what is left of your foldrun Pro weekly limit · it resets at 2026-12-24 00:00 UTC.";
+async function nearTheWeek(t: TestContext, left: number, warm: number | Error) {
+  await enableWalletBedrock(t);
+  const settings = await import("../src/settings.ts");
+  settings.setBedrockSnapshotForTest({ synced: "today", models: [] }); // on, with no Claude to sell
+  t.after(() => settings.setBedrockSnapshotForTest());
+  const asked: number[] = [];
+  let warmReads = 0;
+  setup(t, {
+    price: () => OPUS,
+    planCover: async (_tenant, _provider, incoming) => {
+      asked.push(incoming!.estimateUsd);
+      return incoming!.estimateUsd <= left ? { kind: "covered" } : { kind: "wallet", limit: LIMIT };
+    },
+    warmPrompt: async () => { warmReads++; if (warm instanceof Error) throw warm; return warm; },
+  });
+  const body = Buffer.from(JSON.stringify({ ...message, max_tokens: 64000, messages: [{ role: "user", content: "x".repeat(1_173_000) }] }));
+  const admit = (jobLimits?: { capUsd: number | null; dailyUsd: number | null }) =>
+    gw.admitCall({ tenant: "acme", kind: "coding", job: "k1", funding: "direct", ...(jobLimits ? { jobLimits } : {}) }, "anthropic", "POST", "/v1/messages", body);
+  return { admit, asked, reads: () => warmReads };
+}
+
+test("near the weekly limit: a long cached chat is held at what its cache costs, and goes through", async t => {
+  const { admit, asked } = await nearTheWeek(t, 2.43, 396_776);
+  const out = await admit();
+  assert.ok("metered" in out && out.route?.payer === "subscription", JSON.stringify(out));
+  assert.ok(asked[0] > 2.5 && asked[0] < 2.7, `the worst case did not fit: ${asked[0]}`);
+  assert.ok(asked[1] > 0.7 && asked[1] < 0.75, `the whole answer is still held: ${asked[1]}`);
+  assert.equal((await modelRows())[0].costUsd, Math.round(asked[1] * 1e6) / 1e6, "the next call weighs this hold, not the worst case");
+  await out.call.finish(0, false);
+});
+
+test("near the weekly limit with nothing cached, or the cache unread: refused with the limit and its reset, never the Bedrock text", async t => {
+  for (const warm of [0, new Error("db")]) {
+    const { admit } = await nearTheWeek(t, 2.43, warm);
+    const out = await admit();
+    assert.ok("refuse" in out);
+    assert.equal(out.refuse.status, 402);
+    assert.equal(out.refuse.code, "plan_window_full");
+    assert.equal(out.refuse.message, `${LIMIT} Credits can't pay for this model yet.`);
+    assert.equal(out.refuse.creditError, undefined, "not told to top up: credits cannot buy this model");
+    assert.deepEqual(await modelRows(), []);
+  }
+});
+
+test("at the door the client reads the limit and its reset, and is not sent to top up", async t => {
+  await nearTheWeek(t, 0, 0);
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }) as never);
+  const result = await request("/v1/messages", message);
+  const said = JSON.stringify(result.body);
+  assert.equal(result.status, 402, said);
+  assert.match(said, /weekly limit · it resets at 2026-12-24 00:00 UTC/);
+  assert.match(said, /plan_window_full/);
+  assert.doesNotMatch(said, /top.?up|Bedrock|not available/i);
+});
+
+test("only a real wait for supply is called overloaded: Claude Code drops the words of any other", async t => {
+  // A plan that could not be read: try again, with its own words.
+  setup(t, { planCover: async () => ({ kind: "unreadable" }) });
+  await enableWalletBedrock(t);
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }) as never);
+  const unread = await request("/v1/messages", message);
+  assert.equal(unread.status, 503, JSON.stringify(unread.body));
+  assert.equal((unread.body as { error: { type: string } }).error.type, "api_error");
+  // A model not offered: Anthropic's 404, never retried, no word of how foldrun is supplied.
+  const none = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
+  assert.equal(none.status, 404);
+  assert.equal((none.body as { error: { type: string } }).error.type, "not_found_error");
+  assert.equal(none.headers["x-should-retry"], "false");
+  assert.doesNotMatch(JSON.stringify(none.body), /Bedrock|verified|wallet price/);
+});
+
+test("with room, the cache is not read; a key with its own dollar cap keeps the worst case", async t => {
+  const roomy = await nearTheWeek(t, 50, 396_776);
+  const out = await roomy.admit();
+  assert.ok("metered" in out);
+  assert.equal(roomy.reads(), 0);
+  await out.call.finish(0, false);
+  const capped = await nearTheWeek(t, 2.43, 396_776);
+  assert.ok("refuse" in (await capped.admit({ capUsd: 50, dailyUsd: null })));
+  assert.equal(capped.reads(), 0);
+});
+
+test("warmPromptTokens: the most a key's covered calls on the model cached, inside five minutes, one call at a time", async t => {
+  setup(t, {});
+  const usage = await import("../src/model-usage.ts");
+  const add = async (job: string, model: string, covered: boolean, cacheRead: number) => {
+    const held = await usage.reserveCall({ tenant: "acme", kind: "coding", job, provider: "anthropic", model, estimateUsd: 1, priceVersion: 1, margin: 1, covered } as never, null);
+    assert.ok(held.ok);
+    await usage.closeUntilLanded(held.id, { tokens: { input: 2, output: 5, cacheRead, cacheWrite: 1000 }, costUsd: 0.1 });
+  };
+  await add("k1", "claude-x", true, 300_000);
+  await add("k2", "claude-x", true, 7);
+  await add("k1", "claude-y", true, 8);
+  // A failed call, then a small side call, on the same key and model: neither hides the conversation.
+  const reserve = () => usage.reserveCall({ tenant: "acme", kind: "coding", job: "k1", provider: "anthropic", model: "claude-x", estimateUsd: 1, priceVersion: 1, margin: 1, covered: true } as never, null);
+  const failed = await reserve();
+  assert.ok(failed.ok);
+  assert.equal(await usage.warmPromptTokens("acme", "k1", "anthropic", "claude-x"), 0, "one still open: the next keeps the worst case");
+  await usage.closeUntilLanded(failed.id, { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 });
+  await add("k1", "claude-x", true, 12);
+  assert.equal(await usage.warmPromptTokens("acme", "k1", "anthropic", "claude-x"), 301_000);
+  assert.equal(await usage.warmPromptTokens("acme", "k3", "anthropic", "claude-x"), 0, "another key's cache is not this one's");
+  assert.equal(await usage.warmPromptTokens("acme", "k1", "anthropic", "claude-x", new Date(Date.now() + 6 * 60_000)), 0, "cold");
 });
 
 test("Anthropic via gateway never authorizes wallet inference on an external key", async t => {
@@ -681,7 +791,7 @@ test("Anthropic via gateway never authorizes wallet inference on an external key
   setup(t, { key: p => p === "openai" ? "openai-key" : null, planCover: async () => null });
   const sent = t.mock.method(hop_, "fetch", async () => Response.json({}));
   const result = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
-  assert.equal(result.status, 503, JSON.stringify(result.body));
+  assert.equal(result.status, 404, JSON.stringify(result.body));
   assert.equal(sent.mock.callCount(), 0);
   assert.deepEqual(await modelRows(), []);
 });
@@ -740,8 +850,8 @@ for (const [origin, via, host, job] of [
   const res = new door.GatewayResponseForTests();
   const body = text(res.out);
   await handleEgressRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
-  assert.equal((await res.head).status, 503, await body);
-  assert.match(await body, /not available yet/);
+  assert.equal((await res.head).status, 404, await body);
+  assert.match(await body, /not available right now/);
   assert.equal(touched, 0);
   const [row] = await modelRows();
   assert.equal(row.payerReason, gw.WALLET_TOPUP_REASON);
@@ -885,7 +995,7 @@ for (const covered of [true, false]) test(`funded route: queued batch rechecks t
     tenant: "acme", key_id: "queued-key", params: message, headers: {}, customer: null, search: null,
     batch_id: "batch", custom_id: "item", attempt: "attempt", attempts: 1, busyRetries: 0, continuation: null, api_version: null,
   }, new AbortController().signal);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.equal(answer.status, 404, JSON.stringify(answer.body));
   assert.equal(acquired, 0);
   const [row] = await modelRows();
   assert.equal(!!row.covered, false);
@@ -898,7 +1008,7 @@ test("funded route: a plan-only key blocks the wallet reservation", async t => {
   door.setGatewayKeyLookupForTests(async hash => ({ id: "plan-only", tenant: "acme", hash, purpose: "gateway", gateway: { credential: "account", capUsd: null, dailyUsd: null, walletUsd: 0 } }) as never);
   const reply = await request("/v1/messages", message);
   assert.equal(reply.status, 402, JSON.stringify(reply.body));
-  assert.match(reply.body.error.message, /plan only/);
+  assert.match(reply.body.error.message, /may not spend credits/);
   assert.deepEqual(await modelRows(), []);
 });
 
@@ -1099,7 +1209,7 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
     const r = await request("/v1/messages", message);
     const rows = await modelRows();
     if (scenario === "off" || scenario === "unpriced") {
-      assert.equal(r.status, scenario === "off" ? 503 : 402);
+      assert.equal(r.status, 404);
       assert.equal(r.body.error.code, "model_unavailable");
       // Not offered is not overloaded: a client is told not to retry.
       assert.equal(r.headers["x-should-retry"], "false");
@@ -1284,7 +1394,7 @@ test("managed catalogue and estimated count need no provider key or login", asyn
   assert.equal(count.status, 200, JSON.stringify(count.body));
   assert.ok(count.body.input_tokens > 0);
   assert.equal(count.headers["x-foldrun-estimate"], "1");
-  assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 503);
+  assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 404);
   assert.deepEqual(await modelRows(), []);
 });
 

@@ -56,12 +56,12 @@ export function walletOnlyProvider(provider: string): boolean {
 /** Why a wallet-only model cannot be used now: the reason the catalogue and
  *  a step's refusal show (no prefix). */
 export function walletOnlyReason(): string {
-  return "paid from wallet top-ups only, never from a plan, and this organization has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to use it";
+  return "paid from credits, and this organization has none left — top up under Billing (`foldrun billing top-up <usd>`) to use it";
 }
 
 /** The refusal of a call to a wallet-only model with nothing topped up. */
 export function walletOnlyRefusal(provider: string, model?: string): { status: number; message: string; code: string } {
-  return { status: 402, message: `foldrun's models: ${model ? `${provider}/${model}` : `${provider}'s models`} ${walletOnlyReason().replace("this organization has", "your wallet has")}`, code: WALLET_ONLY_UNFUNDED };
+  return { status: 402, message: `foldrun's models: ${model ? `${provider}/${model} is` : `${provider}'s models are`} ${walletOnlyReason().replace("this organization has", "your wallet has")}`, code: WALLET_ONLY_UNFUNDED };
 }
 
 /** What may pay a wallet-only model, for the catalogue and a step's supply:
@@ -118,7 +118,7 @@ export function sayAmount(usd: number, up = false): string {
 export function toolTopUpRefusal(model: string, needUsd?: number): { status: number; message: string; code: string } {
   const tool = model.startsWith("tool:") ? model.slice(5) : model;
   const need = needUsd !== undefined && needUsd > 0 ? ` (this call needs up to ${sayAmount(needUsd, true)})` : "";
-  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance${need} — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
+  return { status: 402, message: `foldrun's tools: ${tool} is paid from credits, and you have none left${need} — top up under Billing (\`foldrun billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
 /** The mark on a cloud payer (a run's step, a host job, a run's input):
@@ -134,7 +134,7 @@ export function cloudPayerMark(tenant: string): { topUpsOnly?: true } {
  *  top-up to pay it (owner, 16 Dec 2026: the cloud pays from the wallet; a
  *  plan's credit is the /v1/messages door's). */
 export function cloudTopUpRefusal(): { status: number; message: string; code: string } {
-  return { status: 402, message: "foldrun's cloud: runs, agents and flows are paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to run them", code: WALLET_ONLY_UNFUNDED };
+  return { status: 402, message: "runs, agents and flows are paid from credits, and you have none left — top up under Billing (`foldrun billing top-up <usd>`) to run them", code: WALLET_ONLY_UNFUNDED };
 }
 
 /** A tool refusal's message under "foldrun's tools:" once: the wallet refusals

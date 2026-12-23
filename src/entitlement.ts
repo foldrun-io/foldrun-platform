@@ -40,7 +40,7 @@ export const TOP_UP_REQUIRED_MESSAGE =
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
   return e.plansSold === false ? { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED } : { message: SUBSCRIPTION_REQUIRED_MESSAGE, code: SUBSCRIPTION_REQUIRED };
 }
-export const BILLING_UNREADABLE_MESSAGE = "this organization's subscription could not be read just now — nothing was started or charged; try again in a moment";
+export const BILLING_UNREADABLE_MESSAGE = "your plan and balance could not be read just now. Nothing was started or charged; try again in a moment";
 
 /** A refusal before any work or money: an HTTP status and a code. */
 export class BillingRefusal extends Error {

@@ -228,7 +228,7 @@ export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string; c
 export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
 /** The same refusal covers a short balance and a key whose budget forbids spending. */
 export function walletRefusalText(what: string): string {
-  return `${what} is paid from wallet top-ups, not from a plan's credit, and this call cannot draw on them now (not enough topped up, or this key may not spend top-ups) — top up under Billing, or raise the key's wallet budget`;
+  return `${what} is paid from credits, and this call cannot use them now: there are too few, or this key may not spend them. Top up under Billing, or raise the key's credit limit on the API keys page`;
 }
 /** A result block's error, as the line the model reads: its code, and for a top-up refusal the one amount-free
  *  sentence, derived from the code — never a message the block carries, which a replayed conversation may have
@@ -439,7 +439,7 @@ function validateLocation(loc: Json, path: string) {
  *  one declared inline mid-conversation (the door would not see it in time). */
 export function serverToolsOf(body: Json): ServerToolConfig[] | null {
   // Tools a provider would run for itself: refused, never passed on.
-  if (Array.isArray(body.mcp_servers) ? body.mcp_servers.length > 0 : body.mcp_servers !== undefined) throw new ServerToolRefusal("mcp_servers must be resolved before provider routing");
+  if (Array.isArray(body.mcp_servers) ? body.mcp_servers.length > 0 : body.mcp_servers !== undefined) throw new ServerToolRefusal("mcp_servers is not supported in this request");
   for (const tool of inlineToolDefinitions(body.messages)) {
     const type = String(tool.type);
     if (!clientType(type)) throw new ServerToolRefusal(`the tool ${type} cannot be added mid-conversation here: declare it in the request's top-level tools`);

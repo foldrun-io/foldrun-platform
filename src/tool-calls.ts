@@ -374,7 +374,7 @@ const outcomeUnknown = (tool: DirectTool) => ({
   type: "outcome_unknown",
   message: tool === "debate"
     ? "the gateway that ran this debate stopped before it said how it ended: it is not run again; the tokens the second model used, if it ran, are charged as any model call"
-    : "the gateway that ran this call stopped before it said how it ended: it is not run again, and it was not charged",
+    : "this call was cut off on our side. It was not charged and is not run again; send it again if you still need it",
 });
 
 /** Closes a meter row by its id (model-usage closeCall); a test's own seam. */

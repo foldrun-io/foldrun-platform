@@ -174,10 +174,10 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ok: false,
     spentUsd: round6(spent),
     capUsd,
-    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today, UTC) — it resets at 00:00 UTC; the operator can raise it`,
+    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
   });
-  const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit has no room for this call (each call is held at the most it could cost) — raise it or mint a new key" });
-  const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room for this call today (each call is held at the most it could cost) — it resets at 00:00 UTC" });
+  const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit is too low for this call. Raise it on the API keys page" });
+  const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room left for this call. It resets at 00:00 UTC; you can raise it on the API keys page" });
   const customerFull = (spent: number, cap: number): Reserved => ({
     ok: false,
     spentUsd: round6(spent),
@@ -194,8 +194,8 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     capUsd: cap,
     reason:
       cap > 0
-        ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} from bought credits; each call is held at the most it could cost) — the plan pays while it has room; raise the key's wallet budget (dashboard: the API keys page) or wait for the plan's reset`
-        : "this key is paid by the plan only, and the plan does not cover this call now — it resets on its own; to let bought credits pay, give the key a wallet budget (dashboard: the API keys page)",
+        ? `this key's credit limit has no room for this call (${usdText(spent)} of ${usdText(cap)} used). Raise it on the API keys page`
+        : "this key may not spend credits, and your subscription credit does not cover this call. Allow credits for this key on the API keys page",
   });
   // 0: the plan alone pays — a call it does not cover is refused whatever
   // it would cost, even a hold that rounds to nothing (Codex).
@@ -997,6 +997,31 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
     out.set(k, g);
   }
   return [...out.values()];
+}
+
+/** The most prompt tokens one of a key's plan-covered calls on a model left in
+ *  the provider's cache, among those closed inside the cache's five minutes.
+ *  The most, not the last: a failed call or a small side call caches nothing
+ *  and says nothing about the conversation. 0 while another covered call of
+ *  the key on that model is open, so one record discounts one call at a time.
+ *  Read under the plan lock, and only when a worst-case hold does not fit. */
+export async function warmPromptTokens(tenant: string, job: string, provider: string, model: string, now = new Date()): Promise<number> {
+  const since = new Date(now.getTime() - 5 * 60_000);
+  // `day` is when the call was held: one that ran over midnight has the day before's.
+  const days = [new Date(now.getTime() - 86_400_000), now].map((d) => d.toISOString().slice(0, 10));
+  if (databaseEnabled()) {
+    const [row] = await ormRequired()
+      .select({
+        warm: sql<number>`coalesce(max(${modelUsage.cacheReadTokens} + ${modelUsage.cacheWriteTokens}) FILTER (WHERE ${modelUsage.status} = 'closed' AND ${modelUsage.closedAt} > ${since.toISOString()}::timestamptz), 0)::float8`,
+        open: sql<number>`(count(*) FILTER (WHERE ${modelUsage.status} = 'open'))::int`,
+      })
+      .from(modelUsage)
+      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.job, job), inArray(modelUsage.day, days), eq(modelUsage.provider, provider), eq(modelUsage.model, model), eq(modelUsage.covered, true)));
+    return row && Number(row.open) === 0 ? Number(row.warm) : 0;
+  }
+  const rows = readFile().filter((r) => r.tenant === tenant && r.job === job && days.includes(r.day) && r.provider === provider && r.model === model && r.covered === true);
+  if (rows.some((r) => r.status === "open")) return 0;
+  return Math.max(0, ...rows.filter((r) => r.status === "closed" && Date.parse(r.closedAt ?? "") > since.getTime()).map((r) => r.tokens.cacheRead + r.tokens.cacheWrite));
 }
 
 /** Settlement keys whose covered calls have a ledger line more than two
