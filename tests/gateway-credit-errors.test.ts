@@ -1101,6 +1101,8 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
     if (scenario === "off" || scenario === "unpriced") {
       assert.equal(r.status, scenario === "off" ? 503 : 402);
       assert.equal(r.body.error.code, "model_unavailable");
+      // Not offered is not overloaded: a client is told not to retry.
+      assert.equal(r.headers["x-should-retry"], "false");
       assert.deepEqual(attempts, []);
       assert.deepEqual(rows, []);
       return;

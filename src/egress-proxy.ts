@@ -4227,7 +4227,10 @@ async function forwardExchange(
       gatewayBody,
     );
     // Every 503 admission gives is a read that failed just now (model-gateway.ts).
-    if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503);
+    // A 503 is "try again" (the plan or the balance could not be read just
+    // now) unless it says the model is not offered: that does not change on
+    // the next try (23 Dec 2026, a step retried for minutes on dev).
+    if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503 && admitted.refuse.code !== "model_unavailable");
     const fastMode = "metered" in admitted && admitted.call.fastMode;
     const upstreamHeaders = modelRequestHeaders(headers, credentials, supplyProvider.format === "anthropic" ? "anthropic" : "other", fastMode);
     if (supplyProvider.format === "anthropic") logDroppedBetas(headers, lease.tenant, "egress", fastMode);

@@ -354,6 +354,11 @@ export function customerFail(res: http.ServerResponse, err: unknown, customer: s
  *  behind "the wallet cannot pay" (FOL-591, FOL-603). */
 const NOT_THE_WALLET = new Set(["model_unavailable", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
 const notTheWallet = (code: string | undefined): boolean => code !== undefined && NOT_THE_WALLET.has(code);
+/** A model this install does not offer stays unoffered on the next try: a
+ *  503 that says so is marked not to retry. Without it Claude Code read the
+ *  503 as overloaded and retried a run's step for minutes on dev (23 Dec
+ *  2026: a wallet Claude call with no Bedrock target, 3 min per attempt). */
+const permanentRefusal = (code: string | undefined): Record<string, string> => code === "model_unavailable" ? { "x-should-retry": "false" } : {};
 
 export interface GatewayWho {
   fileAccess?: FileAccess;
@@ -3661,7 +3666,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}; the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
       // Refused before any hold or send: said so, so a caller inside the
       // door (review, debate) keeps nothing claimed (Codex).
-      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code ?? (opts.secondModel && admitted.refuse.status === 429 ? "key_limit" : undefined), admitted.refuse.detail);
+      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1", ...permanentRefusal(admitted.refuse.code) }, admitted.refuse.code ?? (opts.secondModel && admitted.refuse.status === 429 ? "key_limit" : undefined), admitted.refuse.detail);
     }
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
@@ -3893,7 +3898,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       customerBody(),
     );
     if ("refuse" in admitted && admitted.refuse.creditError) return admitted.refuse;
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: source === "paid" || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: source === "paid" || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}), ...(admitted.refuse.code === "model_unavailable" ? { headers: permanentRefusal(admitted.refuse.code) } : {}) };
     admittedExtra = true;
     admittedSource = source;
     metered = "metered" in admitted ? admitted.call : null;
