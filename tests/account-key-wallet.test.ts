@@ -59,7 +59,7 @@ test("a wallet budget holds wallet calls at their hold, frees what a close did n
   assert.equal(a.ok && b.ok, true, "two holds of 0.40 fit 1.00");
   const c = await usage.reserveCall({ ...call(), jobLimits: limits, payerReason: "wallet" }, 1000);
   assert.equal(c.ok, false, "a third does not: 1.20 > 1.00");
-  assert.match((c as { reason: string }).reason, /wallet budget has no room/);
+  assert.match((c as { reason: string }).reason, /credit limit has no room/);
   // Covered calls go by, whatever the wallet budget holds.
   for (let i = 0; i < 3; i++) assert.equal((await usage.reserveCall({ ...call(), covered: true, jobLimits: limits, payerReason: "plan" }, 1000)).ok, true);
   // A close at what it cost frees the rest of its hold.
