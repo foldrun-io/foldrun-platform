@@ -147,15 +147,25 @@ export function wrappedBy(wrapped: string): string {
 
 /** Every account key, unwrapped into memory. Called once at boot. `only`:
  *  just these accounts' (a tool run for some accounts needs no other's root
- *  key, and does not report the ones it cannot open). */
+ *  key, and does not report the ones it cannot open).
+ *
+ *  A full read also drops a key whose row is gone: destroyed on another pod,
+ *  it must not stay usable here until a restart. A key minted, moved or
+ *  destroyed here while the read ran is left as it is now. */
 export async function loadTenantKeys(only?: string[]): Promise<number> {
   const q = orm();
   if (!q) return 0;
+  const before = new Map(keys);
   const rows = await q.select({ tenant: tenantKeys.tenant, wrapped: tenantKeys.wrapped }).from(tenantKeys);
+  if (!only) {
+    const stored = new Set(rows.map((r) => r.tenant));
+    for (const [tenant, had] of before) if (!stored.has(tenant) && keys.get(tenant) === had) keys.delete(tenant);
+  }
   for (const r of rows) {
     if (only && !only.includes(r.tenant)) continue;
     try {
-      keys.set(r.tenant, await unwrap(r.tenant, r.wrapped));
+      const own = await unwrap(r.tenant, r.wrapped);
+      if (keys.get(r.tenant) === before.get(r.tenant)) keys.set(r.tenant, own);
     } catch (err) {
       // Wrapped under a different root key — the account is unreadable
       // until that key comes back. Loudly absent beats silently wrong: with no

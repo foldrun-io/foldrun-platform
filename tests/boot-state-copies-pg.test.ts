@@ -50,6 +50,27 @@ if (!url) {
     assert.equal(route.tenantKey("copies1"), null, "destroyed in every copy");
   });
 
+  test("a key destroyed on another pod is dropped at the next reload, and a reload under way never brings one back", async () => {
+    const keys = await import("../src/tenant-keys.ts");
+    const { pgSyncOne } = await import("../src/pg-sync.ts");
+    await keys.ensureTenantKey("copies2");
+    await keys.ensureTenantKey("copies3");
+    pgSyncOne("DELETE FROM tenant_keys WHERE tenant = $1", ["copies2"]); // another pod's destroy
+    await keys.loadTenantKeys();
+    assert.equal(keys.tenantKey("copies2"), null);
+    assert.ok(keys.tenantKey("copies3"), "an account still there keeps its key");
+    const reload = keys.loadTenantKeys();
+    await keys.destroyTenantKey("copies3");
+    await reload;
+    assert.equal(keys.tenantKey("copies3"), null);
+    // Minted while a read that cannot have seen it is under way.
+    const late = keys.loadTenantKeys();
+    await keys.ensureTenantKey("copies4");
+    await late;
+    assert.ok(keys.tenantKey("copies4"));
+    await keys.destroyTenantKey("copies4");
+  });
+
   test("a route's copy answers on the routing boot follows, and acknowledges what it reads itself", async () => {
     const boot = await import("../src/records-routing.ts");
     const route = (await import(`../src/records-routing.ts?${"route"}`)) as typeof boot;
