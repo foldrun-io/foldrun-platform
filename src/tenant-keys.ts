@@ -16,6 +16,7 @@
 // undecryptable. Loading every key once at startup keeps the lookup a Map read.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { processState } from "../../foldrun-core/src/process-state.ts";
 import crypto from "node:crypto";
 import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { orm, databaseEnabled } from "./db.ts";
@@ -26,8 +27,12 @@ import { and, eq } from "drizzle-orm";
  *  GCM decipher must be told the tag length it expects. */
 const GCM = { authTagLength: 16 } as const;
 
-/** tenant → data key. Populated by loadTenantKeys(), read synchronously. */
-const keys = new Map<string, Buffer>();
+/** tenant → data key. Populated by loadTenantKeys(), read synchronously. One
+ *  per process, never one per copy of this module: Next bundles the boot file
+ *  and the routes apart and only boot loads the keys, so a new web pod read
+ *  secrets as not set until each copy's own reload, and a destroyed key stayed
+ *  in the other copies (24 Dec 2026). */
+const keys = processState("platform.tenant-keys", () => new Map<string, Buffer>());
 
 // ------------------------------------------------------------- the root key
 //
@@ -142,15 +147,25 @@ export function wrappedBy(wrapped: string): string {
 
 /** Every account key, unwrapped into memory. Called once at boot. `only`:
  *  just these accounts' (a tool run for some accounts needs no other's root
- *  key, and does not report the ones it cannot open). */
+ *  key, and does not report the ones it cannot open).
+ *
+ *  A full read also drops a key whose row is gone: destroyed on another pod,
+ *  it must not stay usable here until a restart. A key minted, moved or
+ *  destroyed here while the read ran is left as it is now. */
 export async function loadTenantKeys(only?: string[]): Promise<number> {
   const q = orm();
   if (!q) return 0;
+  const before = new Map(keys);
   const rows = await q.select({ tenant: tenantKeys.tenant, wrapped: tenantKeys.wrapped }).from(tenantKeys);
+  if (!only) {
+    const stored = new Set(rows.map((r) => r.tenant));
+    for (const [tenant, had] of before) if (!stored.has(tenant) && keys.get(tenant) === had) keys.delete(tenant);
+  }
   for (const r of rows) {
     if (only && !only.includes(r.tenant)) continue;
     try {
-      keys.set(r.tenant, await unwrap(r.tenant, r.wrapped));
+      const own = await unwrap(r.tenant, r.wrapped);
+      if (keys.get(r.tenant) === before.get(r.tenant)) keys.set(r.tenant, own);
     } catch (err) {
       // Wrapped under a different root key — the account is unreadable
       // until that key comes back. Loudly absent beats silently wrong: with no
@@ -291,7 +306,9 @@ export async function rewrapTenantKeys(): Promise<{ moved: number; unreadable: s
       .set({ wrapped: next, rotatedAt: new Date() })
       .where(and(eq(tenantKeys.tenant, r.tenant), eq(tenantKeys.wrapped, r.wrapped)))
       .returning({ tenant: tenantKeys.tenant });
-    if (got.length) moved++;
+    // No row matched: another pod moved it (loaded already) or destroyed it.
+    if (!got.length) continue;
+    moved++;
     keys.set(r.tenant, dataKey);
   }
   return { moved, unreadable };
