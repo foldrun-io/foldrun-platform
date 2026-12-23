@@ -627,6 +627,9 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       const r = pgSyncOne(`SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND ${column} = $3 ORDER BY started_at DESC, run_id DESC LIMIT $4`, [tenant, workspace, flow, limit]);
       return r.rows.map((x) => asRun(x.record));
     },
+    runCompleted(tenant, workspace, flow) {
+      return pgSyncOne("SELECT 1 AS yes FROM run_records WHERE tenant = $1 AND workspace = $2 AND coalesce(summary->>'flowIdentity', flow) = $3 AND status = 'completed' LIMIT 1", [tenant, workspace, flow]).rows.length > 0;
+    },
     runsSince(tenant, workspace, sinceMs) {
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND started_at >= $3 ORDER BY started_at DESC, run_id DESC", [tenant, workspace, new Date(sinceMs).toISOString()]);
       return r.rows.map((x) => asRun(x.record));
