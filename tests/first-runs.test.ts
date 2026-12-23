@@ -18,13 +18,13 @@ process.env.FOLDRUN_PUBLIC_URL = "https://dash.example.test";
 delete process.env.FOLDRUN_DATABASE_URL;
 
 await import("../src/index.ts");
-const { readFlow, writeRun } = await import("../../foldrun-core/src/store.ts");
+const { deleteRun, readFlow, writeRun } = await import("../../foldrun-core/src/store.ts");
 const { setSecret } = await import("../../foldrun-core/src/secrets.ts");
 const { flowSecretsReader } = await import("../../foldrun-core/src/runner.ts");
 const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
-const { admitTrigger, quarantineReason, resetTriggerState } = await import("../src/trigger-gate.ts");
+const { admitTrigger, noteRunStarted, quarantineReason, resetTriggerState } = await import("../src/trigger-gate.ts");
 const { noteFlowRunEnd, flowMailText } = await import("../src/failure-mail.ts");
-const { normalError } = await import("../src/flow-proof.ts");
+const { flowStanding, normalError, sameFailures } = await import("../src/flow-proof.ts");
 const { setPreference } = await import("../src/email-preferences.ts");
 const { setNewTeamBrand } = await import("../src/team-brand.ts");
 type RunRecord = import("../../foldrun-core/src/store.ts").RunRecord;
@@ -54,6 +54,9 @@ beforeEach(async () => {
   }) as typeof fetch;
 });
 afterEach(() => { globalThis.fetch = realFetch; });
+
+/** Why the flow is switched off, as the gate asks it. */
+const off = async () => theFlow().disableAfter ? quarantineReason(T, "desk", theFlow()) : ((await sameFailures(T, "desk", await flowStanding(T, "desk", "digest")))?.detail ?? null);
 
 let clock = Date.now() - 3600_000;
 function ran(status: "completed" | "failed", error = "script: exit 1", more: Partial<RunRecord> = {}): RunRecord {
@@ -140,10 +143,10 @@ test("a subflow's agents and a rescue agent are asked too; an agent that is not 
 test("three same automatic failures in a row switch an unproven flow off; a completed run brings it back", async () => {
   ran("failed", "ENOENT: open '/tmp/a81/x.json' at 10:01, run-abc1-x");
   ran("failed", "ENOENT: open '/tmp/b72/y.json' at 11:02, run-abd2-y");
-  assert.equal(quarantineReason(T, "desk", theFlow()), null);
+  assert.equal(await off(), null);
   ran("failed", "a person tried", { startedBy: "ana@example.test" });
   ran("failed", "ENOENT: open '/tmp/c63/z.json' at 12:03, run-abe3-z");
-  assert.match(quarantineReason(T, "desk", theFlow()) ?? "", /never completed/);
+  assert.match(await off() ?? "", /never completed/);
   assert.equal(((await admitTrigger(T, "desk", theFlow())) as { reason?: string }).reason, "quarantined");
   await end(ran("completed", "", { startedBy: "ana@example.test" }));
   assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true);
@@ -151,24 +154,24 @@ test("three same automatic failures in a row switch an unproven flow off; a comp
 
 test("not switched off: another error between, a proven flow, disable_after:, the platform's own fault", async () => {
   ran("failed", "one thing"); ran("failed", "one thing"); ran("failed", "another"); ran("failed", "one thing");
-  assert.equal(quarantineReason(T, "desk", theFlow()), null);
+  assert.equal(await off(), null);
   ran("failed", "one thing");
   put("flows/digest.md", FLOW.replace("owner:", "disable_after: 5\nowner:"));
   ran("failed", "one thing");
-  assert.match(quarantineReason(T, "desk", theFlow()) ?? "", /^disable_after: 5/, "its own rule, at its own count");
+  assert.match(await off() ?? "", /^disable_after: 5/, "its own rule, at its own count");
   put("flows/digest.md", FLOW.replace("owner:", "disable_after: 9\nowner:"));
-  assert.equal(quarantineReason(T, "desk", theFlow()), null);
+  assert.equal(await off(), null);
 
   T = `${T}-proven`;
   put("flows/digest.md", FLOW);
   await end(ran("completed"));
   for (let i = 0; i < 5; i++) ran("failed", "one thing");
-  assert.equal(quarantineReason(T, "desk", theFlow()), null);
+  assert.equal(await off(), null);
 
   T = `${T}-ours`;
   put("flows/digest.md", FLOW);
   for (let i = 0; i < 4; i++) ran("failed", "sandbox ended: pod gone");
-  assert.equal(quarantineReason(T, "desk", theFlow()), null);
+  assert.equal(await off(), null);
 });
 
 test("an error is compared without its ids, temp paths and numbers", () => {
@@ -239,4 +242,65 @@ test("a CloudAgent organization's mail is Persian and says no other brand", asyn
     const m = flowMailText("cloudagent", { about, flow: "digest", workspace: "desk", agent: "reader", kind: "code", link: "" });
     assert.doesNotMatch(m.subject + m.text, /foldrun|—/i);
   }
+});
+
+// ------------------------------------------------------------ what may have worked
+
+test("trigger: once is never held for secrets: its one moment is spent by asking", async () => {
+  needs();
+  put("flows/digest.md", FLOW.replace("trigger: schedule\nschedule: \"0 9 * * *\"", "trigger: once\nat: 2026-12-24T09:00:00Z"));
+  assert.equal(theFlow().trigger, "once");
+  assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true);
+  await settled();
+  assert.equal(mails.length, 0);
+});
+
+test("a flow whose cursor says it ran, with no record of that run, is proven: it is not held or switched off", async () => {
+  needs();
+  await noteRunStarted(T, "desk", "digest"); // the first start is watched…
+  T = `${T}-old`; // …but this one was started before anything was
+  put("AGENTS.md", "---\nname: desk\n---\n");
+  put("flows/digest.md", FLOW);
+  needs();
+  const { patchCursor } = await import("../src/flow-state.ts");
+  await patchCursor(T, "desk", "digest", { lastRunAt: Date.now() - 100 * 86400_000 });
+  assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true);
+  for (let i = 0; i < 3; i++) ran("failed");
+  assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true, "the answer is kept");
+});
+
+test("a cursor newer than an older pruned good run: with pruning on, an unwatched flow that ran is proven", async () => {
+  process.env.FOLDRUN_RETENTION_DAYS = "90";
+  try {
+    needs();
+    const { patchCursor } = await import("../src/flow-state.ts");
+    const last = ran("failed");
+    await patchCursor(T, "desk", "digest", { lastRunAt: Date.parse(last.startedAt) });
+    assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true);
+
+    T = `${T}-new`; // never ran: known whole, whatever is pruned
+    put("AGENTS.md", "---\nname: desk\n---\n");
+    put("flows/digest.md", FLOW);
+    needs();
+    assert.equal((await admitTrigger(T, "desk", theFlow())).admit, false);
+    const first = ran("failed", "x", { startedBy: "ana@example.test" });
+    await noteRunStarted(T, "desk", first);
+    deleteRun(T, "desk", first.id);
+    assert.equal((await admitTrigger(T, "desk", theFlow())).admit, false, "watched from the start, so still known never to have worked");
+  } finally {
+    delete process.env.FOLDRUN_RETENTION_DAYS;
+  }
+});
+
+test("three matching failures from before the rule: the gate switches the flow off and mails the owner, once", async () => {
+  for (let i = 0; i < 3; i++) ran("failed"); // no noteFlowRunEnd: an older worker ran them
+  for (let i = 0; i < 3; i++) assert.equal(((await admitTrigger(T, "desk", theFlow())) as { reason?: string }).reason, "quarantined");
+  await settled();
+  assert.equal(mails.length, 1);
+  assert.match(mails[0].subject, /switched off/);
+});
+
+test("an empty balance is not the flow's failure", async () => {
+  for (let i = 0; i < 3; i++) ran("failed", "out of credits", { billingRefused: "no credits" } as Partial<RunRecord>);
+  assert.equal(await off(), null);
 });

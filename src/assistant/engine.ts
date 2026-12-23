@@ -507,7 +507,7 @@ You do two things and nothing else:
 - <setup> lists what this conversation asks for and what is set. Withdraw one that is no longer needed with drop_value.
 - After the files are saved and the values set, the card has a Test run button. Point to it in one line. It runs the flow once for real.
 - A Telegram bot token is TELEGRAM_BOT_TOKEN. Its steps: open Telegram and search for @BotFather (the one with the blue tick); press Start and send /newbot; send a name for the bot, then a username that ends in "bot"; copy the token from BotFather's answer into the card; then open the new bot from the link in that same answer and press Start, or the bot may not write to them.
-- Do not ask for a Telegram chat id. The tool finds it: with none kept yet it calls getUpdates once, takes the first private chat, and keeps the id in workspace/state/. When nobody has pressed Start, it fails and says so.
+- Do not ask for a Telegram chat id. The tool finds it: with none kept yet it calls getUpdates once, takes the first private chat, and keeps the id in workspace/state/. When nobody has pressed Start, it fails and says so. While an id is kept it never looks for another: anyone can write to a bot, so the next one may be a stranger. A refusal there fails with Telegram's own words.
 
 # Programs that say what went wrong
 - A program you write checks each value before it uses it and, on a failure, prints the real cause and exits non-zero. It says what is wrong with a value's shape (not set, a file path, a web address, spaces inside, too short) and never prints the value itself.
@@ -563,13 +563,24 @@ export function assistantPrompt(messages: AssistantMessage[], files: { path: str
   return parts.join("\n\n");
 }
 
-/** Whether a value the person was asked for is in the vault: from the
- *  names-only listing, so no value is read. Saved as another type (an API's
- *  headers, a file), a program gets a path or a wrapper in its place. */
-export function setupState(tenant: string, workspace: string, name: string): "set" | "not set" | "saved as another type of secret, so a program cannot read it: the person has to enter it again" {
-  const entry = listSecrets(tenant, workspace).find((s) => s.name === name);
+/** A secret the project resolves, its own or the organization's: name, type
+ *  and sites, never a value. Null when there is none, or none can be listed. */
+function secretNamed(tenant: string, workspace: string, name: string) {
+  try {
+    return listSecrets(tenant, workspace).find((s) => s.name === name) ?? null;
+  } catch {
+    return null; // the card asks the person before it replaces anything
+  }
+}
+
+/** Whether a value the person was asked for is in the vault as one a program
+ *  can read. Of another type (an API's headers, a file), a program gets a path
+ *  or a wrapper in its place; limited to sites, a placeholder. */
+export function setupState(tenant: string, workspace: string, name: string): string {
+  const entry = secretNamed(tenant, workspace, name);
   if (!entry) return "not set";
-  return entry.kind ? "saved as another type of secret, so a program cannot read it: the person has to enter it again" : "set";
+  if (entry.kind) return `saved as another type of secret (${entry.kind}), so a program cannot read it: the person has to enter it again`;
+  return entry.sites?.length ? "limited to certain sites, so a program cannot read it: the person has to enter it again" : "set";
 }
 
 /** The history the server will carry: the latest message whole, then as much
@@ -769,6 +780,9 @@ export function assistantTools(
         if (!SECRET_NAME.test(n)) return `${n}: refused. A secret's name is UPPER_SNAKE_CASE, like TELEGRAM_BOT_TOKEN.`;
         if (!item.label || !item.how) return `${n}: refused. Give a label and the steps to get the value.`;
         if (SECRET_SHAPES.some(([re]) => re.test(item.label) || re.test(item.how))) return `${n}: refused. The label or the steps hold what looks like a real key. Describe it; never write one.`;
+        // Saving over another flow's sign-in would break that flow.
+        const taken = secretNamed(tenant, workspace, n)?.kind;
+        if (taken) return `${n}: refused. A secret of that name exists as another type (${taken}) and something else may use it. Pick another name, and use that name in the files too.`;
         if (!setup.has(n) && setup.size >= ASSISTANT_LIMITS.setup) return `${n}: refused. ${ASSISTANT_LIMITS.setup} values are already asked for; drop_value one first.`;
         status(`Asking for ${item.label}`);
         setup.set(n, item);

@@ -41,7 +41,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled } from "./db.ts";
 import { adminState, pauseOf } from "./admin.ts";
 import { markClaim, marksInDatabase } from "./marks.ts";
-import { automaticRun, claimFlowMark, dropFlowMark, failureSignature, flowProven } from "./flow-proof.ts";
+import { claimFlowMark, dropFlowMarks, flowStanding, noteFirstStart, sameFailures, type FlowStanding } from "./flow-proof.ts";
 import {
   getCursor,
   patchCursor,
@@ -403,7 +403,11 @@ export async function admitTrigger(
   }
 
   // ---- disable_after: a flow that only fails stops being fired.
-  const quarantine = quarantineReason(tenant, workspace, flow);
+  // Without one, a flow that has never worked stops after the same failure
+  // three times.
+  const standing = await flowStanding(tenant, workspace, flow.name, now, cursor);
+  const same = flow.disableAfter ? null : await sameFailures(tenant, workspace, standing).catch(() => null);
+  const quarantine = quarantineReason(tenant, workspace, flow) ?? same?.detail ?? null;
   if (quarantine) {
     // Told once per outage, whichever trigger tripped it — a webhook flow
     // switching itself off used to be silent, because the notice lived in
@@ -422,6 +426,9 @@ export async function admitTrigger(
           }),
         )
         .catch(() => false);
+      // Its three failures may be from before this rule, or from a worker
+      // that died: the owner is mailed here too, once by the same mark.
+      if (same) void import("./failure-mail.ts").then(({ mailFlowOff }) => mailFlowOff(tenant, workspace, flow, same.run)).catch(() => false);
     }
     return { admit: false, reason: "quarantined", detail: quarantine };
   }
@@ -450,13 +457,13 @@ export async function admitTrigger(
   // ---- secrets: a flow that has never worked is not started without the
   // keys it says it needs; the run could only fail. One that worked once
   // starts as before: a secret it lacks may be one it does without.
-  const missing = await missingSecrets(tenant, workspace, flow);
+  const missing = await missingSecrets(tenant, workspace, flow, standing);
   if (missing.length) {
     note("missing-secrets", `not started: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not set. Add ${missing.length === 1 ? "it" : "them"} in the project's secrets and it starts at its next trigger`);
     // Told once per set of names, by one worker, never per tick.
     let announce = false;
     try {
-      announce = claimFlowMark(tenant, workspace, flow.name, "flow-secrets", { missing });
+      announce = await claimFlowMark(tenant, workspace, flow.name, "flow-secrets", { missing });
     } catch {
       // Not told this time; the trigger log and the flow's page say it.
     }
@@ -1012,7 +1019,7 @@ export async function dropBurst(b: DueBurst, taken?: Pending): Promise<boolean> 
  * A hand-started failure is a test and never extends the streak.
  */
 export function quarantineReason(tenant: string, workspace: string, flow: FlowInfo): string | null {
-  if (!flow.disableAfter) return neverWorked(tenant, workspace, flow);
+  if (!flow.disableAfter) return null;
   let consecutive = 0;
   for (const run of recentRuns(tenant, workspace, flow.name)) {
     // A run a person stopped is recorded as failed, and is not evidence of
@@ -1033,41 +1040,15 @@ export function quarantineReason(tenant: string, workspace: string, flow: FlowIn
   return null;
 }
 
-const SAME_FAILURES = 3;
-
-/** A flow with no disable_after: that has never completed and whose last
- *  three automatic runs failed at the same step with the same error. Derived
- *  like the rest: its first completed run ends it. */
-function neverWorked(tenant: string, workspace: string, flow: FlowInfo): string | null {
-  if (flowProven(tenant, workspace, flow.name)) return null;
-  let first: string | null = null;
-  let count = 0;
-  for (const run of recentRuns(tenant, workspace, flow.name)) {
-    if (run.status === "completed") return null;
-    if (run.status !== "failed" || run.stopRequested || !automaticRun(run)) continue;
-    const signature = failureSignature(run);
-    if (signature === null || (first !== null && signature !== first)) return null;
-    first = signature;
-    if (++count >= SAME_FAILURES) {
-      return `this flow has never completed, and its last ${count} runs failed at the same step with the same error; fix it and run it once by hand — it starts by itself again when a run completes`;
-    }
-  }
-  return null;
-}
-
-/** The secrets an unproven flow lacks. Empty when it is proven, and when the
- *  vault or a file could not be read: then it starts, as before. */
-async function missingSecrets(tenant: string, workspace: string, flow: FlowInfo): Promise<string[]> {
-  if (flowProven(tenant, workspace, flow.name)) return [];
+/** The secrets an unproven flow lacks. Empty when it is proven, when the vault
+ *  or a file could not be read (it starts, as before), and for `trigger:
+ *  once`: its one moment is spent by asking, so it would never run. */
+async function missingSecrets(tenant: string, workspace: string, flow: FlowInfo, standing: FlowStanding): Promise<string[]> {
+  if (standing.proven || flow.trigger === "once") return [];
   const { flowSecretsReader } = await import("../../foldrun-core/src/runner.ts");
   const missing = flowSecretsReader(tenant, workspace)(flow)?.missing;
-  if (missing && !missing.length) {
-    try {
-      dropFlowMark(tenant, workspace, flow.name, "flow-secrets");
-    } catch {
-      // Told again only if the same names go missing again.
-    }
-  }
+  // Told again if the same names go missing again.
+  if (missing && !missing.length && standing.marks["flow-secrets"]) await dropFlowMarks(tenant, workspace, flow.name, ["flow-secrets"]).catch(() => {});
   return missing ?? [];
 }
 
@@ -1205,7 +1186,9 @@ function recentRuns(tenant: string, workspace: string, flow: string): RunRecord[
 export async function noteRunStarted(tenant: string, workspace: string, run: string | RunRecord, now = Date.now()): Promise<void> {
   await withDeliveryFence(tenant, workspace, async () => {
     const flow = typeof run === "string" ? run : recordedFlowName(tenant, workspace, run);
-    if (flow !== null) await patchCursor(tenant, workspace, flow, { lastRunAt: now });
+    if (flow === null) return;
+    await noteFirstStart(tenant, workspace, flow);
+    await patchCursor(tenant, workspace, flow, { lastRunAt: now });
   });
 }
 

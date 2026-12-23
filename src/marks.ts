@@ -32,7 +32,7 @@
 import { databaseEnabled } from "./db.ts";
 import { pgSyncOne } from "./pg-sync.ts";
 
-export type MarkKind = "accrued" | "unsettled" | "pause-notice" | "runtime-status" | "audit-pruned" | "avatar" | "assistant-end" | "file-expiry" | "project-move-setup" | "project-lifecycle" | "flow-proven" | "flow-failing" | "flow-off" | "flow-secrets";
+export type MarkKind = "accrued" | "unsettled" | "pause-notice" | "runtime-status" | "audit-pruned" | "avatar" | "assistant-end" | "file-expiry" | "project-move-setup" | "project-lifecycle" | "flow-proven" | "flow-first" | "flow-failing" | "flow-off" | "flow-secrets";
 
 /** Rows to use: true with a database. */
 export const marksInDatabase = (): boolean => databaseEnabled();

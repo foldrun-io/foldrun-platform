@@ -581,9 +581,9 @@ def token_problem(value):
     if re.fullmatch(r"\d{5,}:[\w-]{30,}", value, re.A):
         return None
     if value.startswith("/"):
-        return "holds a file path and not the token: it was saved as another type of secret. Save it again as a plain value"
+        return "holds a file path and not the token: it was saved as another type of secret. Enter it again in the Finish setup card"
     if "\u0024{" in value:
-        return "is limited to certain sites, so this program never sees it. Remove the limit, or save it again as a plain value"
+        return "is limited to certain sites, so this program never sees it. Enter it again in the Finish setup card, or remove its sites in Settings, Secrets"
     if re.match(r"https?:", value, re.I):
         return "holds a web address and not the token"
     if value.startswith("@"):
@@ -625,8 +625,30 @@ def write_json(path, value):
     os.replace(path + ".tmp", path)
 
 
+def kept_chat():
+    """The chat found on the first run. A file that is there but cannot be
+    read stops the run: choosing again could send the digest to a stranger."""
+    if not os.path.exists(CHAT):
+        return None
+    kept = read_json(CHAT, None)
+    if not isinstance(kept, dict) or not kept.get("chat_id"):
+        fail("The saved Telegram chat (state/telegram-chat.json) cannot be read, so nothing was sent. Delete that file, press Start in the bot, and run again.")
+    return kept["chat_id"]
+
+
+def what_to_do(err, bot):
+    """The person's next step, for the refusals they can fix themselves."""
+    words = str(err).lower()
+    if "blocked" in words:
+        return " Open https://t.me/%s in Telegram, unblock the bot, press Start, and run again." % bot
+    if "chat not found" in words or "initiate conversation" in words:
+        return " Open https://t.me/%s in Telegram, press Start, and run again." % bot
+    return ""
+
+
 def find_chat(bot):
-    """The first person who pressed Start, kept for the next runs."""
+    """The first person who pressed Start, kept for the next runs. Only ever
+    called with no chat kept: the bot is public, and anyone may write to it."""
     try:
         updates = call("getUpdates", limit=100)
     except Refused as err:
@@ -715,21 +737,12 @@ def main():
         if err.code in (401, 404):
             fail("Telegram does not know this bot token: %s. Copy it again from BotFather." % err)
         fail("Telegram refused the bot: %s" % err)
-    chat = read_json(CHAT, {}).get("chat_id")
-    kept = chat is not None
-    chat = chat if kept else find_chat(bot)
+    chat = kept_chat() or find_chat(bot)
     for n, part in enumerate(parts):
         try:
-            try:
-                send(chat, part)
-            except Refused as err:
-                # A kept chat of another bot, or one that left: look once more.
-                if n or not kept or err.code not in (400, 403):
-                    raise
-                chat = find_chat(bot)
-                send(chat, part)
+            send(chat, part)
         except Refused as err:
-            fail("Telegram refused message %d of %d: %s" % (n + 1, len(parts), err))
+            fail("Telegram refused message %d of %d: %s.%s" % (n + 1, len(parts), str(err).rstrip("."), what_to_do(err, bot)))
         remember(part)
     remember("", read_json(OFFERED, []))
     print("Sent %d message%s to Telegram." % (len(parts), "" if len(parts) == 1 else "s"))

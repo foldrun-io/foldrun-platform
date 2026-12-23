@@ -194,9 +194,27 @@ test("the sender finds the chat once, keeps it, and remembers the links it sent"
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r.dir, "workspace/state/news-sent.json"), "utf8")), ["//a.test/1"]);
   const again = send("", "again", { dir: r.dir });
   assert.deepEqual(calls(again).map(([m]) => m), ["getMe", "sendMessage"], "the kept chat is used");
-  const moved = send('    if method == "sendMessage" and body["chat_id"] == 77 and len(CALLS) < 4: return no(400, "Bad Request: chat not found")', "x", { dir: r.dir });
-  assert.equal(moved.code, 0, moved.err);
-  assert.deepEqual(calls(moved).map(([m]) => m), ["getMe", "sendMessage", "getUpdates", "sendMessage"]);
+});
+
+test("a kept chat that refuses is never swapped for the next person who wrote to the bot", () => {
+  const kept = { files: { "state/telegram-chat.json": '{"chat_id": 55}' } };
+  const cases: [number, string, RegExp][] = [
+    [403, "Forbidden: bot was blocked by the user", /blocked by the user\. Open https:\/\/t\.me\/my_news_bot in Telegram, unblock the bot, press Start/],
+    [400, "Bad Request: chat not found", /chat not found\. Open https:\/\/t\.me\/my_news_bot in Telegram, press Start/],
+    [400, "Bad Request: message text is empty", /message text is empty\.\s*$/m],
+  ];
+  for (const [code, words, re] of cases) {
+    const r = send(`    if method == "sendMessage": return no(${code}, "${words}")`, "digest", kept);
+    assert.equal(r.code, 1, words);
+    assert.match(r.err, re);
+    assert.doesNotMatch(r.err, /Nobody has pressed/);
+    assert.deepEqual(calls(r).map(([m, b]) => [m, b?.chat_id]), [["getMe", undefined], ["sendMessage", 55]], "one try, to the owner alone");
+    assert.equal(fs.readFileSync(path.join(r.dir, "workspace/state/telegram-chat.json"), "utf8"), '{"chat_id": 55}');
+  }
+  const broken = send("", "digest", { files: { "state/telegram-chat.json": "{" } });
+  assert.equal(broken.code, 1);
+  assert.match(broken.err, /cannot be read, so nothing was sent/);
+  assert.deepEqual(calls(broken).map(([m]) => m), ["getMe"]);
 });
 
 test("a long digest is cut at 4096 units between lines, and nothing is lost", () => {
@@ -238,7 +256,7 @@ test("a token of the wrong shape is described, never shown, and Telegram is not 
     ["123456789: AAfakefakefakefakefakefakefakefakefak", /spaces or line breaks/],
     ["AAfakefakefakefakefakefakefakefakefak", /no colon/],
     ["123456789:AAfake", /cut short/],
-    ["${TELEGRAM_BOT_TOKEN}", /limited to certain sites/],
+    ["${TELEGRAM_BOT_TOKEN}", /limited to certain sites.*Enter it again in the Finish setup card/],
   ];
   for (const [token, re] of cases) {
     const r = send("", "hi", { token, call: "try:\n    prog.main()\nfinally:\n    print(len(CALLS), 'calls')" });

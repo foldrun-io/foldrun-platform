@@ -15,7 +15,7 @@ process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-assist
 delete process.env.FOLDRUN_DATABASE_URL;
 
 const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
-const { setSecret } = await import("../../foldrun-core/src/secrets.ts");
+const { setSecret, setApiSecret, setSecretSites } = await import("../../foldrun-core/src/secrets.ts");
 const engine = await import("../src/assistant/engine.ts");
 const conversations = await import("../src/assistant/conversations.ts");
 const docs = await import("../src/assistant/docs.ts");
@@ -87,6 +87,20 @@ test("the tool refuses a real key in its texts, an odd name and another kind, an
     assert.match(await call("drop_value", { name: "OTHER_KEY" }), /withdrawn/);
   });
   assert.deepEqual(result.setup.map((s) => s.name), ["TELEGRAM_BOT_TOKEN"]);
+});
+
+test("a name taken by another type of secret is refused, by name and type alone; a site-bound one is not called set", async () => {
+  project("taken");
+  setApiSecret("acme", "CRM", { base_url: "https://crm.example.com", headers: { authorization: "Bearer hidden-value" } } as never, "taken");
+  setApiSecret("acme", "SHARED_CRM", { base_url: "https://crm.example.com", headers: { authorization: "Bearer hidden-value" } } as never);
+  setSecret("acme", "BOUND", "bound-value", "taken");
+  setSecretSites("acme", "BOUND", ["api.telegram.org"], "taken");
+  const { result, seen } = await reply("taken", {}, async (call) => {
+    for (const name of ["CRM", "SHARED_CRM"]) assert.match(await call("ask_value", { ...ITEM, name }), /refused.*another type \(api\).*Pick another name/);
+    assert.match(await call("ask_value", { ...ITEM, name: "BOUND" }), /limited to certain sites/);
+  });
+  assert.deepEqual(result.setup.map((s) => s.name), ["BOUND"]);
+  assert.doesNotMatch(seen, /hidden-value|bound-value|crm\.example\.com/);
 });
 
 test("a stored conversation opens with what it asks for, and an older one with nothing", async () => {

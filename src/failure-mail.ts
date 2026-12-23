@@ -13,9 +13,8 @@ import { sendMail } from "../../foldrun-core/src/mail.ts";
 import { isQuietFlow, notifyConfig, notifyMail, webhookTarget } from "../../foldrun-core/src/notify.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { readFlow, runFailure, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { automaticRun, claimFlowMark, dropFlowMark, type FlowMark } from "./flow-proof.ts";
+import { automaticRun, claimFlowMark, dropFlowMarks, flowStanding, noteFlowCompleted, sameFailures, type FlowMark } from "./flow-proof.ts";
 import { brandedMail, cloudagentPublicUrl, mailFaceOf, teamBrand, type Brand } from "./team-brand.ts";
-import { quarantineReason } from "./trigger-gate.ts";
 import { ownerLoginEmail } from "./webhook-deliveries.ts";
 
 export type FlowMail =
@@ -48,7 +47,7 @@ const WHY: Record<"en" | "fa", Record<FailureKind, string>> = {
     network: "خواست سایتی را باز کند که اجازه‌اش را ندارد.",
     security: "یک کنترل امنیتی آن را متوقف کرد.",
     budget: "به سقف هزینه‌اش رسید.",
-    check: "نتیجه‌اش از بررسی خود فلو رد نشد.",
+    check: "بررسی خود فلو نتیجه را نپذیرفت.",
     model: "مدل پاسخ نداد.",
     credential: "کلید مدل پذیرفته نشد.",
     stopped: "متوقف شد.",
@@ -119,7 +118,7 @@ async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark
       opsLog("warn", "flow_mail.not_sent", { tenant, workspace, flow: flow.name, reason: to ? "no_mail_credential" : "no_owner_address" });
       return;
     }
-    if (mark && !claimFlowMark(tenant, workspace, flow.name, mark, { told: true })) return;
+    if (mark && !(await claimFlowMark(tenant, workspace, flow.name, mark, { told: true }))) return;
     const base = ((brand === "cloudagent" ? cloudagentPublicUrl() : "") || process.env.FOLDRUN_PUBLIC_URL || "").replace(/\/+$/, "");
     const text = flowMailText(brand, write(base ? `${base}/dashboard/${encodeURIComponent(workspace)}/${page}` : ""));
     const r = await sendMail({
@@ -130,7 +129,7 @@ async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark
     // answer) may have been delivered, and one mail lost beats two sent.
     if (!r.ok) {
       opsLog("error", "flow_mail.refused", { tenant, workspace, flow: flow.name, status: r.status ?? null });
-      if (mark && r.status && r.status >= 400 && r.status < 500) dropFlowMark(tenant, workspace, flow.name, mark);
+      if (mark && r.status && r.status >= 400 && r.status < 500) await dropFlowMarks(tenant, workspace, flow.name, [mark]);
     }
   } catch (err) {
     opsError("flow_mail.failed", err, { tenant, workspace, flow: flow.name });
@@ -142,6 +141,11 @@ function mailRun(tenant: string, workspace: string, flow: FlowInfo, run: RunReco
   return mailOwner(tenant, workspace, flow, about === "off" ? "flow-off" : "flow-failing", `runs/${encodeURIComponent(run.id)}`,
     (link) => ({ about, flow: flow.name, workspace, agent: f?.agent ?? "", kind: f?.kind ?? "other", link }),
     { key: `${about}:${run.id}`, at: Date.parse(run.finishedAt ?? run.startedAt) });
+}
+
+/** The owner is told that the flow was switched off by itself, from the gate that found it so. */
+export function mailFlowOff(tenant: string, workspace: string, flow: FlowInfo, run: RunRecord): Promise<void> {
+  return mailRun(tenant, workspace, flow, run, "off");
 }
 
 /** The owner is told which secrets keep the flow from starting. The caller claimed the notice. */
@@ -160,14 +164,13 @@ export async function noteFlowRunEnd(tenant: string, workspace: string, run: Run
     const name = recordedFlowName(tenant, workspace, run);
     if (name === null) return;
     if (run.status === "completed") {
-      claimFlowMark(tenant, workspace, name, "flow-proven", { completed: true });
-      for (const mark of ["flow-failing", "flow-off", "flow-secrets"] as const) dropFlowMark(tenant, workspace, name, mark);
+      await noteFlowCompleted(tenant, workspace, name);
       return;
     }
     if (!automaticRun(run) || personStopped(run) || run.context?.session || run.context?.shared) return;
     const flow = readFlow(tenant, workspace, name);
     if (!flow || flow.trigger === "manual") return;
-    const off = !flow.disableAfter && quarantineReason(tenant, workspace, flow) !== null;
+    const off = !flow.disableAfter && (await sameFailures(tenant, workspace, await flowStanding(tenant, workspace, name))) !== null;
     await mailRun(tenant, workspace, flow, run, off ? "off" : "failed");
   } catch (err) {
     opsError("flow_mail.failed", err, { tenant, workspace, runId: run.id });
