@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { withGit, receiveCommand } from "../src/git-rpc.ts";
 import { writeBundle, readBundle } from "../src/organization-repo.ts";
+import { stageSourceRevision } from "../src/organization-repo-source.ts";
 
 test("real Git advertises main, restores exactly the pinned version, and removes its private repository", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "foldrun-bundle-test-"));
@@ -33,6 +34,31 @@ test("real Git advertises main, restores exactly the pinned version, and removes
     if (prior === undefined) delete process.env.FOLDRUN_DATA; else process.env.FOLDRUN_DATA = prior;
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("thousands of source files are stored by one Git process, bytes, modes and odd names intact", async () => {
+  await withGit(null, new AbortController().signal, async git => {
+    const empty = (await git.command(["mktree"], Buffer.alloc(0))).toString().trim();
+    await git.command(["update-ref", "refs/heads/main", (await git.command(["commit-tree", empty, "-m", "seed"])).toString().trim()]);
+    const ran: string[] = [];
+    const command = git.command.bind(git);
+    git.command = (args, ...rest) => { ran.push(args[0]); return command(args, ...rest); };
+    const odd = [
+      { path: "knowledge/crlf.md", content: "a\r\nb\r\n" }, { path: "knowledge/empty.md", content: "" },
+      { path: "knowledge/two  spaces \"quoted\" فارسی.md", content: "سلام\n" }, { path: "tools/t/run.mjs", content: "same\n" }, { path: "knowledge/same.md", content: "same\n" },
+    ];
+    const files = [...odd, ...Array.from({ length: 5344 }, (_, i) => ({ path: `knowledge/n${i}.md`, content: `note ${i}\n` }))];
+    await stageSourceRevision(git, "desk", files, false);
+    assert.equal(ran.filter(c => c === "hash-object").length, 1);
+    assert.ok(ran.length < 10, `${ran.length} Git processes`);
+    const listed = (await command(["ls-files", "-s", "-z"])).toString().split("\0").filter(Boolean);
+    assert.equal(listed.length, files.length);
+    const at = new Map(listed.map(l => { const [meta, name] = l.split("\t"); return [name, meta.split(" ")] as const; }));
+    for (const f of [...odd, files.at(-1)!]) assert.equal((await command(["cat-file", "blob", at.get("projects/desk/" + f.path)![1]])).toString(), f.content, f.path);
+    assert.equal(at.get("projects/desk/tools/t/run.mjs")![0], "100755");
+    assert.equal(at.get("projects/desk/knowledge/same.md")![0], "100644");
+    assert.deepEqual((await fs.readdir(git.home)).filter(n => n.startsWith("stage-")), [], "nothing left behind");
+  });
 });
 
 test("receive accepts one update of main and checks the old SHA", () => {

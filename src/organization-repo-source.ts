@@ -68,15 +68,29 @@ export async function currentProjectCommit(git: PrivateGit, tenant: string, proj
 }
 
 async function stage(git: PrivateGit, entries: Iterable<Entry>) {
-  const records: string[] = [];
-  let bytes = 0;
-  for (const entry of entries) {
-    bytes += entry.bytes.length;
-    if (bytes > gitLimit("repo_bytes") || records.length >= 100000) throw new Error("Source exceeds repository limits");
-    const oid = (await git.command(["hash-object", "-w", "--stdin"], entry.bytes)).toString().trim();
-    records.push((entry.executable ? "100755 " : "100644 ") + oid + "\t" + entry.path + "\0");
+  // One git process for all the files, each handed over under a numbered name
+  // of our own (24 Dec 2026): one process a file took minutes for a Project of
+  // thousands, and a source path never reaches the command.
+  const dir = fs.mkdtempSync(path.join(git.home, "stage-"));
+  try {
+    const staged: { path: string; executable?: boolean }[] = [];
+    let bytes = 0;
+    for (const entry of entries) {
+      bytes += entry.bytes.length;
+      if (bytes > gitLimit("repo_bytes") || staged.length >= 100000) throw new Error("Source exceeds repository limits");
+      git.signal.throwIfAborted();
+      await fs.promises.writeFile(path.join(dir, String(staged.length)), entry.bytes, { flag: "wx", mode: 0o600 });
+      staged.push({ path: entry.path, executable: entry.executable });
+    }
+    if (!staged.length) return;
+    const names = staged.map((_, i) => path.join(dir, String(i)) + "\n").join("");
+    const oids = (await git.command(["hash-object", "-w", "--no-filters", "--stdin-paths"], Buffer.from(names))).toString().trim().split("\n");
+    if (oids.length !== staged.length || oids.some(oid => !/^[0-9a-f]{40}$/.test(oid))) throw new Error("Git did not store every source file");
+    const records = staged.map((entry, i) => (entry.executable ? "100755 " : "100644 ") + oids[i] + "\t" + entry.path + "\0");
+    await git.command(["update-index", "-z", "--index-info"], Buffer.from(records.join("")));
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
   }
-  await git.command(["update-index", "-z", "--index-info"], Buffer.from(records.join("")));
 }
 
 async function commitIndex(git: PrivateGit, base: RepoHead, author: string, message: string) {
