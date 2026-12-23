@@ -14,6 +14,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { win32 } from "node:path";
 import { GALLERY } from "../src/gallery.ts";
 
 const web = GALLERY.find((t) => t.name === "web")!;
@@ -168,4 +169,25 @@ test("the legacy idle sweep skips controller-owned profiles even past the idle l
   );
   await reap();
   assert.deepEqual(killed, ["/root/live-old"]);
+});
+
+test("the live window finds Google Chrome on Windows, in each place its installer uses", () => {
+  const body = slice("const CHROME_PATHS = {", "\nlet launch;");
+  const version = slice("function installedChromeVersion() {", "\nfunction chromiumVersion()");
+  const run = (platform: string, there: string[], folders: string[] = []) => {
+    let started = false;
+    const out = new Function("process", "path", "fs", "launchOptions", "chromium", "execFileSync", "nativeTimeout", `${body}\n${version}\nreturn { bin: launchedBinary(), version: installedChromeVersion() };`)(
+      { platform, env: { ProgramFiles: "C:\\Program Files", "ProgramFiles(x86)": "C:\\Program Files (x86)", LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local" } },
+      win32, { existsSync: (p: string) => there.includes(p), readdirSync: () => folders }, { channel: "chrome" }, {},
+      () => { started = true; return Buffer.from("Google Chrome 150.0.1.2"); }, (n: number) => n,
+    ) as { bin: string | null; version: string | null };
+    return { ...out, started };
+  };
+  for (const root of ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\Users\\a\\AppData\\Local"]) {
+    const exe = `${root}\\Google\\Chrome\\Application\\chrome.exe`;
+    // Asking chrome.exe for its version would open a window: it is read from the folder names.
+    assert.deepEqual(run("win32", [exe], ["99.0.1.1", "159.0.7000.12", "chrome.exe", "SetupMetrics"]), { bin: exe, version: "159.0.7000.12", started: false });
+  }
+  assert.equal(run("win32", []).bin, null);
+  assert.deepEqual(run("linux", ["/opt/google/chrome/chrome"]), { bin: "/opt/google/chrome/chrome", version: "150.0.1.2", started: true });
 });
