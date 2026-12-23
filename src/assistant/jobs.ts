@@ -583,7 +583,7 @@ export async function runAssistantJob(job: AssistantJob): Promise<void> {
       {
         role: "assistant",
         content: result.reply,
-        meta: { sources: result.sources, workspace: result.workspace, usage: result.usage, chargedUsd: result.chargedUsd, supply: result.supply },
+        meta: { sources: result.sources, setup: result.setup, flow: result.flow, workspace: result.workspace, usage: result.usage, chargedUsd: result.chargedUsd, supply: result.supply },
       },
     ];
     const conversation = await saveConversation(job.tenant, {

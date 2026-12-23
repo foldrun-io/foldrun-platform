@@ -88,6 +88,7 @@ import { withHousekeeping } from "./housekeeping.ts";
 import { billingMetrics } from "./billing-metrics.ts";
 import { egressUrl, renewEgressLeases, startEgressProxy } from "./egress-proxy.ts";
 import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
+import { noteFlowRunEnd } from "./failure-mail.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
 import { accountCodeSessions, accountCompute, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
@@ -1227,6 +1228,7 @@ export async function afterReconciled(tenant: string, workspace: string, runId: 
   // A koder session's admitted cloud turn (FOL-466): its answer goes back to its trusted senders. Never throws.
   if (run.context?.session === true) await answerSessionTurn(tenant, workspace, run);
   void exportRunTrace(tenant, workspace, run);
+  await noteFlowRunEnd(tenant, workspace, run);
   await sendRunNotification(tenant, workspace, run);
   await fireChainedFlows(tenant, workspace, run);
   await queueCompactionAfter(tenant, workspace, run);
@@ -3083,6 +3085,8 @@ export function startWorker() {
               // chained flows below (it never throws, and times out at 10s).
               void exportRunTrace(tenant, workspace, settled);
             }
+            // The owner's own mail, when no notify: would tell anyone. Never throws.
+            if (settled) await noteFlowRunEnd(tenant, workspace, settled);
             // Tell whoever asked to be told. Terminal states and parks alike
             // — "waiting for your approval" is the one message that cannot
             // wait for someone to happen to open the dashboard.
