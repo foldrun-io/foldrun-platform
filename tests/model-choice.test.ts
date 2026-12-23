@@ -501,3 +501,27 @@ test(
     }
   }),
 );
+
+// Next bundles the boot file and each route apart, and the hooks installed
+// last win: on dev /readyz's copy answered for web with choices nothing had
+// read into it, and an organization with credits was told it had none.
+test(
+  "a second copy of the module answers from the choices boot read (24 Dec 2026)",
+  env({ ...ON, FOLDRUN_BYOK: "0", FOLDRUN_EDITION: "hosted" }, async () => {
+    mc.resetModelChoicesForTests();
+    await platformKeys(["anthropic"]);
+    setSupplyLeversForTest([]);
+    await mc.loadModelChoices();
+    const copy = (await import(`../src/model-choice.ts?${"copy"}`)) as typeof mc;
+    assert.notEqual(copy.modelSupplyFor, mc.modelSupplyFor, "another copy of the module");
+    // With a database, choices never read are refused, not guessed.
+    process.env.FOLDRUN_DATABASE_URL = "postgres://nobody@127.0.0.1:1/none";
+    try {
+      const booted = mc.modelSupplyFor("acme", undefined, "run");
+      assert.doesNotMatch(JSON.stringify(booted), /could not read/);
+      assert.deepEqual(copy.modelSupplyFor("acme", undefined, "run"), booted);
+    } finally {
+      delete process.env.FOLDRUN_DATABASE_URL;
+    }
+  }),
+);

@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { processState } from "../../foldrun-core/src/process-state.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
@@ -43,15 +44,24 @@ export interface ModelChoice {
 
 const OWN: ModelChoice = { source: "own", provider: null, version: 0, updatedBy: null, updatedAt: null };
 
-let snap: Map<string, ModelChoice> | null = null;
+/** One per process, never one per copy of this module: Next bundles the boot
+ *  file and the routes apart, and importing index.ts installs the platform's
+ *  hooks. /readyz's copy replaced boot's, its choices never read, so web
+ *  refused every organization's supply and told one with credits it had none
+ *  (dev, 24 Dec 2026). What boot reads, every copy answers from. */
+const shared = processState("platform.model-choice", () => ({
+  snap: null as Map<string, ModelChoice> | null,
+  /** The accounts holding a live plan (billing().livePlanTenants), read with
+   *  the choices; null until the first read. */
+  subscribed: null as Set<string> | null,
+  localWrites: new Map<string, { choice: ModelChoice; at: number }>(),
+  loadsStarted: 0,
+  loadApplied: 0,
+}));
 /** Choices this pod wrote, with when: a read that started before one of
  *  them may not have it yet, so it is laid over that read. Older ones are
  *  dropped, so a row deleted elsewhere leaves every pod within a poll. */
-const localWrites = new Map<string, { choice: ModelChoice; at: number }>();
-/** Reads can overlap (a slow poll and the next): one that STARTED before the
- *  one already applied is dropped, as settings.ts does (Codex review). */
-let loadsStarted = 0;
-let loadApplied = 0;
+const localWrites = shared.localWrites;
 let poll: NodeJS.Timeout | null = null;
 
 const file = () => path.join(dataRoot(), ".model-choice.json");
@@ -81,17 +91,19 @@ async function readAll(): Promise<Map<string, ModelChoice>> {
   );
 }
 
-/** Read every choice into this process; keep the last on failure. Only a
+/** Read every choice into this process; keep the last on failure. Reads can
+ *  overlap (a slow poll and the next): one that STARTED before the one already
+ *  applied is dropped, as settings.ts does (Codex review). Only a
  *  complete read makes the snapshot (a write before one does not), and a
  *  read never puts back an older version of a choice this pod has newer —
  *  a read that started before a write here finishes after it (Codex review). */
 export async function loadModelChoices(): Promise<void> {
   const started = Date.now();
-  const gen = ++loadsStarted;
+  const gen = ++shared.loadsStarted;
   try {
     const read = await readAll();
-    if (gen < loadApplied) return;
-    loadApplied = gen;
+    if (gen < shared.loadApplied) return;
+    shared.loadApplied = gen;
     for (const [tenant, w] of localWrites) {
       if (w.at < started) {
         localWrites.delete(tenant);
@@ -100,7 +112,7 @@ export async function loadModelChoices(): Promise<void> {
       const theirs = read.get(tenant);
       if (!theirs || theirs.version < w.choice.version) read.set(tenant, w.choice);
     }
-    snap = read;
+    shared.snap = read;
   } catch (err) {
     opsError("model_choice.unreadable", err, { outcome: "kept_last" });
   }
@@ -108,19 +120,15 @@ export async function loadModelChoices(): Promise<void> {
 
 // ------------------------------------------------- the Claude subscription
 
-/** The accounts holding a live plan (billing().livePlanTenants), read with
- *  the choices; null until the first read. */
-let subscribed: Set<string> | null = null;
-
 async function loadSubscribed(): Promise<void> {
   const b = billing();
   // Only where the platform keeps a pool of Claude logins to send them on.
   if (!b.enabled() || !b.livePlanTenants || !b.loginPool?.()) {
-    subscribed = new Set();
+    shared.subscribed = new Set();
     return;
   }
   try {
-    subscribed = new Set(await b.livePlanTenants());
+    shared.subscribed = new Set(await b.livePlanTenants());
   } catch (err) {
     // The last reading stands: the egress proxy asks the plan again on
     // every call, so a stale yes costs a refused call, never a free one.
@@ -140,7 +148,7 @@ async function loadSubscribed(): Promise<void> {
  */
 export function onSubscription(tenant: string): boolean {
   if (edition() !== "hosted") return false;
-  if (!subscribed?.has(tenant)) return false;
+  if (!shared.subscribed?.has(tenant)) return false;
   const chosen = modelChoiceOf(tenant);
   if (chosen.source === "foldrun" && chosen.provider) return false;
   if (ownModelKeysOn() && accountModelBlock((n) => getSecret(tenant, n)?.value ?? null)) return false;
@@ -155,16 +163,16 @@ export async function onSubscriptionNow(tenant: string): Promise<boolean> {
     // A read that failed proves nothing: the account keeps its place, and
     // only a plan read as gone takes it out (Codex, 28 Nov 2026).
     const live = await b.livePlan(tenant).then((p) => p, () => undefined);
-    subscribed ??= new Set();
-    if (live) subscribed.add(tenant);
-    else if (live === null) subscribed.delete(tenant);
+    shared.subscribed ??= new Set();
+    if (live) shared.subscribed.add(tenant);
+    else if (live === null) shared.subscribed.delete(tenant);
   }
   return onSubscription(tenant);
 }
 
 /** Tests: who holds a plan (null: read it from billing). */
 export function setSubscribedForTests(tenants: string[] | null): void {
-  subscribed = tenants ? new Set(tenants) : null;
+  shared.subscribed = tenants ? new Set(tenants) : null;
 }
 
 let unlisten: (() => void) | null = null;
@@ -194,7 +202,7 @@ export async function startModelChoices(): Promise<void> {
 
 /** The account's choice as this pod knows it. */
 export function modelChoiceOf(tenant: string): ModelChoice {
-  return snap?.get(tenant) ?? (databaseEnabled() ? OWN : readFile()[tenant] ?? OWN);
+  return shared.snap?.get(tenant) ?? (databaseEnabled() ? OWN : readFile()[tenant] ?? OWN);
 }
 
 export class ChoiceConflict extends Error {}
@@ -255,7 +263,7 @@ export async function setModelChoice(
   // Into the snapshot only once one is complete; before that the runner
   // still refuses everyone rather than guess from a partial map.
   localWrites.set(tenant, { choice: written, at: Date.now() });
-  if (snap && (snap.get(tenant)?.version ?? 0) < written.version) snap.set(tenant, written);
+  if (shared.snap && (shared.snap.get(tenant)?.version ?? 0) < written.version) shared.snap.set(tenant, written);
   return written;
 }
 
@@ -271,7 +279,7 @@ export async function deleteModelChoice(tenant: string): Promise<void> {
       fs.writeFileSync(file(), JSON.stringify(all));
     }
   }
-  snap?.delete(tenant);
+  shared.snap?.delete(tenant);
   localWrites.delete(tenant);
 }
 
@@ -538,7 +546,7 @@ export function modelSupplyFor(tenant: string, want: { provider: SupplyProviderN
     // account's standing is asked again in supplyAnswer (Codex review). Not
     // before the choices are read, and not for an account that never chose.
     const chosen = modelChoiceOf(tenant);
-    if (!snap && databaseEnabled()) return base;
+    if (!shared.snap && databaseEnabled()) return base;
     // Own keys off and no choice: the refusal was the forced default's (a
     // wallet-only one with no top-ups, say); a step naming another provider
     // is answered for that one (Codex review).
@@ -603,7 +611,7 @@ function accountSupply(tenant: string, door: SupplyDoor): SupplyAnswer {
   // Never read yet (the store would not answer at boot): which key this
   // account chose is unknown, so nothing runs as if it were "own" — the
   // account's stored key could be spent against its choice (Codex review).
-  if (!snap && databaseEnabled()) return { kind: "refused", reason: "the platform could not read this organization's model choice yet — try again in a minute" };
+  if (!shared.snap && databaseEnabled()) return { kind: "refused", reason: "the platform could not read this organization's model choice yet — try again in a minute" };
   const chosen = modelChoiceOf(tenant);
   // The account's Claude subscription: on a login, never the platform's
   // API key, and not metered — the egress proxy sends it through the
@@ -971,8 +979,8 @@ export function choiceRefused(tenant: string, provider: string): string | null {
 
 /** For tests: forget the snapshot. */
 export function resetModelChoicesForTests(): void {
-  snap = null;
-  subscribed = null;
+  shared.snap = null;
+  shared.subscribed = null;
   localWrites.clear();
   try {
     fs.rmSync(file(), { force: true });
