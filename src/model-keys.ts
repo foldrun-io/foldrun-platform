@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sql } from "drizzle-orm";
+import { processState } from "../../foldrun-core/src/process-state.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
@@ -53,9 +54,15 @@ export interface ModelKeyStatus {
 const GCM = { authTagLength: 16 } as const;
 const aadOf = (provider: string) => Buffer.from(`foldrun model supply key v1\0${provider}`, "utf8");
 
-let snap: Map<SupplyProviderName, Row> | null = null;
-let loadsStarted = 0;
-let loadApplied = 0;
+/** One per process, never one per copy of this module, as model-choice.ts:
+ *  Next bundles the boot file and the routes apart and only boot reads the
+ *  rows, so every other copy said no provider had a key (24 Dec 2026).
+ *  Sealed rows only: opened values stay in the copy that opened them. */
+const shared = processState("platform.model-keys", () => ({
+  snap: null as Map<SupplyProviderName, Row> | null,
+  loadsStarted: 0,
+  loadApplied: 0,
+}));
 let poll: NodeJS.Timeout | null = null;
 /** Opened values, by provider and sealed text: a poll that brings the same
  *  row back costs no decrypt; a replaced row is a different key. The
@@ -120,12 +127,12 @@ async function readAll(): Promise<Map<SupplyProviderName, Row>> {
 /** Read every key (sealed) into this process; keep the last on failure. A
  *  read that started before one already applied is dropped. */
 export async function loadModelKeys(): Promise<void> {
-  const gen = ++loadsStarted;
+  const gen = ++shared.loadsStarted;
   try {
     const read = await readAll();
-    if (gen < loadApplied) return;
-    loadApplied = gen;
-    snap = read;
+    if (gen < shared.loadApplied) return;
+    shared.loadApplied = gen;
+    shared.snap = read;
     for (const k of [...opened.keys()]) if (![...read].some(([p, r]) => cacheKey(p, r.sealed) === k)) opened.delete(k);
   } catch (err) {
     opsError("model_keys.unreadable", err, { outcome: "kept_last" });
@@ -162,7 +169,7 @@ function rowOf(provider: SupplyProviderName): Row | undefined {
   // Without a database the file is the store: read it each time (a test or
   // a laptop writes it from another process too).
   if (!databaseEnabled()) return readFile()[provider];
-  return snap?.get(provider);
+  return shared.snap?.get(provider);
 }
 
 /** Whether the platform holds a key for the provider (no decrypt). A row
@@ -296,7 +303,7 @@ export async function setModelKey(
 
 /** For tests: forget everything this process holds, and the file. */
 export function resetModelKeysForTests(): void {
-  snap = null;
+  shared.snap = null;
   opened.clear();
   try {
     fs.rmSync(file(), { force: true });
