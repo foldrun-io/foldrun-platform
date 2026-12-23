@@ -2332,7 +2332,7 @@ test("GET /v1/usage: the key's spend and limits, as JSON or one status line; it 
     // The rate pinned (the console's billing.credits_per_usd): credits on the line (Codex).
     const rate = door.usageCreditsRateForTests();
     assert.equal(rate, 100);
-    assert.deepEqual({ ...b, day: undefined }, { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 0, todayUsd: 0, day: undefined, ...(rate ? { creditsPerUsd: rate } : {}) });
+    assert.deepEqual({ ...b, day: undefined }, { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 0, todayUsd: 0, day: undefined, brand: "foldrun", ...(rate ? { creditsPerUsd: rate } : {}) });
     assert.match(String(b.day), /^\d{4}-\d{2}-\d{2}$/);
     const res = await call(url, { "x-api-key": "mda_good" });
     await res.text();
