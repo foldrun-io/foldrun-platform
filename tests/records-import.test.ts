@@ -582,8 +582,14 @@ if (!url) {
     const hold = new Client(connectionConfig());
     await hold.connect();
     try {
-      await r.routingBeat();
-      assert.equal(r.routingLeaseFreshForTest(), true);
+      // The watch beats once as it starts, and a beat asked for while that one runs does nothing:
+      // whichever of the two renews the lease, wait for it, so none is in flight below.
+      const up = Date.now() + 10_000;
+      while (!r.routingLeaseFreshForTest()) {
+        assert.ok(Date.now() < up, "the first beat never renewed the lease");
+        await r.routingBeat();
+        await new Promise((res) => setTimeout(res, 5));
+      }
       r.invalidateRouting();
       // A hold, as the import makes one: acknowledgements locked out, a new generation.
       await hold.query("BEGIN");
