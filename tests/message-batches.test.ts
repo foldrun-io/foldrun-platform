@@ -89,6 +89,17 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     workspaces: i === 2 ? ["project"] : null, ...(i === 2 ? {} : { purpose: "gateway" as const }),
     gateway: { dailyUsd: null, capUsd: null, ...(i === 2 ? { credential: "account" as const } : i === 3 ? { credential: "login" as const } : {}) },
   });
+  // The hosted build turns wallet inference on Amazon Bedrock on by default
+  // (models.wallet_bedrock, 21 Dec 2026): a batch is then a wallet call on
+  // Bedrock, claude-x has no Bedrock target and Gemini is refused. This file
+  // is the queue's, with the routing the open build has (no such setting),
+  // so the hosted lever is set off here: batches go to the provider below.
+  if (settings.settingDef("models.wallet_bedrock")) {
+    await orm.execute(sql`INSERT INTO platform_settings (key, value, updated_by) VALUES ('models.wallet_bedrock', 'false'::jsonb, 'batch-test')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, version = nextval('platform_settings_version_seq')`);
+    assert.equal(await settings.loadSettings(), true);
+    assert.equal(settings.walletBedrockEnabled(), false);
+  }
   const billing = (await import("../src/billing.ts")).billing();
   const previousPrice = billing.toolPrice;
   billing.toolPrice = () => 0.01;
