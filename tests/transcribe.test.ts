@@ -309,7 +309,8 @@ test("the door meters both model-enabled API keys and older Claude Code keys at 
     assert.equal(funded.status, 200, funded.body);
     const planOnly = await post("?lang=fa", { "x-api-key": "mda_plan_only" }, wav(1));
     assert.equal(planOnly.status, 429, planOnly.body);
-    assert.match(planOnly.body, /paid by the plan only/);
+    assert.match(planOnly.body, /may not spend credits/);
+    assert.doesNotMatch(planOnly.body, /Slow down/, "a limit on the key, not a rate");
     assert.equal(seen.length, callsBeforeDisconnect + 1, "only the wallet-enabled key reaches Whisper");
   } finally {
     setGatewayDepsForTests(null);

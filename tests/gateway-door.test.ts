@@ -105,7 +105,7 @@ test("a suspended or paused account's keys are held at the door, and freed when 
     const a = (k: string) => door.authenticate({ "x-api-key": k });
     await updateAdminState("held-co", { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse report" } }, "op", "suspend");
     const sus = await a("mda_held");
-    assert.ok("status" in sus && sus.status === 423 && sus.reason === "account_suspended" && /suspended: abuse report/.test(sus.message), JSON.stringify(sus));
+    assert.ok("status" in sus && sus.status === 423 && sus.reason === "account_suspended" && /this organization is suspended.*Contact support/.test(sus.message), JSON.stringify(sus));
     assert.ok("who" in (await a("mda_other")), "another account is not held");
     await updateAdminState("held-co", { suspended: undefined }, "op", "restore");
     assert.ok("who" in (await a("mda_held")), "restored: the same key works");
@@ -508,7 +508,7 @@ test("no key for the provider on this platform: 503 that says it is not set up a
     assert.equal(r.status, 503);
     assert.equal(r.headers.get("x-should-retry"), "false", "an SDK must not retry it (Codex)");
     const text = await r.text();
-    assert.match(text, /has no usable key on this platform — the operator has to add or fix it, so retrying will not help/);
+    assert.match(text, /'s models are not available right now, and trying again will not help/);
     assert.doesNotMatch(text, /for a moment/);
     assert.equal(up.seen.length, 0, "nothing sent");
   });
@@ -539,8 +539,8 @@ test("a plan bought since the last look, with no platform key to fall back on: t
     const text = await r.text();
     assert.equal(readNow, 1, "the plan is read once, live");
     assert.equal(asked, 2, "and the route is asked again with it");
-    assert.doesNotMatch(text, /has no usable key on this platform/, "not the no-key refusal");
-    assert.match(text, /Claude subscription/, "it went the plan's way (here: no login pool on this test install)");
+    assert.doesNotMatch(text, /trying again will not help/, "not the no-key refusal");
+    assert.match(text, /Claude is not available here right now/, "it went the plan's way (here: no login pool on this test install)");
   });
   // Not bought: the live read says no, and the refusal stands as before.
   bought = false;
@@ -549,7 +549,7 @@ test("a plan bought since the last look, with no platform key to fall back on: t
   await withDoor({ noKey: true }, table, async ({ url }) => {
     const r = await call(url, { "x-api-key": "mda_good" });
     assert.equal(r.status, 503);
-    assert.match(await r.text(), /has no usable key on this platform/);
+    assert.match(await r.text(), /trying again will not help/);
     assert.equal(asked, 1);
   });
 });
@@ -576,7 +576,7 @@ test("unknown routes, malformed batches, unpriced models and bad keys are refuse
     const bad = await call(url, { "x-api-key": "mda_wrong" });
     assert.equal(bad.status, 401);
     const unpriced = await call(url, { "x-api-key": "mda_good" }, "claude-unknown");
-    assert.equal(unpriced.status, 402);
+    assert.equal(unpriced.status, 404);
     // Not a money problem: the answer leads with picking a model (FOL-591).
     const said = JSON.parse(await unpriced.text()).error;
     assert.equal(said.foldrun?.code, "model_unavailable");
@@ -601,11 +601,11 @@ test("a refusal carries its own request id, in the body and the header, as a cal
       ids.add(body.request_id!);
       return body;
     };
-    // A bad key (401), no key at all (401), an unpriced model (402 with a catalog fix): each its own id.
+    // A bad key (401), no key at all (401), an unpriced model (404 with a catalog fix): each its own id.
     await one(await call(url, { "x-api-key": "mda_wrong" }), 401);
     const nokey = await one(await call(url, {}), 401);
     assert.match(nokey.error.message, /foldrun key/i, "the message is as before");
-    await one(await call(url, { "x-api-key": "mda_good" }, "claude-unknown"), 402);
+    await one(await call(url, { "x-api-key": "mda_good" }, "claude-unknown"), 404);
     await one(await fetch(`${url}/v1/files`, { headers: { "x-api-key": "mda_good" } }), 404);
     assert.equal(ids.size, 4, "one id per refusal");
     assert.equal(up.seen.length, 0, "none of it reached the provider");
@@ -926,16 +926,16 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached\. Credits can't pay for it either: .*out of credits/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({}, table, async ({ url, up }) => {
       // A model not on the price list is said alone, not blamed on a wallet that has money (FOL-591).
       const r = await call(url, { "x-api-key": "mda_login" }, "claude-unknown");
-      assert.equal(r.status, 402);
+      assert.equal(r.status, 404);
       const text = await r.text();
       assert.match(text, /claude-unknown is not offered/);
-      assert.doesNotMatch(text, /wallet cannot pay/);
+      assert.doesNotMatch(text, /Credits can't pay/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({ noKey: true }, table, async ({ url, up }) => {
@@ -997,7 +997,7 @@ test("extra usage on a login (owner, 15 Nov 2026): past its share while a login 
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached\. Credits can't pay for it either: .*out of credits/);
       assert.equal(up.seen.length, 0, "nothing sent");
     });
   } finally {
@@ -1511,7 +1511,7 @@ test("the per-key request rate: past it, a 429 with Retry-After, and nothing is 
       const third = await call(url, { "x-api-key": "mda_rate" });
       assert.equal(third.status, 429);
       assert.ok(Number(third.headers.get("retry-after")) > 0, "Retry-After says when");
-      assert.match(((await third.json()) as { error: { message: string } }).error.message, /request rate/);
+      assert.match(((await third.json()) as { error: { message: string } }).error.message, /reached its limit of \d+ requests a minute/);
       assert.equal(up.seen.length, 2);
     });
   } finally {
@@ -1684,7 +1684,7 @@ test("a Kimi model goes to Moonshot with a Bearer key; GPT is not offered yet; a
       assert.equal(up.seen[0].headers.authorization, "Bearer real-anthropic-key-0000");
       assert.equal(up.seen[0].headers["x-api-key"], undefined, "Moonshot's key goes as a Bearer, never x-api-key");
       const nope = await call(url, { "x-api-key": "mda_km" }, "mistral/large");
-      assert.equal(nope.status, 400, "a provider foldrun does not offer");
+      assert.equal(nope.status, 404, "a provider foldrun does not offer");
       const login = await call(url, { "x-api-key": "mda_lg" }, "deepseek-v4");
       assert.equal(login.status, 403);
       assert.equal(up.seen.length, 1, "neither refusal reached a provider");
@@ -1790,7 +1790,7 @@ test("a Bedrock model (10 Dec 2026): Converse, signed with the gateway's role, i
       const res = await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0");
       assert.equal(res.status, 402);
       const err = (await res.json()) as { error: { message: string } };
-      assert.match(err.error.message, /top-ups only, never from a plan/);
+      assert.match(err.error.message, /paid from credits, and your wallet has none left/);
       assert.equal(up.seen.length, before, "nothing reached the provider");
     });
   } finally {
@@ -2273,7 +2273,7 @@ test("while Postgres is down: a key read in the last 2 minutes is still honoured
       assert.equal(r.headers.get("retry-after"), "5");
       const body = (await r.json()) as { type: string; error: { type: string; message: string } };
       assert.equal(body.type, "error");
-      assert.match(body.error.message, /database is not answering, so the call was not made/);
+      assert.match(body.error.message, /the call was not made and nothing was charged/);
     } finally {
       await d.close();
     }
@@ -3271,7 +3271,7 @@ test("a provider that cannot be reached is tried again, then a 502 and nothing c
       gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 10, key: () => "real-anthropic-key-0000", host: () => `127.0.0.1:${port}`, plainHttp: () => true });
       const res = await call(url, { "x-api-key": "mda_down" });
       assert.equal(res.status, 502);
-      assert.match(await res.text(), /could not reach the model provider/);
+      assert.match(await res.text(), /the model could not be reached/);
       assert.equal(up.seen.length, 0);
       assert.equal(await usage.spentByJob("acme", "gateway:kdown"), 0);
     });

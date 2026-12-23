@@ -408,7 +408,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
   // Anthropic accepts a zero output limit for a non-streamed cache pre-warm.
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && (v > 0 || (p.name === "anthropic" && v === 0)) ? Math.floor(v) : null);
   const paid = paidExtra(p, json);
-  if (paid) return { status: 400, message: `foldrun's models: ${paid.what} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it`, code: paid.code, detail: paid.detail };
+  if (paid) return { status: 400, message: `${paid.what} is not supported here. Remove it and send the request again${paid.detail === "safeguards" ? ". In Claude Code, turn auto mode off" : ""}`, code: paid.code, detail: paid.detail };
   // One completion per call: n > 1 would multiply what the call can spend
   // past what it was held at (Codex review, 3 Nov 2026).
   if (json.n !== undefined && json.n !== null && json.n !== 1) return { status: 400, message: "foldrun's models: one completion per call (n must be 1)" };
@@ -429,7 +429,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
     changed = true;
   }
   const media = mediaOf(p, json);
-  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
+  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} is not supported here. Put the file itself in the request (base64) instead`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
   const inference = (json.inferenceConfig && typeof json.inferenceConfig === "object" ? json.inferenceConfig : {}) as Record<string, unknown>;
   let maxTokens =
     p.format === "openai" ? num(json.max_completion_tokens) ?? num(json.max_tokens) : p.format === "responses" ? num(json.max_output_tokens) : p.format === "converse" ? num(inference.maxTokens) : num(json.max_tokens);
@@ -1215,7 +1215,7 @@ function readModelName(body: Buffer | null): string | undefined {
   }
 }
 
-const OUT_OF_CREDITS = "foldrun's models: out of credits — nothing covers this call and there are no bought credits behind it; buy credits to keep using them";
+const OUT_OF_CREDITS = "you're out of credits, so this call was not sent and nothing was charged";
 
 /** No subscription, no new paid call (23 Nov 2026, entitlement.ts). A run
  *  already admitted that has calls behind it finishes as before (its
@@ -1234,7 +1234,7 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
  *  has bought credit behind the call. `deps.balance` is the bought pot. */
 async function standingOf(tenant: string, provider: SupplyProviderName | null): Promise<{ refuse: Refusal } | { funded: boolean }> {
   const standing = supplyStanding(tenant);
-  if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
+  if (!standing.ok) return { refuse: { status: standing.moment ? 503 : 403, message: standing.moment ? standing.reason : `foldrun's models: ${standing.reason}`, ...(standing.moment ? { code: "unavailable" } : {}) } };
   // Asked per call, so taking a provider off the list stops leases already
   // handed out, not only new steps (Codex review).
   if (provider !== null && !offeredProviders().includes(provider)) return { refuse: { status: 403, message: `foldrun's models: ${provider} is no longer offered on this platform` } };
@@ -1501,9 +1501,9 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   // on a Pro key with room read as a money problem). The status stays 402:
   // the runner's second supply, the review route's unsent claim and older
   // callers branch on it (Codex review).
-  if (!fixed && !modelPrice) return { status: 402, message: `foldrun's models: ${read.model} is not offered on ${provider} — pick a model on the price list`, code: "model_unavailable" };
+  if (!fixed && !modelPrice) return { status: 402, message: `${read.model} is not offered here`, code: "model_unavailable" };
   const bad = modelPrice ? priceProblem(p, modelPrice) : null;
-  if (bad) return { status: 402, message: `foldrun's models: ${read.model} on ${provider} cannot be used yet (${bad})` };
+  if (bad) return { status: 402, message: `${read.model} is not available yet`, code: "model_unavailable" };
   // Narrowed for the model path below; a tool call never reads it.
   const price = modelPrice as ModelPrice;
   // The rate card a two-card model is held at comes from the call's true
@@ -1572,7 +1572,7 @@ async function admit(
   const { fast, refuse } = fixed ? {} : inspectMessage(provider, pathname, body);
   if (refuse) return { refuse };
   const standing = supplyStanding(who.tenant);
-  if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
+  if (!standing.ok) return { refuse: { status: standing.moment ? 503 : 403, message: standing.moment ? standing.reason : `foldrun's models: ${standing.reason}`, ...(standing.moment ? { code: "unavailable" } : {}) } };
   // Price the fast hold synchronously with messageSpeed's margin check, before
   // an account read or the wallet lock can span a pricing change.
   const fastQuote = fast ? quoteCall(provider, body, fast) : null;
@@ -1648,8 +1648,8 @@ async function admit(
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const named = readModelName(body) ?? "";
   const offer = managed ? bedrockOffer(provider, named) : undefined;
-  const unavailable = { status: 503, code: "model_unavailable", message: `foldrun's models: ${named.slice(0, 80) || "this model"} is not available on credits right now. Pick another model` };
-  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
+  const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
+  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
   const poolFirst = claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
@@ -1680,7 +1680,7 @@ async function admit(
     if (!(spent > 0)) return { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
     const grace = deps.finishGraceUsd();
     const next = spent + chargeOf(estimate);
-    if (next > grace) return { status: 402, code: "extra_usage_unfunded", message: `foldrun's models: out of credits — this run used up its $${grace.toFixed(2)} allowance to finish after the balance reached zero; buy credits and run it again` };
+    if (next > grace) return { status: 402, code: "extra_usage_unfunded", message: `you ran out of credits and this run could not finish. Top up and run it again` };
     return null;
   };
   // A pooled Claude call checks bought credits fresh under the lock
@@ -1726,7 +1726,7 @@ async function admit(
   const onExtra = async (reason: string, limit?: string): Promise<Outcome> => {
     // No wallet route to this model: a plan's limit is why the call stops,
     // so that is said, never "no Bedrock target" (23 Dec 2026).
-    if (missingWalletSupply) return { refuse: limit ? { status: 402, message: `foldrun's models: ${limit}`, code: "plan_window_full" } : unavailable };
+    if (missingWalletSupply) return { refuse: limit ? { status: 402, message: `${limit} Credits can't pay for this model yet.`, code: "plan_window_full" } : unavailable };
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
     // The balance is a prepaid limit even without a monthly cap. Check and
@@ -1815,7 +1815,7 @@ async function admit(
         : { held: await reserve(walletOnlyCall ? false : onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse, directClaude };
   const held = outcome.held;
-  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}` }, directClaude };
+  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: "key_limit" }, directClaude };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any

@@ -982,7 +982,7 @@ test("at zero bought credit a new call is refused, whoever sends it and whatever
       const out = await call(who);
       assert.ok("refuse" in out && out.refuse.status === 402, `${who.kind}: refused`);
       const msg = (out as { refuse: { message: string } }).refuse.message;
-      assert.match(msg, /nothing covers this call and there are no bought credits/);
+      assert.match(msg, /out of credits, so this call was not sent/);
       assert.doesNotMatch(msg, /plan credits do not/);
     }
   });
@@ -999,7 +999,7 @@ test("a run already using the platform's keys finishes past zero, inside its all
   await atBalance({ balance: 0, spent: 5, grace: 1 }, async () => {
     const out = await call({ tenant: "acme", kind: "run", runId: "r1" });
     assert.ok("refuse" in out && out.refuse.status === 402);
-    assert.match((out as { refuse: { message: string } }).refuse.message, /allowance to finish/);
+    assert.match((out as { refuse: { message: string } }).refuse.message, /this run could not finish/);
   });
   await atBalance({ balance: 0, spent: 0.1, grace: 0 }, async () => {
     assert.ok("refuse" in (await call({ tenant: "acme", kind: "run", runId: "r1" })), "an allowance of zero cuts a run at zero, as before");
@@ -1062,7 +1062,7 @@ test("a plan's call for a model the price list does not name says model_unavaila
     assert.ok("refuse" in out, "refused: no price, nothing sold");
     assert.equal(out.refuse.status, 402, "the status callers branch on is kept");
     assert.equal(out.refuse.code, "model_unavailable");
-    assert.match(out.refuse.message, /claude-sonnet-5 is not offered on anthropic/);
+    assert.match(out.refuse.message, /claude-sonnet-5 is not offered here/);
     assert.equal((await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.model === "claude-sonnet-5").length, 0, "nothing held");
     // A priced model on the same plan passes.
     assert.ok("metered" in (await call(coding)));
@@ -1587,7 +1587,7 @@ test("FOL-776: no login file and the pool gives no login — 503 no_operator_cre
   await withOperatorPool(empty as never, () => withDoorLease("operator", async ({ url, up }) => {
     const res = await anthropicCall(url);
     assert.equal(res.status, 503);
-    assert.match(await res.text(), /not set on this proxy/);
+    assert.match(await res.text(), /this model is not available right now/);
     assert.equal(up.seen.length, 0);
   }, { metered: true, operator: null }));
   // A pool that cannot pick for the operator at all: the same refusal as before.
@@ -1595,7 +1595,7 @@ test("FOL-776: no login file and the pool gives no login — 503 no_operator_cre
   await withOperatorPool(none, () => withDoorLease("operator", async ({ url, up }) => {
     const res = await anthropicCall(url);
     assert.equal(res.status, 503);
-    assert.match(await res.text(), /not set on this proxy/);
+    assert.match(await res.text(), /this model is not available right now/);
     assert.equal(up.seen.length, 0);
   }, { metered: true, operator: null }));
 });
@@ -1608,7 +1608,7 @@ test("FOL-776: ANTHROPIC_BASE_URL elsewhere — the pool is never asked for the 
     await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
       const res = await anthropicCall(url);
       assert.equal(res.status, 503);
-      assert.match(await res.text(), /not set on this proxy/);
+      assert.match(await res.text(), /this model is not available right now/);
       assert.equal(up.seen.length, 0);
       assert.deepEqual(p.picks, [], "the pool is not asked");
     }, { metered: true, operator: null }));

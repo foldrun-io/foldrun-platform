@@ -607,10 +607,10 @@ const modelRows = async () => {
 
 for (const [scenario, decision, status] of [
   ["direct subscriber", "covered", 200], ["local Claude", "covered", 200],
-  ["busy subscription", "busy", 503], ["monthly exhaustion", "monthly", 503],
-  ["weekly or Fable limit", "wallet", 503], ["wallet only", "only", 503],
+  ["busy subscription", "busy", 503], ["monthly exhaustion", "monthly", 404],
+  ["weekly or Fable limit", "wallet", 404], ["wallet only", "only", 404],
   ["empty credits", "empty", 402], ["spending limit", "limit", 402],
-  ["unreadable allowance", "unreadable", 503], ["disabled model", "disabled", 402],
+  ["unreadable allowance", "unreadable", 503], ["disabled model", "disabled", 404],
   ["unsupported field", "unsupported", 400],
 ] as const) test(`funded route: ${scenario}`, async t => {
   await enableWalletBedrock(t);
@@ -671,7 +671,7 @@ for (const [scenario, decision, status] of [
   } else {
     assert.ok(rows.every(r => r.costUsd === 0 && r.status !== "open"));
     if (decision === "empty" || decision === "limit") assert.deepEqual(result.body.error, creditError(true));
-    if (["monthly", "wallet", "only"].includes(decision)) assert.match(result.body.error.message, /not available yet/);
+    if (["monthly", "wallet", "only"].includes(decision)) assert.match(result.body.error.message, /not available right now/);
   }
 });
 
@@ -718,7 +718,7 @@ test("near the weekly limit with nothing cached, or the cache unread: refused wi
     assert.ok("refuse" in out);
     assert.equal(out.refuse.status, 402);
     assert.equal(out.refuse.code, "plan_window_full");
-    assert.equal(out.refuse.message, `foldrun's models: ${LIMIT}`);
+    assert.equal(out.refuse.message, `${LIMIT} Credits can't pay for this model yet.`);
     assert.equal(out.refuse.creditError, undefined, "not told to top up: credits cannot buy this model");
     assert.deepEqual(await modelRows(), []);
   }
@@ -850,8 +850,8 @@ for (const [origin, via, host, job] of [
   const res = new door.GatewayResponseForTests();
   const body = text(res.out);
   await handleEgressRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
-  assert.equal((await res.head).status, 503, await body);
-  assert.match(await body, /not available yet/);
+  assert.equal((await res.head).status, 404, await body);
+  assert.match(await body, /not available right now/);
   assert.equal(touched, 0);
   const [row] = await modelRows();
   assert.equal(row.payerReason, gw.WALLET_TOPUP_REASON);
@@ -995,7 +995,7 @@ for (const covered of [true, false]) test(`funded route: queued batch rechecks t
     tenant: "acme", key_id: "queued-key", params: message, headers: {}, customer: null, search: null,
     batch_id: "batch", custom_id: "item", attempt: "attempt", attempts: 1, busyRetries: 0, continuation: null, api_version: null,
   }, new AbortController().signal);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.equal(answer.status, 404, JSON.stringify(answer.body));
   assert.equal(acquired, 0);
   const [row] = await modelRows();
   assert.equal(!!row.covered, false);
@@ -1008,7 +1008,7 @@ test("funded route: a plan-only key blocks the wallet reservation", async t => {
   door.setGatewayKeyLookupForTests(async hash => ({ id: "plan-only", tenant: "acme", hash, purpose: "gateway", gateway: { credential: "account", capUsd: null, dailyUsd: null, walletUsd: 0 } }) as never);
   const reply = await request("/v1/messages", message);
   assert.equal(reply.status, 402, JSON.stringify(reply.body));
-  assert.match(reply.body.error.message, /plan only/);
+  assert.match(reply.body.error.message, /may not spend credits/);
   assert.deepEqual(await modelRows(), []);
 });
 
@@ -1209,7 +1209,7 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
     const r = await request("/v1/messages", message);
     const rows = await modelRows();
     if (scenario === "off" || scenario === "unpriced") {
-      assert.equal(r.status, scenario === "off" ? 404 : 402);
+      assert.equal(r.status, 404);
       assert.equal(r.body.error.code, "model_unavailable");
       // Not offered is not overloaded: a client is told not to retry.
       assert.equal(r.headers["x-should-retry"], "false");

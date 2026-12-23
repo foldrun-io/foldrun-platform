@@ -813,7 +813,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
   const unfunded = !(typeof topped === "number" && topped > 0);
-  const whyNot = topped === undefined ? "this organization's wallet could not be read just now — try again in a moment" : walletOnlyReason();
+  const whyNot = topped === undefined ? "this organization's credits could not be read just now — try again in a moment" : walletOnlyReason();
   // The cloud's own reading is the money alone: an account with no standing
   // or a billing hold is refused at the door for that, never told to top up
   // when it has paid (Codex).
@@ -821,12 +821,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const exempt = cloudRule ? await walletOnlyFunds(tenant).then((v) => v === Number.POSITIVE_INFINITY, () => false) : false;
   const cloudTopped = !cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await toppedUpUsd(tenant).then((v) => v, () => undefined);
   const cloudUnfunded = cloudRule && cloudTopped !== null && !(typeof cloudTopped === "number" && cloudTopped > 0);
-  const cloudWhyNot = cloudTopped === undefined ? "this organization's wallet could not be read just now — try again in a moment" : "runs, agents and flows are paid from wallet top-ups — top up to use it";
+  const cloudWhyNot = cloudTopped === undefined ? "this organization's credits could not be read just now — try again in a moment" : "runs, agents and flows are paid from credits — top up to use it";
   // The provider picker says the same (Codex review).
   if (anyWalletOnly || providers.some((p) => walletOnlyProvider(p.name))) {
     const t = anyWalletOnly ? topped : await walletOnlyFunds(tenant).then((v) => v, () => undefined);
     const short = !(typeof t === "number" && t > 0);
-    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this organization's wallet could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
+    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this organization's credits could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
   }
   // The picker says what the cloud's rows say (Codex review).
   if (cloudUnfunded) for (const p of providers) if (p.available) Object.assign(p, { available: false, reason: cloudWhyNot, tiers: {} });

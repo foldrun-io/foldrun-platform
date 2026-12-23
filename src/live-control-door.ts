@@ -70,7 +70,7 @@ function reply(res: ServerResponse, status: number, data: object) {
 }
 function refuseWith(res: ServerResponse, err: LiveError) {
   const type = ({ 401: "authentication_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large",
-    409: "conflict", 500: "api_error", 503: "overloaded_error" } as Record<number, string>)[err.status] ?? "invalid_request_error";
+    409: "conflict", 500: "api_error", 503: "api_error" } as Record<number, string>)[err.status] ?? "invalid_request_error";
   reply(res, err.status, { type: "error", error: { type, message: err.message, reason: err.reason } });
 }
 

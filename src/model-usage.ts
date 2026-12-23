@@ -174,10 +174,10 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ok: false,
     spentUsd: round6(spent),
     capUsd,
-    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today, UTC) — it resets at 00:00 UTC; the operator can raise it`,
+    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
   });
-  const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit has no room for this call (each call is held at the most it could cost) — raise it or mint a new key" });
-  const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room for this call today (each call is held at the most it could cost) — it resets at 00:00 UTC" });
+  const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit is too low for this call. Raise it on the API keys page" });
+  const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room left for this call. It resets at 00:00 UTC; you can raise it on the API keys page" });
   const customerFull = (spent: number, cap: number): Reserved => ({
     ok: false,
     spentUsd: round6(spent),
@@ -194,8 +194,8 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     capUsd: cap,
     reason:
       cap > 0
-        ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} from bought credits; each call is held at the most it could cost) — the plan pays while it has room; raise the key's wallet budget (dashboard: the API keys page) or wait for the plan's reset`
-        : "this key is paid by the plan only, and the plan does not cover this call now — it resets on its own; to let bought credits pay, give the key a wallet budget (dashboard: the API keys page)",
+        ? `this key's credit limit has no room for this call (${usdText(spent)} of ${usdText(cap)} used). Raise it on the API keys page`
+        : "this key may not spend credits, and your subscription credit does not cover this call. Allow credits for this key on the API keys page",
   });
   // 0: the plan alone pays — a call it does not cover is refused whatever
   // it would cost, even a hold that rounds to nothing (Codex).

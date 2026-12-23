@@ -90,7 +90,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
   if (never === "unreadable") return { refused: true, status: 503, code: "unavailable", message: "this organization's sandbox limits could not be read — try again in a moment", retryAfter: 5 };
   if (never) return { refused: true, status: 400, code: "too_large", message: `size ${size.name}: ${never}` };
   const rates = codeRates();
-  if (rates === "unpriced") return { refused: true, status: 503, code: "unavailable", message: "code_run is not priced on this platform yet" };
+  if (rates === "unpriced") return { refused: true, status: 503, code: "unavailable", message: "code_run is not available yet" };
   const rate = await rateLimit(`gwc:${a.tenant}`, CODE_LIMITS.startsPerMinute, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
   if (!rate.allowed) return { refused: true, status: 429, code: "too_many_requests", message: `this organization may start ${CODE_LIMITS.startsPerMinute} code calls a minute — wait a moment`, retryAfter: rate.retryAfter > 0 ? rate.retryAfter : 10 };
   // Billing on and nobody to charge: refused, never run free.
@@ -124,7 +124,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
   const held = rates && a.payer ? await a.hold(a.payer.who, a.payer.provider, usd, rates.version).catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const })) : { ok: true as const, holdId: null, release: async () => {} };
   if (!held.ok) {
     await dropHeldCodeJob(claimed.id).catch((e) => opsError("code_run.drop_failed", e, { tenant: a.tenant }));
-    if ("unanswered" in held) return { refused: true, status: 503, code: "unavailable", message: "foldrun's tools: the meter did not answer — try again in a moment", retryAfter: 5 };
+    if ("unanswered" in held) return { refused: true, status: 503, code: "unavailable", message: "your credits could not be checked just now, so nothing ran. Try again in a moment", retryAfter: 5 };
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
     return { refused: true, status, ...(held.creditError ? { creditError: held.creditError } : {}), code: toolRefusalCode(held.code) as StartRefusal["code"], message: toolsMessage(held.message), ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
   }

@@ -167,9 +167,11 @@ async function inference(base: string, wav: Buffer, language: string, signal: Ab
     raw = await res.text();
   } catch (err) {
     if (signal.aborted) throw stopped(timeoutMs);
-    throw new TranscribeError(503, `the transcription service did not answer (${(err as Error).message}) — try again in a moment`);
+    opsError("transcribe.unreachable", err);
+    throw new TranscribeError(503, "transcription did not answer. Try again in a moment");
   }
-  if (!res.ok) throw new TranscribeError(502, `the transcription service answered ${res.status}`);
+  if (!res.ok) opsError("transcribe.failed", new Error(`the transcription service answered ${res.status}`));
+  if (!res.ok) throw new TranscribeError(502, "transcription failed on our side. Try again in a moment");
   let j: { text?: unknown; language?: unknown; error?: unknown };
   try {
     j = JSON.parse(raw);
@@ -263,7 +265,7 @@ async function transcribeWith(wav: Buffer, lang: string, env: NodeJS.ProcessEnv,
   // Fixed Whisper servers win; else the account's own pods, made on demand
   // (tool-pod.ts) — both models, from one image.
   const onDemand = !s.general && !s.fa && !!o.tenant && sttOnDemandFor(o.tenant, env);
-  if (!s.general && !s.fa && !onDemand) throw new TranscribeError(503, "transcription is not set up on this installation (FOLDRUN_TRANSCRIBE_URL)");
+  if (!s.general && !s.fa && !onDemand) throw new TranscribeError(503, "transcription is not available here");
   const hasFa = !!s.fa || onDemand;
   const hasGeneral = !!s.general || onDemand;
   const cancel = o.cancel ?? new AbortController().signal;

@@ -136,12 +136,12 @@ const MESSAGES: Readonly<Record<string, string>> = {
   too_many_requests: "the search or fetch engine is busy for this organization — try again in a moment",
   url_not_accessible: "the page could not be read: the site refused it, did not answer, or is not a public address",
   url_not_allowed: "a redirect led outside options.allowed_domains, inside options.blocked_domains, or to a URL carrying a credential you did not write",
-  unsupported_content_type: "that address is not a web page: read a file with POST /v1/projects/{ws}/storage/extract",
+  unsupported_content_type: "that address is a file, not a web page. Read a file with POST /v1/projects/{project}/storage/extract",
   invalid_tool_input: "the input was refused by the engine",
   query_too_long: `the query is longer than ${QUERY_MAX} characters`,
   url_too_long: "the URL is too long",
   model_not_allowed: "the debate's answer must come from a model of another provider than yours",
-  payment_required: "the organization's plan and wallet do not cover this call: upgrade or top up under Billing",
+  payment_required: "you don't have enough credits for this call. Top up under Billing",
   unavailable: "the tool did not answer: try again in a moment",
 };
 export const messageOf = (code: string): string => MESSAGES[code] ?? MESSAGES.unavailable!;
