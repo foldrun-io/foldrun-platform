@@ -525,6 +525,11 @@ export interface GatewayUsage {
   walletOff?: true;
   /** billing.credits_per_usd: amounts on the line are in credits when set. */
   creditsPerUsd?: number;
+  /** The plan's subscription credit (Claude messages only): never part of
+   *  `leftUsd`, which pays everything else. Two balances, shown as two. */
+  subscriptionCredit?: { leftUsd: number; ofUsd: number; resetsAt: string };
+  /** Where this organization tops up. */
+  topUpUrl?: string;
 }
 
 /** Usage answers are kept this long per key and pod: Claude Code redraws its
@@ -608,7 +613,7 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
  *  they read the ledger, and the line needs no fresher number. */
 const ACCOUNT_LINE_MS = 30_000;
 const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
-type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage">;
+type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl">;
 
 /** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
 function creditsRate(): number | undefined {
@@ -644,6 +649,8 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           ...(caps.length ? { caps } : {}),
           // Room only where billing said it (a subscriber); else nothing claimed (Codex).
           ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
+          ...(w.credit ? { subscriptionCredit: { leftUsd: w.credit.leftUsd, ofUsd: w.credit.usd, resetsAt: w.credit.endsAt } } : {}),
+          ...(w.topUpUrl ? { topUpUrl: w.topUpUrl } : {}),
         };
       }
     } catch (err) {
@@ -797,7 +804,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
     return void res.end(usageLine(u, brandOf(res)) + "\n");
   }
   res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-  res.end(JSON.stringify(u));
+  res.end(JSON.stringify({ ...u, brand: BRAND_NAMES[brandOf(res)] }));
 }
 
 /** Recordings one key may send a minute: `/talk` is a person speaking, so

@@ -719,6 +719,9 @@ export interface Billing {
     creditSet: boolean;
     room: boolean | null;
     payg: boolean;
+    /** The plan's subscription credit, a balance of its own beside totalUsd. */
+    credit?: { usd: number; leftUsd: number; endsAt: string };
+    topUpUrl?: string;
   } | null>;
   /** The public catalogue of plans and rates. Absent: nothing is sold. */
   catalogue?(): PricingCatalogue;
