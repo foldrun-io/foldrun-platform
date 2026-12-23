@@ -105,7 +105,7 @@ import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLe
 import os from "node:os";
 import crypto from "node:crypto";
 import { lockFileForProcess } from "../../foldrun-core/src/secrets.ts";
-import {
+import { COLLECT_DEATHS_MAX, deadClaimBackDb,
   claimNextDb,
   accountQueueTopDb,
   topOf,
@@ -144,6 +144,8 @@ export interface QueueJob {
   /** Claimable only from this ISO time — how a `wait:` parks in the queue
    *  instead of in a process. */
   notBefore?: string;
+  /** On a claimed job: workers that died in a row collecting its files. */
+  collectDeaths?: number;
 }
 
 /** A refusal the API answers with its own status (errorStatus reads
@@ -628,6 +630,39 @@ async function notStartedForBilling(tenant: string, workspace: string, run: RunR
   if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
   await releaseReservation(tenant, run.id).catch(() => {});
   opsLog("warn", "queue.not_started_billing", { tenant, workspace, runId: run.id, code: why.code });
+  return true;
+}
+
+/**
+ * A run whose files took COLLECT_DEATHS_MAX workers down in a row, each with
+ * every other run it was driving (24 Dec 2026: 1.2 GB of files, one worker out
+ * of memory after another). It is failed, saying why, and goes on to the same
+ * end as any failed run: pods deleted, bill settled, people told. False when
+ * the record changed meanwhile (a person's stop): look again.
+ */
+export async function failUncollectable(tenant: string, workspace: string, runId: string, deaths: number): Promise<boolean> {
+  const stamp = runStamp(tenant, workspace, runId);
+  const run = readRun(tenant, workspace, runId);
+  if (!stamp || !run) return false;
+  if (run.status === "completed" || run.status === "failed") return true;
+  const why = `its files could not be saved: collecting them stopped the server ${deaths} times. ` +
+    `Write less or smaller files in one step, or delete the ones no later step needs, then run it again`;
+  const now = new Date().toISOString();
+  // The step whose files it was: the one still running, else the last that ran.
+  const live = run.steps.some((st) => st.status === "running");
+  const last = run.steps.findLastIndex((st) => st.status !== "pending" && st.status !== "skipped" && !st.carriedFrom);
+  const failed: RunRecord = {
+    ...run,
+    status: "failed",
+    finishedAt: now,
+    steps: run.steps.map((st, i) => {
+      if (live ? st.status === "running" : i === Math.max(0, last))
+        return { ...st, status: "failed" as const, result: why, finishedAt: now, events: [...st.events, { t: now, type: "error" as const, text: why }] };
+      return st.status === "pending" ? { ...st, status: "skipped" as const } : st;
+    }),
+  };
+  if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
+  opsLog("error", "queue.run_uncollectable", { tenant, workspace, runId, count: deaths });
   return true;
 }
 
@@ -2585,7 +2620,7 @@ export async function recoverDeadClaims(): Promise<string[]> {
     const holder = await leaseOwner(`worker:${host}`);
     if (holder === undefined) continue; // Redis unreadable: decide nothing
     if (!claimOwnerDead(row.claimedBy, holder)) continue;
-    if (await handBackDb(row.runId, row.claimedBy)) {
+    if (await deadClaimBackDb(row.runId, row.claimedBy)) {
       back.push(row.runId);
       opsLog("error", "queue.claim_handed_back", { runId: row.runId, worker: row.claimedBy });
     }
@@ -3027,7 +3062,15 @@ export function startWorker() {
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
             beginSettlement(tenant, workspace, runId);
             let superseded = false;
-            await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
+            // Its files took down one worker after another: ended here, and the
+            // rest below (pods, bill, notices) is any failed run's.
+            const deaths = claim.job.collectDeaths ?? 0;
+            if (deaths >= COLLECT_DEATHS_MAX) {
+              if (!(await failUncollectable(tenant, workspace, runId, deaths))) {
+                await defer({ ...claim.job, notBefore: new Date(Date.now() + 5_000).toISOString() });
+                return;
+              }
+            } else await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
               parkOnApproval: true,
               onSuperseded: () => void (superseded = true),
               // The claim fence: the drive's saves land only while this claim

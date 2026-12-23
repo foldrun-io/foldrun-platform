@@ -897,6 +897,13 @@
       "when": 1797837693178,
       "tag": "0127_bedrock_inventory",
       "breakpoints": true
+    },
+    {
+      "idx": 128,
+      "version": "7",
+      "when": 1798068403435,
+      "tag": "0128_collect_deaths",
+      "breakpoints": true
     }
   ]
 }
