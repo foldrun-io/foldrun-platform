@@ -16,6 +16,7 @@
 // undecryptable. Loading every key once at startup keeps the lookup a Map read.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { processState } from "../../foldrun-core/src/process-state.ts";
 import crypto from "node:crypto";
 import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { orm, databaseEnabled } from "./db.ts";
@@ -26,8 +27,12 @@ import { and, eq } from "drizzle-orm";
  *  GCM decipher must be told the tag length it expects. */
 const GCM = { authTagLength: 16 } as const;
 
-/** tenant → data key. Populated by loadTenantKeys(), read synchronously. */
-const keys = new Map<string, Buffer>();
+/** tenant → data key. Populated by loadTenantKeys(), read synchronously. One
+ *  per process, never one per copy of this module: Next bundles the boot file
+ *  and the routes apart and only boot loads the keys, so a new web pod read
+ *  secrets as not set until each copy's own reload, and a destroyed key stayed
+ *  in the other copies (24 Dec 2026). */
+const keys = processState("platform.tenant-keys", () => new Map<string, Buffer>());
 
 // ------------------------------------------------------------- the root key
 //
