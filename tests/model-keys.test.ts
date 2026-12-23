@@ -103,3 +103,26 @@ test("an egress pod without the install key opens them with FOLDRUN_SUPPLY_SEAL_
     delete process.env.FOLDRUN_SUPPLY_SEAL_KEY;
   }
 });
+
+// Next bundles boot and the routes apart; only boot's copy reads the rows, so
+// every other copy said the platform held no key (24 Dec 2026).
+test("a second copy of the module sees the keys boot read", async () => {
+  const first = await import("../src/model-keys.ts");
+  first.resetModelKeysForTests();
+  await first.setModelKey("openai", ["sk", "second", "copy", "0123456789abcdef"].join("-"), "operator:test");
+  await first.loadModelKeys();
+  const copy = (await import(`../src/model-keys.ts?${"copy"}`)) as typeof first;
+  assert.notEqual(copy.supplyKeySet, first.supplyKeySet, "another copy of the module");
+  // With a database the rows in memory answer, not the file.
+  const was = process.env.FOLDRUN_DATABASE_URL;
+  process.env.FOLDRUN_DATABASE_URL = "postgres://nobody@127.0.0.1:1/none";
+  try {
+    assert.equal(first.supplyKeySet("openai"), true);
+    assert.equal(copy.supplyKeySet("openai"), true);
+    assert.equal(copy.supplyKeySet("gemini"), false);
+  } finally {
+    if (was === undefined) delete process.env.FOLDRUN_DATABASE_URL;
+    else process.env.FOLDRUN_DATABASE_URL = was;
+    first.resetModelKeysForTests();
+  }
+});
