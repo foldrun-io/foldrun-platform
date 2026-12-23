@@ -5,7 +5,7 @@
 //   node --test tests/snapshots.test.ts
 //   FOLDRUN_TEST_DATABASE_URL=postgres://foldrun:test@localhost:55432/foldrun node --test tests/snapshots.test.ts
 
-import { test } from "node:test";
+import { before, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,7 +26,9 @@ if (url) {
 
 const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
 const snaps = await import("../src/snapshots.ts");
-if (url) await (await import("../src/db.ts")).migrate();
+// After the hook above that takes the turn: at the top level this migrated
+// while postgres-live.test.ts was between its drop and its own migrate().
+if (url) before(async () => void (await (await import("../src/db.ts")).migrate()));
 
 const f = (p: string, text: string) => ({ path: p, mode: 0o644, content: Buffer.from(text) });
 const tenant = `snap${Date.now()}${Math.floor(Math.random() * 1e6)}`;
