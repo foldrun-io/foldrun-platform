@@ -120,6 +120,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** Subscription cover for direct Claude messages (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
+  /** billing().loginsForCreditsOnly. */
+  loginsForCreditsOnly(tenant: string): Promise<boolean>;
   /** Prompt tokens this key's recent covered calls left in the provider's cache (0: none, cold, or one still open). */
   warmPrompt(tenant: string, job: string, provider: string, model: string): Promise<number>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
@@ -214,6 +216,7 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
+  loginsForCreditsOnly: async (tenant) => (await billing().loginsForCreditsOnly?.(tenant)) ?? false,
   warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
   entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
@@ -335,7 +338,7 @@ export function supplyHostOf(provider: SupplyProviderName): string {
 /** A refusal: the HTTP status, the sentence, and (since 23 Nov 2026) a
  *  code a program and the ops log can branch on — subscription_required,
  *  model_not_in_plan, extra_usage_cap, billing_unreadable. */
-export type Refusal = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string };
+export type Refusal = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string; /** The subscription limit the call is past, said before why top-up did not pay. */ limit?: string };
 
 /** A body refusal's cause, for gateway.refused (FOL-603): which check, and the
  *  field or tool type it was about — a name only when it is a plain
@@ -1543,7 +1546,7 @@ export async function admitCall(...args: Parameters<typeof admit>): Promise<Admi
       // Only admission knows whether this call could spend subscription
       // credit. A customer's Claude call spends credits (owner, 16 Dec 2026).
       const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), result.directClaude);
-      if (error) result.refuse.creditError = error;
+      if (error) result.refuse.creditError = result.refuse.limit ? { ...error, message: `${result.refuse.limit} ${error.message}` } : error;
     } catch {
       return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
     }
@@ -1654,7 +1657,18 @@ async function admit(
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
   const apiRoute = routing && provider === "anthropic" && (claudeRouteOrder(who.tenant)?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
-  const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
+  // A login already picked (the routing before wallet inference on Bedrock)
+  // carries nothing that top-up pays on one wallet, unless the operator's
+  // switch sends the organization's Claude there.
+  let creditsLogin = false;
+  if (!routing && !fixed && !poolFirst && provider === "anthropic" && who.credentialSource === "login-pool") {
+    try {
+      creditsLogin = await deps.loginsForCreditsOnly(who.tenant);
+    } catch {
+      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    }
+  }
+  const missingWalletSupply = creditsLogin || (managed && !offer && !poolFirst && !apiRoute);
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
@@ -1696,16 +1710,17 @@ async function admit(
   // A call a plan stands behind is held at the price list (margin 1): the
   // allowance weighs list prices (FOL-578) and the wallet pays nothing for
   // it, so the key's usage line and its limits read what the plan counts.
-  // Only what the wallet pays carries the console's margin (FOL-590).
+  // Only what the wallet pays carries the console's margin (FOL-590). One
+  // wallet: subscription credits pay the list price over the plan's discount.
   const walletMargin = () => offer ? 1 : fast?.margin ?? chargeMargin();
-  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound, planHold = subscription?.estimate ?? estimate) => {
+  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound, planHold = subscription?.estimate ?? estimate, credits?: { margin: number; subPeriod: string }) => {
     if (covered && subscription) ({ read, price, standardEstimate, requestedEstimate } = subscription);
     const result = await reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? planHold : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? planHold : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: covered && credits ? credits.margin : fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(fast ? { speed: "fast" } : {}),
-        ...(covered ? { covered: true } : {}),
+        ...(covered ? { covered: true, ...(credits ? { subPeriod: credits.subPeriod } : {}) } : {}),
         ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
@@ -1783,10 +1798,14 @@ async function admit(
           }
         }
         if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
-        if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold) };
+        if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold, again.credits) };
         if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
           paidFromCredits = true;
-          return onExtra(PAYG_TOPUP_REASON, again.kind === "wallet" ? again.limit : undefined);
+          const limit = again.kind === "wallet" ? again.limit : undefined;
+          const got = await onExtra(PAYG_TOPUP_REASON, limit);
+          // Out of top-up too: when the subscription's credits come back is said first.
+          if ("refuse" in got && limit && again.kind === "wallet" && again.oneWallet) got.refuse.limit = limit;
+          return got;
         }
         if (routing && again?.kind === "refused" && again.final) return { refuse: { status: 503, code: "plan_share_unset", message: again.message } };
         if (again?.kind === "refused") {
