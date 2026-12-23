@@ -16,6 +16,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { copyAllButLarge } from "../../foldrun-core/src/file-sha.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { readHeadTree, requestReconcile } from "../../foldrun-core/src/workspace-revisions.ts";
 
@@ -33,14 +34,7 @@ export async function stageFromHead(
   if (!tree) return false;
   const staged = tree.filter((f) => !skip(f.path));
   const inHead = new Set(staged.map((f) => f.path));
-  fs.cpSync(root, into, {
-    recursive: true,
-    preserveTimestamps: true,
-    filter: (src) => {
-      const rel = path.relative(root, src);
-      return !skip(rel) && !inHead.has(rel);
-    },
-  });
+  const copyLarge = copyAllButLarge(root, into, (rel) => skip(rel) || inHead.has(rel));
   const differs: string[] = [];
   for (const f of staged) {
     const dest = path.join(into, f.path);
@@ -63,6 +57,8 @@ export async function stageFromHead(
     fs.writeFileSync(dest, same ? f.bytes : now, { mode: (same ? f.mode : st.mode) & 0o111 ? 0o755 : 0o644 });
     fs.utimesSync(dest, st.mtime, st.mtime);
   }
+  // After every other file, so those are all of one moment.
+  await copyLarge();
   if (differs.length) {
     opsLog("warn", "revisions.stage_in_differs", { tenant, workspace, count: differs.length });
     requestReconcile(tenant, workspace);

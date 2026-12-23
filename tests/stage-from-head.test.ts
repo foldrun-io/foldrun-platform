@@ -94,3 +94,21 @@ test("a workspace with no head yet is staged from the folder", async () => {
   setRevisionBackend(backend(), { journal: () => true, read: () => true });
   assert.equal(await stageFromHead(T, W, workspaceDir(T, W), out, isPlatformPath), false);
 });
+
+test("large files are copied last: every other file is in place, all of one moment", async (t) => {
+  setRevisionBackend(backend(), { journal: () => true, read: () => true });
+  writeWorkspaceFile(T, W, "memory/a.md", "head\n", { by: "u" });
+  await flushRevisions();
+  const video = path.join(workspaceDir(T, W), "storage", "v.mp4");
+  fs.mkdirSync(path.dirname(video), { recursive: true });
+  fs.writeFileSync(video, Buffer.alloc(1024 * 1024 + 1, "v"));
+  const copyFile = fs.promises.copyFile;
+  const headFileThere: boolean[] = [];
+  t.mock.method(fs.promises, "copyFile", async (...args: Parameters<typeof copyFile>) => {
+    headFileThere.push(fs.existsSync(path.join(out, "memory", "a.md")));
+    return copyFile(...args);
+  });
+  assert.equal(await stageFromHead(T, W, workspaceDir(T, W), out, isPlatformPath), true);
+  assert.deepEqual(headFileThere, [true]);
+  assert.equal(fs.statSync(path.join(out, "storage", "v.mp4")).size, 1024 * 1024 + 1);
+});
