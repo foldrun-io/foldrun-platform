@@ -16,6 +16,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { accountDir } from "../../../foldrun-core/src/store.ts";
 import { databaseEnabled, ormRequired } from "../db.ts";
 import { assistantConversations } from "../schema.ts";
+import type { SetupItem } from "./engine.ts";
 
 export const KEEP = 500;
 
@@ -40,6 +41,10 @@ export interface Conversation {
   title: string;
   messages: StoredMessage[];
   files: StoredFile[];
+  /** The values its last reply asks the person for, and the flow they are
+   *  for: read from that reply's meta, names and steps only, never a value. */
+  setup?: SetupItem[];
+  flow?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -186,6 +191,12 @@ export async function listConversations(
     .map(summaryOf);
 }
 
+/** Each reply carries the whole set, so the last one says how it stands. */
+function withSetup(c: Conversation): Conversation {
+  const meta = c.messages.findLast((m) => m.role === "assistant")?.meta;
+  return { ...c, setup: Array.isArray(meta?.setup) ? (meta.setup as SetupItem[]) : [], flow: typeof meta?.flow === "string" ? meta.flow : null };
+}
+
 /** One conversation, whole — only its owner's. */
 export async function getConversation(tenant: string, owner: string, id: string): Promise<Conversation | null> {
   if (!isConversationId(id)) return null;
@@ -196,7 +207,7 @@ export async function getConversation(tenant: string, owner: string, id: string)
       .where(and(eq(assistantConversations.tenant, tenant), eq(assistantConversations.owner, owner), eq(assistantConversations.id, id)))
       .limit(1);
     if (!row) return null;
-    return {
+    return withSetup({
       id: row.id,
       workspace: row.workspace,
       owner: row.owner,
@@ -205,10 +216,10 @@ export async function getConversation(tenant: string, owner: string, id: string)
       files: row.files as StoredFile[],
       createdAt: new Date(row.createdAt).toISOString(),
       updatedAt: new Date(row.updatedAt).toISOString(),
-    };
+    });
   }
   const c = readFileConversation(tenant, id);
-  return c && c.owner === owner ? c : null;
+  return c && c.owner === owner ? withSetup(c) : null;
 }
 
 /** Delete one — only its owner's. True when there was one. */

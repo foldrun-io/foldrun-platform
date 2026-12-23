@@ -7,7 +7,9 @@
 //     search_docs and read_doc read the customer docs (assistant-docs.ts);
 //     list_project and read_project_file read project files, library documents
 //     and unsealed stored artifacts in pages; vault data stays private;
-//     propose_file holds a file in memory. Everything is scoped server-side
+//     propose_file holds a file in memory, and ask_value holds the NAME of a
+//     value the person types into the dashboard's own form, which saves it
+//     straight to the vault: no value passes through here. Everything is scoped server-side
 //     to the tenant and workspace the request was authorised for.
 //   · It writes nothing. Proposals come back as files with diffs; the
 //     dashboard saves them through the ordinary source PUT when a person
@@ -48,6 +50,7 @@ import { libraryDir, LIBRARY_KINDS as SHELVES } from "../../../foldrun-core/src/
 import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.ts";
 import { recordRunCost } from "../ledger.ts";
 import { billing } from "../billing.ts";
+import { listSecrets, SECRET_NAME } from "../../../foldrun-core/src/secrets.ts";
 import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { modelWordProblem } from "../../../foldrun-core/src/model-names.ts";
@@ -81,6 +84,10 @@ export const ASSISTANT_LIMITS = {
   /** Messages of history the request may carry, and the size of any one. */
   requestMessages: 200,
   requestMessageChars: 60_000,
+  /** Values one conversation may ask the person for, and each one's texts. */
+  setup: 10,
+  setupLabel: 80,
+  setupHow: 2_000,
 } as const;
 
 export interface AssistantMessage {
@@ -88,9 +95,20 @@ export interface AssistantMessage {
   content: string;
 }
 
+/** A value the person has to give (a bot token, a key): its secret's name, a
+ *  short label and the steps to get it, in their language. Never the value. */
+export interface SetupItem {
+  name: string;
+  label: string;
+  how: string;
+}
+
 export interface AssistantRequest {
   model?: string;
   messages: AssistantMessage[];
+  /** The values asked for earlier in this conversation, and the flow they are for. */
+  setup?: SetupItem[];
+  flow?: string | null;
   /** Files proposed earlier in this conversation and not saved yet. */
   files?: { path: string; content: string }[];
   /** Where the person is in the dashboard: `flows`, `agents/researcher`, `edit?path=…`. */
@@ -111,6 +129,10 @@ export interface AssistantResult {
   /** Every unsaved proposal, as it stands — the client replaces its set with this. */
   files: DraftFile[];
   issues: DraftIssue[];
+  /** Every value this conversation asks the person for, as it now stands. */
+  setup: SetupItem[];
+  /** The flow those values are for (its name): the one a test run starts. */
+  flow: string | null;
   /** The doc sections it read for this reply. */
   sources: AssistantSource[];
   /** "foldrun": foldrun's models — billed per call by the model gateway,
@@ -204,6 +226,7 @@ const SECRET_SHAPES: [RegExp, string][] = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, "a private key"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/, "a Google API key"],
   [/\b(?:sk|rk)_live_[A-Za-z0-9]{20,}/, "a Stripe live key"],
+  [/\b\d{8,10}:AA[A-Za-z0-9_-]{33,}/, "a Telegram bot token"],
 ];
 
 /** What is wrong with these proposals as files in this workspace. */
@@ -468,9 +491,28 @@ You do two things and nothing else:
 - Write each file whole with propose_file. Its answer is the check. Fix every error and propose again before you finish; a warning may stand if you say why.
 - You may write only ${WRITABLE_HELP}. Nothing else — not AGENTS.md, knowledge, evals, hooks or settings. When something else is needed, say what and where, and that the person makes that change.
 - Names are lower-case-with-dashes and match their folder or file name.
-- Never put a secret, key, token or password in a file. Name it in secrets: and tell the person to add the value under Settings → Secrets & connections.
+- Never put a secret, key, token or password in a file. Name it in secrets: and call ask_value for it.
 - Nothing is saved until the person presses Save. Do not say a file was saved or deployed.
 - When the person asks for a new project, or what they describe is a separate desk or pipeline that does not belong in "${WS}", call propose_project with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new project once it exists.
+
+# The person may not be a developer
+- Ask at most one question at a time, and only when you cannot choose well yourself. Say what you chose.
+- Say in plain words what the agent will do: when it runs, what it reads, what it sends and to whom. No file names, field names or other jargon in your answer unless they ask or use such words themselves.
+- Answer in the person's language.
+
+# Values the person has to give
+- For each key, token or password a script or tool needs, call ask_value: the secret's name, a short label, and numbered steps to get it, in the person's language. The dashboard then shows a Finish setup card where they type it; it goes straight to the vault as a plain value.
+- Never ask for such a value in the chat, and never send the person to Settings for one ask_value can collect. If they paste one into the chat, do not repeat it: say that it is safer to replace it with a new one, and that the new one goes in the card.
+- What is not a secret (a public link, a list of sites, keywords, a time) is not an ask_value: ask for it in the chat and write it in a file you propose.
+- <setup> lists what this conversation asks for and what is set. Withdraw one that is no longer needed with drop_value.
+- After the files are saved and the values set, the card has a Test run button. Point to it in one line. It runs the flow once for real.
+- A Telegram bot token is TELEGRAM_BOT_TOKEN. Its steps: open Telegram and search for @BotFather (the one with the blue tick); press Start and send /newbot; send a name for the bot, then a username that ends in "bot"; copy the token from BotFather's answer into the card; then open the new bot from the link in that same answer and press Start, or the bot may not write to them.
+- Do not ask for a Telegram chat id. The tool finds it: with none kept yet it calls getUpdates once, takes the first private chat, and keeps the id in workspace/state/. When nobody has pressed Start, it fails and says so.
+
+# Programs that say what went wrong
+- A program you write checks each value before it uses it and, on a failure, prints the real cause and exits non-zero. It says what is wrong with a value's shape (not set, a file path, a web address, spaces inside, too short) and never prints the value itself.
+- It reports another service's own error text (Telegram's description, a site's status code), with any token taken out. It never guesses: "private", "missing" and "not a link to that kind of thing" are different causes.
+- A step that only runs a program is a run: step, so a failure fails the run instead of being talked over.
 
 # When a run failed
 When the person asks why a run failed or how to fix it, read it with read_run (the overview, then the failing step in full) and the files it names. Then answer in this order:
@@ -483,7 +525,7 @@ Never propose a verify that accepts BLOCKED or a failure as success, and never r
 
 # Answering
 - Short and plain. Lead with the answer. A small example beats a paragraph.
-- After proposing files, say in a line each what they do and anything the person must still do (add a secret, approve a step).
+- After proposing files, say in a line each what they do and anything the person must still do (save, fill in the card, approve a step).
 
 # The docs: every page and its sections
 ${OUTLINE}`;
@@ -499,7 +541,7 @@ This dashboard is ${f.name}. The docs you search call the product "foldrun" and 
 }
 
 /** The message as the model sees it: where the person is, what was said, what is unsaved. */
-export function assistantPrompt(messages: AssistantMessage[], files: { path: string }[], page: string | null | undefined): string {
+export function assistantPrompt(messages: AssistantMessage[], files: { path: string }[], page: string | null | undefined, setup: { name: string; state: string }[] = []): string {
   const latest = messages[messages.length - 1];
   const earlier = messages.slice(0, -1);
   const parts: string[] = [];
@@ -514,8 +556,20 @@ export function assistantPrompt(messages: AssistantMessage[], files: { path: str
       `<unsaved>Files you proposed earlier in this conversation, not saved yet (read_project_file shows them as proposed; propose_file again to change one, drop_file to withdraw one):\n${files.map((f) => `- ${f.path}`).join("\n")}\n</unsaved>`,
     );
   }
+  if (setup.length) {
+    parts.push(`<setup>Values you asked the person for (you never see a value):\n${setup.map((s) => `- ${s.name}: ${s.state}`).join("\n")}\n</setup>`);
+  }
   parts.push(`<message>\n${latest.content}\n</message>`);
   return parts.join("\n\n");
+}
+
+/** Whether a value the person was asked for is in the vault: from the
+ *  names-only listing, so no value is read. Saved as another type (an API's
+ *  headers, a file), a program gets a path or a wrapper in its place. */
+export function setupState(tenant: string, workspace: string, name: string): "set" | "not set" | "saved as another type of secret, so a program cannot read it: the person has to enter it again" {
+  const entry = listSecrets(tenant, workspace).find((s) => s.name === name);
+  if (!entry) return "not set";
+  return entry.kind ? "saved as another type of secret, so a program cannot read it: the person has to enter it again" : "set";
 }
 
 /** The history the server will carry: the latest message whole, then as much
@@ -544,6 +598,7 @@ export function assistantTools(
   newWorkspace: { current: ProposedWorkspace | null },
   /** The page's brand: what a status line shows a person, never what a lookup uses. */
   brand: Brand = "foldrun",
+  setup: Map<string, SetupItem> = new Map(),
 ): AssistantTool[] {
   let inventory: ReturnType<typeof readableInventory> | undefined;
   const base = () => inventory ??= readableInventory(tenant, workspace);
@@ -696,6 +751,35 @@ export function assistantTools(
         listing = undefined;
         return `${String(p)}: withdrawn.`;
       },
+    },
+    {
+      name: "ask_value",
+      description:
+        "Ask the person for one secret value a program or tool needs (a bot token, an API key). The dashboard shows a masked field for it and saves it to this project's secrets; you never see it. Call it once for each value, with steps a person who is not a developer can follow. The same name again replaces its label and steps.",
+      args: {
+        name: { max: 64, description: "The secret's name as secrets: lists it, e.g. TELEGRAM_BOT_TOKEN" },
+        label: { max: ASSISTANT_LIMITS.setupLabel, description: "What it is, in the person's language, e.g. Telegram bot token" },
+        how: { max: ASSISTANT_LIMITS.setupHow, description: "Numbered steps to get it, in the person's language" },
+        kind: { max: 10, optional: true, description: "secret, the only kind" },
+      },
+      run: ({ name, label, how, kind }) => {
+        const n = String(name).trim();
+        const item = { name: n, label: String(label).trim().replace(/\s+/g, " "), how: String(how).trim() };
+        if (kind !== undefined && kind !== "secret") return `${n}: refused. kind is secret; ask for anything that is not one in the chat.`;
+        if (!SECRET_NAME.test(n)) return `${n}: refused. A secret's name is UPPER_SNAKE_CASE, like TELEGRAM_BOT_TOKEN.`;
+        if (!item.label || !item.how) return `${n}: refused. Give a label and the steps to get the value.`;
+        if (SECRET_SHAPES.some(([re]) => re.test(item.label) || re.test(item.how))) return `${n}: refused. The label or the steps hold what looks like a real key. Describe it; never write one.`;
+        if (!setup.has(n) && setup.size >= ASSISTANT_LIMITS.setup) return `${n}: refused. ${ASSISTANT_LIMITS.setup} values are already asked for; drop_value one first.`;
+        status(`Asking for ${item.label}`);
+        setup.set(n, item);
+        return `${n}: the card asks for it. It is ${setupState(tenant, workspace, n)}.`;
+      },
+    },
+    {
+      name: "drop_value",
+      description: "Withdraw a value you asked for that is no longer needed. What is saved in the vault is untouched.",
+      args: { name: { max: 64 } },
+      run: ({ name }) => (setup.delete(String(name)) ? `${String(name)}: withdrawn.` : `${String(name)}: not one of the values you asked for.`),
     },
     {
       name: "propose_project",
@@ -860,12 +944,43 @@ export function parseAssistantRequest(body: unknown): AssistantRequest {
     if (files.length > ASSISTANT_LIMITS.files) throw refuse(`at most ${ASSISTANT_LIMITS.files} unsaved files`, 413);
   }
   const page = typeof b.page === "string" ? b.page : null;
+  const asked = { setup: parseSetup(b.setup), flow: typeof b.flow === "string" && kindOf(`flows/${b.flow}.md`) ? b.flow : null };
   if (b.model !== undefined) {
     const problem = modelWordProblem(b.model);
     if (problem || typeof b.model !== "string") throw refuse(problem ?? "Invalid model", 400);
-    return { messages, files, page, model: b.model.trim() };
+    return { messages, files, page, ...asked, model: b.model.trim() };
   }
-  return { messages, files, page };
+  return { messages, files, page, ...asked };
+}
+
+/** The values asked for so far, as a client sends them back. Only the three
+ *  known fields are kept, so a value sent along by mistake goes nowhere. */
+function parseSetup(raw: unknown): SetupItem[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > ASSISTANT_LIMITS.setup) throw refuse(`setup is at most ${ASSISTANT_LIMITS.setup} of { name, label, how }`, 400);
+  return raw.map((x: unknown) => {
+    const r = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
+    if (typeof r.name !== "string" || !SECRET_NAME.test(r.name) || typeof r.label !== "string" || typeof r.how !== "string") throw refuse("setup is [{ name, label, how }], name in UPPER_SNAKE_CASE", 400);
+    if (r.label.length > ASSISTANT_LIMITS.setupLabel || r.how.length > ASSISTANT_LIMITS.setupHow) throw refuse(`${r.name}: the label or the steps are too long`, 413);
+    return { name: r.name, label: r.label, how: r.how };
+  });
+}
+
+/** The flow a test run starts: the one just written, else the one the
+ *  conversation is already about, else the project's only flow. */
+function setupFlow(dir: string, proposed: string[], earlier: Set<string>, kept: string | null): string | null {
+  const flows = proposed.filter((p) => kindOf(p) === "flow");
+  const fresh = flows.filter((p) => !earlier.has(p));
+  const name = (p: string) => path.posix.basename(p, ".md");
+  if (fresh.length) return name(fresh[fresh.length - 1]);
+  if (kept) return kept;
+  if (flows.length) return name(flows[flows.length - 1]);
+  try {
+    const saved = fs.readdirSync(path.join(dir, "flows")).filter((f) => kindOf(`flows/${f}`) === "flow");
+    return saved.length === 1 ? name(saved[0]) : null;
+  } catch {
+    return null; // no flows yet
+  }
 }
 
 export async function askAssistant(
@@ -901,7 +1016,8 @@ export async function askAssistant(
   const proposals = new Map((req.files ?? []).map((f) => [f.path, f.content]));
   const sources = new Map<string, AssistantSource>();
   const newWorkspace: { current: ProposedWorkspace | null } = { current: null };
-  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace, brand);
+  const setup = new Map((req.setup ?? []).map((s) => [s.name, s]));
+  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace, brand, setup);
   const messages = trimHistory(req.messages);
 
   let out: Awaited<ReturnType<AssistantRunner>>;
@@ -909,7 +1025,7 @@ export async function askAssistant(
     out = await run({
       model: req.model,
       system: assistantSystem(workspace, brand),
-      prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page),
+      prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page, [...setup.keys()].map((name) => ({ name, state: setupState(tenant, workspace, name) }))),
       tools,
       tenant,
       workspace,
@@ -962,6 +1078,8 @@ export async function askAssistant(
     reply: [out.text.trim(), ...unavailable.map(i => `${i.where}: proposal unavailable — ${i.message}.`)].filter(Boolean).join("\n\n"),
     files,
     issues,
+    setup: [...setup.values()],
+    flow: setup.size ? setupFlow(dir, [...proposals.keys()], new Set(req.files?.map((f) => f.path)), req.flow ?? null) : null,
     sources: [...sources.values()].slice(0, 12).map((x) => ({ ...x, section: brandHeading(x.section, brand) })),
     supply: out.supply,
     workspace: newWorkspace.current,
