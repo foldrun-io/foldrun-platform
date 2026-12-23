@@ -971,7 +971,7 @@ test("funded route: a second model cannot consume subscription credit", async t 
     req: {} as http.IncomingMessage, customer: null, isGone: () => false,
     who: { tenant: "acme", keyId: "k1", grant: { credential: "login", capUsd: null, dailyUsd: null } },
   }, { tenant: "acme", kind: "coding" }, "openai", { model: "anthropic/claude-x", maxTokens: 100, prompt: "test", system: "test" });
-  assert.deepEqual(r, { error: "unavailable" });
+  assert.deepEqual(r, { error: "model_unavailable" });
   assert.equal(touched, 0);
   assert.equal((await modelRows())[0].payerReason, gw.WALLET_TOPUP_REASON);
 });
@@ -1245,12 +1245,12 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
 }
 
 // The platform's Anthropic API key as a paid route, in the operator's order (22 Dec 2026).
-for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "api out of credit to pool", "api bad request", "pool banned to api", "pool busy to api", "api revoked alone", "api out of credit alone", "no key", "no offer", "org off", "unset"] as const) {
+for (const scenario of ["no route", "api", "api busy to bedrock", "api limited to pool", "api out of credit to pool", "api bad request", "pool banned to api", "pool busy to api", "api revoked alone", "api out of credit alone", "no key", "no offer", "org off", "unset"] as const) {
   test(`claude route order — ${scenario}`, async t => {
     const settings = await import("../src/settings.ts");
     const old = settings.readSettingsFile();
     const at = new Date().toISOString();
-    const order = scenario === "api limited to pool" || scenario === "api out of credit to pool" || scenario === "api bad request" ? "api,pool" : scenario === "pool banned to api" || scenario === "pool busy to api" ? "pool,api" : scenario === "api revoked alone" || scenario === "api out of credit alone" ? "api" : "api,bedrock,pool";
+    const order = scenario === "no route" ? "bedrock" : scenario === "api limited to pool" || scenario === "api out of credit to pool" || scenario === "api bad request" ? "api,pool" : scenario === "pool banned to api" || scenario === "pool busy to api" ? "pool,api" : scenario === "api revoked alone" || scenario === "api out of credit alone" ? "api" : "api,bedrock,pool";
     if (!settings.settingDef("models.wallet_bedrock")) settings.registerSettings([{ key: "models.wallet_bedrock", env: "FOLDRUN_WALLET_BEDROCK", type: "boolean", default: true, group: "billing", label: "w", help: "w", owner: true, consoleOnly: true }]);
     settings.writeSettingsFile([
       { key: "models.wallet_bedrock", value: true, version: 1, updatedAt: at, updatedBy: "owner" },
@@ -1269,7 +1269,7 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "ap
     const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
     const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
     const id = "anthropic.claude-x-v1:0", target = "us." + id;
-    const offered = scenario !== "no offer";
+    const offered = scenario !== "no offer" && scenario !== "no route";
     const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
     setBedrockSnapshotForTest({ synced: "today", models: [{
       id, arn: "arn", name: message.model, provider: "Anthropic", lifecycle: "ACTIVE", streaming: true,
@@ -1321,7 +1321,7 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "ap
     const r = await request("/v1/messages", message);
     const rows = await modelRows();
     const expected = {
-      "api": ["api"], "api busy to bedrock": ["api", "bedrock"], "api limited to pool": ["api", "pool"],
+      "no route": [], "api": ["api"], "api busy to bedrock": ["api", "bedrock"], "api limited to pool": ["api", "pool"],
       "api out of credit to pool": ["api", "pool"], "api bad request": ["api"],
       "pool banned to api": ["pool", "api"], "pool busy to api": ["pool", "api"],
       "api revoked alone": ["api"], "api out of credit alone": ["api"], "no key": ["bedrock"], "no offer": ["api"],
@@ -1332,6 +1332,13 @@ for (const scenario of ["api", "api busy to bedrock", "api limited to pool", "ap
     assert.equal(rows.length, 1);
     assert.equal(!!rows[0].covered, false);
     assert.notEqual(rows[0].status, "open");
+    if (scenario === "no route") {
+      // The order names no route this call may use: waiting never changes it.
+      assert.equal(r.status, 404, JSON.stringify(r.body));
+      assert.equal(r.body.error.code, "model_unavailable");
+      assert.equal(rows[0].costUsd, 0);
+      return;
+    }
     if (scenario === "api bad request") {
       assert.equal(r.status, 400);
       assert.match(JSON.stringify(r.body), /max_tokens: too large/);
