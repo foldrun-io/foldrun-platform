@@ -4441,6 +4441,17 @@ test("busyWhen, and the busy refusal says only that Claude is busy (owner, 16 De
   assert.equal(door.supplyBusy("04:30", false), "Claude is busy right now. Please try again.");
 });
 
+test("a second model that is not offered says so, never as a passing fault (24 Dec 2026)", async () => {
+  await withDoor({}, {}, async ({ up }) => {
+    const deps = { price: () => ({ ...PRICE, outputPerMTok: undefined }), balance: async () => 10, toppedUp: async () => 10, key: () => "real-anthropic-key-0000", host: () => up.host, plainHttp: () => true };
+    gw.setGatewayDepsForTests(deps as never);
+    up.seen.length = 0;
+    const r = await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
+    assert.deepEqual(r, { error: "model_unavailable" });
+    assert.equal(up.seen.length, 0, "nothing was sent");
+  });
+});
+
 test("FOL-784: a second model of another provider is paid from top-ups once plan credit pays Claude only — refused wallet_only_unfunded with an amount-free sentence and nothing sent; with the switch off it answers", async () => {
   const { billing } = await import("../src/billing.ts");
   const { walletRefusalText } = await import("../src/server-tools.ts");

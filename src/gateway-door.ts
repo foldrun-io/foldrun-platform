@@ -2848,6 +2848,19 @@ export async function callSecondModel(
       if (needsCredits(code)) return refused("payment_required");
       return refused(code && Object.hasOwn(SECOND_LIMITS, code) ? code as keyof typeof SECOND_LIMITS : "billing_error");
     }
+    // The door's own "not offered" (fail makes it a 404): picking another
+    // model is the way on, so it is never said as a passing fault. Told from
+    // a provider's 404 by the door's code and catalog fields.
+    if (head.status === 404) {
+      const e = (() => {
+        try {
+          return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { code?: unknown; foldrun?: unknown } }).error;
+        } catch {
+          return undefined;
+        }
+      })();
+      if (e?.code === "model_unavailable" && e.foldrun !== undefined && head.headers[PROVIDER_SAID] === undefined) return refused("model_unavailable");
+    }
     // The advisor says which failure it was, as Anthropic's does (Codex): too long for the model, the model busy, too
     // slow. A debate's and a review's answers stay as they were.
     // Read with the door's own classifier (upstreamReason), so only the provider's own "overloaded" is overloaded: a
@@ -3708,10 +3721,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       claudeRoutes = order.filter((r) => r === "api" ? admitted.payer === "wallet" && admitted.api === true
         : r === "pool" ? admitted.supply === "login-pool-then-bedrock" && !!loginPoolFn() : bedrockOk);
       admittedBody = sendBody;
+      const noRoute = !claudeRoutes.length; // before the tries, which use the list up
       const got = await takeClaudeRoute();
       if (!("took" in got)) {
         await metered?.finish(0, false);
         if (got.freeAt !== undefined) return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(got.freeAt ?? undefined)), [UNSENT]: "1" }, "supply_busy");
+        // No route this call may use (models.claude_route names none it has):
+        // waiting never changes that, so it is not called busy.
+        if (noRoute) return fail(res, 503, "this model is not available right now", { [UNSENT]: "1", ...permanentRefusal("model_unavailable") }, "model_unavailable");
         return fail(res, 503, supplyBusy(), { "retry-after": "60", [UNSENT]: "1" }, "supply_busy");
       }
     } else if (admission && provider === "anthropic") {

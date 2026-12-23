@@ -1769,6 +1769,11 @@ async function admit(
         // call's cost and refuses one that fits (23 Dec 2026): ask once more
         // with what this key's recent calls left cached at the cache's price.
         // A key with its own dollar cap keeps the worst case: that cap is a promise.
+        // Accepted: the cached prompt is the key's and the model's, not known
+        // to be this conversation's, so a new long chat right after another can
+        // pass the window by about one call. One at a time (warmPromptTokens is
+        // 0 while a call is open), and what it really cost refuses the next.
+        // A call whose pod dies is closed at this smaller hold.
         if (again?.kind === "wallet" && directClaude && !fast && who.job && jobLimits?.capUsd == null && jobLimits?.dailyUsd == null) {
           const warm = await deps.warmPrompt(who.tenant, who.job, provider, subscription.read.model).catch(() => 0);
           const hold = warm > 0 ? warmEstimateOf(planHold, subscription.read.body.byteLength, warm, subscription.price) : planHold;
