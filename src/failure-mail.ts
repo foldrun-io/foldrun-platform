@@ -107,7 +107,7 @@ const ADDRESS = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 
 /** Mail the flow's owner, once per `mark` when given (else the caller
  *  claimed it). `page` is the dashboard page it links to. Never throws. */
-async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark: FlowMark | null, page: string, write: (link: string) => FlowMail, id: { key: string; at: number }): Promise<void> {
+async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark: FlowMark | null, page: string, write: (link: string) => FlowMail, id: { key: string; at: number }, claimed: FlowMark | null = mark): Promise<void> {
   try {
     if (notifyReaches(tenant, workspace)) return;
     // readFlow resolved owner: already: the flow's, the project's, the organization's.
@@ -129,7 +129,7 @@ async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark
     // answer) may have been delivered, and one mail lost beats two sent.
     if (!r.ok) {
       opsLog("error", "flow_mail.refused", { tenant, workspace, flow: flow.name, status: r.status ?? null });
-      if (mark && r.status && r.status >= 400 && r.status < 500) await dropFlowMarks(tenant, workspace, flow.name, [mark]);
+      if (claimed && r.status && r.status >= 400 && r.status < 500) await dropFlowMarks(tenant, workspace, flow.name, [claimed]);
     }
   } catch (err) {
     opsError("flow_mail.failed", err, { tenant, workspace, flow: flow.name });
@@ -150,7 +150,7 @@ export function mailFlowOff(tenant: string, workspace: string, flow: FlowInfo, r
 
 /** The owner is told which secrets keep the flow from starting. The caller claimed the notice. */
 export function mailMissingSecrets(tenant: string, workspace: string, flow: FlowInfo, missing: string[], now: number): Promise<void> {
-  return mailOwner(tenant, workspace, flow, null, "settings?tab=secrets#secrets", (link) => ({ about: "secrets", flow: flow.name, workspace, missing, link }), { key: `secrets:${flow.name}:${now}`, at: now });
+  return mailOwner(tenant, workspace, flow, null, "settings?tab=secrets#secrets", (link) => ({ about: "secrets", flow: flow.name, workspace, missing, link }), { key: `secrets:${flow.name}:${now}`, at: now }, "flow-secrets");
 }
 
 /**
@@ -170,7 +170,7 @@ export async function noteFlowRunEnd(tenant: string, workspace: string, run: Run
     if (!automaticRun(run) || personStopped(run) || run.context?.session || run.context?.shared) return;
     const flow = readFlow(tenant, workspace, name);
     if (!flow || flow.trigger === "manual") return;
-    const off = !flow.disableAfter && (await sameFailures(tenant, workspace, await flowStanding(tenant, workspace, name))) !== null;
+    const off = !flow.disableAfter && flow.trigger !== "once" && (await sameFailures(tenant, workspace, await flowStanding(tenant, workspace, name))) !== null;
     await mailRun(tenant, workspace, flow, run, off ? "off" : "failed");
   } catch (err) {
     opsError("flow_mail.failed", err, { tenant, workspace, runId: run.id });

@@ -406,7 +406,8 @@ export async function admitTrigger(
   // Without one, a flow that has never worked stops after the same failure
   // three times.
   const standing = await flowStanding(tenant, workspace, flow.name, now, cursor);
-  const same = flow.disableAfter ? null : await sameFailures(tenant, workspace, standing).catch(() => null);
+  // Never a once: its one moment is already consumed, a refusal would lose it.
+  const same = flow.disableAfter || flow.trigger === "once" ? null : await sameFailures(tenant, workspace, standing).catch(() => null);
   const quarantine = quarantineReason(tenant, workspace, flow) ?? same?.detail ?? null;
   if (quarantine) {
     // Told once per outage, whichever trigger tripped it — a webhook flow
@@ -426,10 +427,11 @@ export async function admitTrigger(
           }),
         )
         .catch(() => false);
-      // Its three failures may be from before this rule, or from a worker
-      // that died: the owner is mailed here too, once by the same mark.
-      if (same) void import("./failure-mail.ts").then(({ mailFlowOff }) => mailFlowOff(tenant, workspace, flow, same.run)).catch(() => false);
     }
+    // Its three failures may be from before this rule, or from a worker that
+    // died: the owner is mailed here too, once by the same mark. Not only when
+    // announced: a mail that was refused drops the mark and is tried again.
+    if (same && !standing.marks["flow-off"]) void import("./failure-mail.ts").then(({ mailFlowOff }) => mailFlowOff(tenant, workspace, flow, same.run)).catch(() => false);
     return { admit: false, reason: "quarantined", detail: quarantine };
   }
   // ---- pause_when: a flow whose work is finished stops being fired.

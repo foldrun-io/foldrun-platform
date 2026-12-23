@@ -300,6 +300,39 @@ test("three matching failures from before the rule: the gate switches the flow o
   assert.match(mails[0].subject, /switched off/);
 });
 
+test("a mail the gate could not send is tried again at the next trigger: switched off, and missing secrets", async () => {
+  const ok = globalThis.fetch;
+  const busy = (async () => new Response("slow down", { status: 429 })) as typeof fetch;
+  const thrice = async () => {
+    globalThis.fetch = busy;
+    await admitTrigger(T, "desk", theFlow());
+    await settled();
+    globalThis.fetch = ok;
+    for (let i = 0; i < 2; i++) {
+      await admitTrigger(T, "desk", theFlow());
+      await settled();
+    }
+  };
+  needs();
+  await thrice();
+  assert.equal(mails.length, 1);
+  assert.match(mails[0].text, /BOT_TOKEN/);
+  const before = clock;
+  clock = Date.now(); // the flow is watched from its first refusal on
+  for (let i = 0; i < 3; i++) ran("failed");
+  await thrice();
+  assert.equal(mails.length, 2);
+  assert.match(mails[1].subject, /switched off/);
+  clock = before;
+});
+
+test("trigger: once is not switched off by three same failures either", async () => {
+  put("flows/digest.md", FLOW.replace("trigger: schedule\nschedule: \"0 9 * * *\"", "trigger: once\nat: 2026-12-24T09:00:00Z"));
+  for (let i = 0; i < 3; i++) await end(ran("failed"));
+  assert.equal((await admitTrigger(T, "desk", theFlow())).admit, true);
+  assert.doesNotMatch(mails.map((m) => m.subject).join(), /switched off/);
+});
+
 test("an empty balance is not the flow's failure", async () => {
   for (let i = 0; i < 3; i++) ran("failed", "out of credits", { billingRefused: "no credits" } as Partial<RunRecord>);
   assert.equal(await off(), null);
