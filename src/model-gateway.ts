@@ -1646,8 +1646,9 @@ async function admit(
   // Price both possible outcomes before the allowance lock. Only the plan
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
-  const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
-  const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
+  const named = readModelName(body) ?? "";
+  const offer = managed ? bedrockOffer(provider, named) : undefined;
+  const unavailable = { status: 503, code: "model_unavailable", message: `foldrun's models: ${named.slice(0, 80) || "this model"} is not available on credits right now. Pick another model` };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
   const poolFirst = claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,

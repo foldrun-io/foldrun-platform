@@ -735,6 +735,22 @@ test("at the door the client reads the limit and its reset, and is not sent to t
   assert.doesNotMatch(said, /top.?up|Bedrock|not available/i);
 });
 
+test("only a real wait for supply is called overloaded: Claude Code drops the words of any other", async t => {
+  // A plan that could not be read: try again, with its own words.
+  setup(t, { planCover: async () => ({ kind: "unreadable" }) });
+  await enableWalletBedrock(t);
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }) as never);
+  const unread = await request("/v1/messages", message);
+  assert.equal(unread.status, 503, JSON.stringify(unread.body));
+  assert.equal((unread.body as { error: { type: string } }).error.type, "api_error");
+  // A model not offered: Anthropic's 404, never retried, no word of how foldrun is supplied.
+  const none = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
+  assert.equal(none.status, 404);
+  assert.equal((none.body as { error: { type: string } }).error.type, "not_found_error");
+  assert.equal(none.headers["x-should-retry"], "false");
+  assert.doesNotMatch(JSON.stringify(none.body), /Bedrock|verified|wallet price/);
+});
+
 test("with room, the cache is not read; a key with its own dollar cap keeps the worst case", async t => {
   const roomy = await nearTheWeek(t, 50, 396_776);
   const out = await roomy.admit();
@@ -775,7 +791,7 @@ test("Anthropic via gateway never authorizes wallet inference on an external key
   setup(t, { key: p => p === "openai" ? "openai-key" : null, planCover: async () => null });
   const sent = t.mock.method(hop_, "fetch", async () => Response.json({}));
   const result = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
-  assert.equal(result.status, 503, JSON.stringify(result.body));
+  assert.equal(result.status, 404, JSON.stringify(result.body));
   assert.equal(sent.mock.callCount(), 0);
   assert.deepEqual(await modelRows(), []);
 });
@@ -1193,7 +1209,7 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
     const r = await request("/v1/messages", message);
     const rows = await modelRows();
     if (scenario === "off" || scenario === "unpriced") {
-      assert.equal(r.status, scenario === "off" ? 503 : 402);
+      assert.equal(r.status, scenario === "off" ? 404 : 402);
       assert.equal(r.body.error.code, "model_unavailable");
       // Not offered is not overloaded: a client is told not to retry.
       assert.equal(r.headers["x-should-retry"], "false");
@@ -1378,7 +1394,7 @@ test("managed catalogue and estimated count need no provider key or login", asyn
   assert.equal(count.status, 200, JSON.stringify(count.body));
   assert.ok(count.body.input_tokens > 0);
   assert.equal(count.headers["x-foldrun-estimate"], "1");
-  assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 503);
+  assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 404);
   assert.deepEqual(await modelRows(), []);
 });
 

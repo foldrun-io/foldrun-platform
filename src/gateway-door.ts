@@ -236,6 +236,12 @@ const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|co
 
 const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
 
+/** 503s that are not a busy provider. Claude Code answers any
+ *  `overloaded_error` with "Repeated 529 Overloaded errors. The API is at
+ *  capacity" and drops the message, whatever the status or x-should-retry
+ *  (seen on 2.1.357, 23 Dec 2026), so only a real wait for supply says it. */
+const NOT_BUSY = new Set(["billing_unreadable", "customer_unrecorded", "plan_share_unset"]);
+
 /** Who a response is for, once the gateway key is resolved (or found and
  *  refused): what a refusal is recorded against in the operations log, so
  *  the operator console can show an account's refused calls (D239 phase 1). */
@@ -275,6 +281,9 @@ function refusalId(): string {
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
+  // A model that is not offered is Anthropic's 404, which a client reads as
+  // "pick another model" — not a server fault to wait out.
+  if (status === 503 && reason === "model_unavailable") status = 404;
   const who = callers.get(res);
   if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
     extra = { "retry-after": "5", ...extra };
@@ -291,7 +300,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   }
   const body = () => reason === "org_rpm" || reason === "org_concurrency"
     ? JSON.stringify({ type: "error", error: { type: "rate_limit_error", code: reason, message }, request_id: requestId })
-    : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
+    : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError((status === 503 && reason && NOT_BUSY.has(reason) ? undefined : ERR_TYPES[status]) ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -358,7 +367,7 @@ const notTheWallet = (code: string | undefined): boolean => code !== undefined &
  *  503 that says so is marked not to retry. Without it Claude Code read the
  *  503 as overloaded and retried a run's step for minutes on dev (23 Dec
  *  2026: a wallet Claude call with no Bedrock target, 3 min per attempt). */
-const permanentRefusal = (code: string | undefined): Record<string, string> => code === "model_unavailable" ? { "x-should-retry": "false" } : {};
+const permanentRefusal = (code: string | undefined): Record<string, string> => code === "model_unavailable" || code === "plan_share_unset" ? { "x-should-retry": "false" } : {};
 
 export interface GatewayWho {
   fileAccess?: FileAccess;
@@ -2170,7 +2179,7 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
     if ("error" in route) continue;
     // Preflight only. Each queued item re-enters admission with the current grant.
     const asked = namedModel(route.body);
-    if (bedrockEnabled && !usesBedrockSupply(route.provider)) return { status: 503, code: "model_unavailable", message: "Choose an enabled model from the Amazon Bedrock catalogue", name: asked ?? undefined };
+    if (bedrockEnabled && !usesBedrockSupply(route.provider)) return { status: 503, code: "model_unavailable", message: "That model is not available right now. Pick another model", name: asked ?? undefined };
     const funded = bedrockEnabled;
     const metered = funded ? !!customer || !!who.requireCustomer : route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
       && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
@@ -3216,7 +3225,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const walletRouting = walletBedrockEnabled();
   const managedWallet = walletRouting && managedBedrock();
   if (walletRouting && pathname === "/v1/messages" && !usesBedrockSupply(provider) && !(opts.operatorRun && !opts.operatorMetered)) {
-    return fail(res, 503, "Choose an enabled model from the Amazon Bedrock catalogue", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
+    return fail(res, 503, "That model is not available right now. Pick another model", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
   }
   const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && walletRouting;
   const funded = enforce && !(opts.operatorRun && !opts.operatorMetered);
