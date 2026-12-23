@@ -148,10 +148,10 @@ export interface AccountCredits {
 }
 
 /** One size of the one subscription (owner, 26–27 Nov 2026: Starter, Pro,
- *  Max), as the public reads it. Every figure is the operator's console
+ *  Max; Ultra 23 Dec), as the public reads it. Every figure is the operator's console
  *  setting at `version`; a size whose price is not set is not listed. */
 export interface SubscriptionTerms {
-  id: "starter" | "pro" | "max";
+  id: "starter" | "pro" | "max" | "ultra";
   name: string;
   /** What thirty days cost, USD. */
   priceUsd: number;
@@ -169,7 +169,7 @@ export interface SubscriptionTerms {
    *  figure while they hold, else the size's own (Max only). */
   fable: boolean;
   /** The size one up, for "used it up → upgrade"; null at the top. */
-  upgradeTo: "starter" | "pro" | "max" | null;
+  upgradeTo: "starter" | "pro" | "max" | "ultra" | null;
   /** The plan's limits (FOL-713 step 6, plan-limits.ts), each the console's
    *  figure; absent while plan limits are not switched on. */
   limits?: Partial<Record<import("./plan-limits.ts").PlanLimitName, import("./plan-limits.ts").PlanLimitValue>>;
