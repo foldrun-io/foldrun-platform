@@ -87,6 +87,8 @@ function provider() {
   });
 }
 
+const SETTINGS_BY = "gateway-accounting-test";
+
 async function setup(gateway: { capUsd: number | null; dailyUsd: number | null }, accountDaily?: number) {
   const { migrate, ormRequired } = await import("../src/db.ts");
   await migrate();
@@ -95,7 +97,7 @@ async function setup(gateway: { capUsd: number | null; dailyUsd: number | null }
   door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
   const gw = await import("../src/model-gateway.ts");
   const usage = await import("../src/model-usage.ts");
-  const { setSupplyLeversForTest } = await import("../src/settings.ts");
+  const { setSupplyLeversForTest, loadSettings } = await import("../src/settings.ts");
   const tenant = `acct${Date.now()}${crypto.randomInt(1e6)}`;
   const keyId = `k${crypto.randomInt(1e9)}`;
   const secret = `mda_${crypto.randomBytes(12).toString("hex")}`;
@@ -104,6 +106,17 @@ async function setup(gateway: { capUsd: number | null; dailyUsd: number | null }
     h === hash ? ({ id: keyId, hash, prefix: "mda_test", label: "acct", tenant, createdAt: new Date().toISOString(), revokedAt: null, role: "viewer", workspaces: null, purpose: "gateway", gateway } as never) : null,
   );
   door.setGatewayTouchForTests(async () => {});
+  // The console's side, as rows the door reads. Since 21 Dec 2026 a wallet
+  // Claude call goes to Bedrock, and claude-x has no Bedrock target (a 503
+  // model_unavailable): these cases are about how a call is metered at the
+  // price list, so this account's wallet Claude goes on the platform's
+  // Anthropic API key (models.claude_route_orgs, 22 Dec 2026), the provider
+  // below. Since 22 Dec an organization has 24 calls open at once
+  // (gateway.org_concurrency); the key's own limits are what is under test
+  // here, so the organization's is off.
+  await ormRequired().execute(sql`DELETE FROM platform_settings WHERE key IN ('models.claude_route_orgs', 'gateway.org_concurrency')`);
+  await ormRequired().execute(sql`INSERT INTO platform_settings (key, value, updated_by) VALUES ('models.claude_route_orgs', ${JSON.stringify(`${tenant}=api`)}::jsonb, ${SETTINGS_BY}), ('gateway.org_concurrency', '0'::jsonb, ${SETTINGS_BY})`);
+  assert.equal(await loadSettings(), true);
   setSupplyLeversForTest([], accountDaily === undefined ? {} : { [tenant]: accountDaily });
   const up = await provider();
   gw.setGatewayDepsForTests({ balance: async () => 1000, key: () => "platform-key", host: () => up.host, plainHttp: () => true });
@@ -131,6 +144,8 @@ async function setup(gateway: { capUsd: number | null; dailyUsd: number | null }
     gw.setGatewayDepsForTests(null);
     door.setGatewayKeyLookupForTests(null);
     door.setGatewayTouchForTests(null);
+    await ormRequired().execute(sql`DELETE FROM platform_settings WHERE updated_by = ${SETTINGS_BY}`);
+    await loadSettings();
   };
   return { tenant, job, day, send, rows, counter, usage, close, up, base, secret };
 }
