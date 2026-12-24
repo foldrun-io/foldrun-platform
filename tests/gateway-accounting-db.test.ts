@@ -194,7 +194,7 @@ test("a reply cut short is charged what it used so far, never its hold (FOL-589)
     assert.equal(cut.status, 200);
     const fail = await t.send("in=500 out=100 fail");
     assert.equal(fail.status, 500);
-    assert.match(fail.text, /provider broke/);
+    assert.match(fail.text, /The model could not answer just now/);
     const count = await fetch(`${t.base}/v1/messages/count_tokens`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": t.secret }, body: JSON.stringify({ model: "claude-x", messages: [{ role: "user", content: "hi" }] }) });
     await count.text();
     const models = await fetch(`${t.base}/v1/models`, { headers: { "x-api-key": t.secret } });
