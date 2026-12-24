@@ -445,7 +445,7 @@ test("real Playwright: a pod server told to stop mid-call is reported dropped, n
   fs.writeFileSync(path.join(root, "AGENTS.md"), "# t\n");
   const agent = path.join(root, "agent");
   fs.mkdirSync(agent);
-  fs.writeFileSync(path.join(root, "engine.mjs"), web.extra!.find(f => f.file === "web/engine.mjs")!.content);
+  for (const name of ["engine.mjs", "refusal.mjs", "feed.mjs"]) fs.writeFileSync(path.join(root, name), web.extra!.find(f => f.file === `web/${name}`)!.content);
   fs.writeFileSync(path.join(root, "browse.mjs"), BROWSE);
   const http = await import("node:http"); // a page to open
 

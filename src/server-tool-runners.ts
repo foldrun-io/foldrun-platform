@@ -42,6 +42,7 @@ import { codeSize } from "./code-jobs.ts";
 import { runExecTool } from "./code-run.ts";
 import { flagOn } from "./flags.ts";
 import { withToolCache } from "./tool-cache.ts";
+import { refusalOf, statusRefusal, thrownRefusal, type Refusal } from "./web-refusal.mjs";
 import { withToolLimits } from "./tool-limits.ts";
 
 type Json = Record<string, unknown>;
@@ -389,7 +390,7 @@ export async function followHops(
   url: string,
   opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number; use_cache?: boolean },
   get: typeof fetchPublic = fetchPublic,
-): Promise<{ res: Response; url: string } | { error: "url_not_allowed" | "url_not_accessible" }> {
+): Promise<{ res: Response; url: string } | { error: "url_not_allowed" | "url_not_accessible"; why?: Refusal }> {
   let current = url;
   for (let hop = 0; ; hop++) {
     if (opts.allow && !opts.allow(current)) return { error: "url_not_allowed" };
@@ -399,12 +400,12 @@ export async function followHops(
     } catch (err) {
       // An internal address, a refused connection, a timeout: not reachable.
       void (err instanceof PrivateAddressError);
-      return { error: "url_not_accessible" };
+      return { error: "url_not_accessible", why: thrownRefusal(err, opts.signal) };
     }
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
     if (!loc) return { res, url: current };
     await res.body?.cancel().catch(() => {});
-    if (hop + 1 >= MAX_HOPS) return { error: "url_not_accessible" };
+    if (hop + 1 >= MAX_HOPS) return { error: "url_not_accessible", why: { reason: "unreachable" } };
     try {
       current = new URL(loc, current).toString();
     } catch {
@@ -419,7 +420,7 @@ export async function directFetch(
   url: string,
   opts: { maxChars: number; use_cache?: boolean; allow?: (url: string) => boolean; signal?: AbortSignal },
   deps: { fetchPublic?: typeof fetchPublic; now?: () => Date } = {},
-): Promise<{ page: FetchResult; via: string } | { error: FetchError }> {
+): Promise<{ page: FetchResult; via: string } | { error: FetchError; why?: Refusal }> {
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
   // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#cache-bypass
@@ -427,21 +428,32 @@ export async function directFetch(
   const got = await followHops(url, { ...(opts.use_cache === false ? { use_cache: false } : {}), ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
   if ("error" in got) return got;
   const { res, url: current } = got;
-  if (res.status === 429 || blocked(res) || !res.ok) {
-    await res.body?.cancel().catch(() => {});
-    return { error: res.status === 429 ? "too_many_requests" : "url_not_accessible" };
-  }
   const type = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  const refusal = (title: string | null, text: string, html = "") => refusalOf({ status: res.status, header: (n) => res.headers.get(n), title, text, html });
+  if (blocked(res) || !res.ok) {
+    // The page beside the status says whether it is a bot check; one that cannot be read leaves the status.
+    let said: Refusal | null = null;
+    if (type === "text/html" || type === "application/xhtml+xml") {
+      const html = await res.text().catch(() => "");
+      const page = htmlToText(html);
+      said = refusal(page.title, page.text, html);
+    } else await res.body?.cancel().catch(() => {});
+    said ??= refusal(null, "") ?? statusRefusal(res.status);
+    return { error: res.status === 429 ? "too_many_requests" : "url_not_accessible", why: said };
+  }
   let raw: string;
   try {
     raw = await res.text();
-  } catch {
-    return { error: "url_not_accessible" };
+  } catch (err) {
+    const why = thrownRefusal(err, signal);
+    return { error: "url_not_accessible", ...(why.reason === "timeout" ? { why } : {}) };
   }
   let title: string | null = null;
   let text: string;
   if (type === "text/html" || type === "application/xhtml+xml" || (type === "" && /<html[\s>]/i.test(raw.slice(0, 2000)))) {
     ({ title, text } = htmlToText(raw));
+    const why = refusal(title, text, raw);
+    if (why) return { error: "url_not_accessible", why };
   } else if (type.startsWith("text/") || type === "application/json" || type.endsWith("+json") || type === "application/xml" || type.endsWith("+xml")) {
     text = raw;
   } else {
@@ -612,7 +624,7 @@ async function reserved(
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
   const got = await followHops(input.url, { allow: opts.allow, signal, accept: "*/*", maxBytes }, deps.fetchPublic);
-  if ("error" in got) return got;
+  if ("error" in got) return { error: got.error };
   const { res, url } = got;
   if (res.status === 429 || blocked(res) || !res.ok) {
     await res.body?.cancel().catch(() => {});
@@ -699,7 +711,7 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
     // step may already have acted.
     async browse(input, ctx) {
       const got = await runBrowse({ tenant, keyId, input, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.startMs !== undefined ? { startMs: ctx.startMs } : {}) });
-      return got.ok ? { result: got.result, via: "foldrun-browser" } : { error: got.error };
+      return got.ok ? { result: got.result, via: "foldrun-browser" } : { error: got.error, ...(got.why ? { why: got.why } : {}) };
     },
     async search(q, ctx) {
       if (own) {
