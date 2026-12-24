@@ -927,6 +927,7 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
   return readFile().filter((x) => x.tenant === tenant && x.day >= fromDay && x.day <= toDay);
 }
 
+const ORG_TURN = 100;
 /** Rows no ledger line has charged yet, oldest first. Open rows count once
  *  their last sign of life (touchCall, else their start) is older than
  *  `openAfterMs` — a call that never closed (the proxy died mid-stream) is
@@ -934,7 +935,6 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
  *  alone however long it runs (FOL-592). Past `limit`, every organization's
  *  oldest ORG_TURN come before anyone's next ones: the calls one of them has
  *  waiting do not keep the others' out of the page. */
-const ORG_TURN = 100;
 export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now()): Promise<ModelUsageRow[]> {
   const cutoff = new Date(now - openAfterMs);
   if (databaseEnabled()) {
