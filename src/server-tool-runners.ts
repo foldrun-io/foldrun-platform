@@ -727,12 +727,13 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
       if (!ctx.outputProject && !ctx.inline) return {error:"invalid_tool_input",message:"Select a writable project with anthropic-workspace-id."};
       if (!ctx.payer || ctx.payer.who.tenant !== tenant) return {error:"unavailable",message:"Generate needs a payer."};
       const {generate, generateApiFile, GenerateError} = await import("./generate.ts");
+      const {GENERATE_INLINE_MAX} = await import("../../foldrun-core/src/generate-input.ts");
       try {
         // Saved nowhere: a caller that left before it was made is not charged for it.
         if (ctx.inline) return await generate(input, ctx.payer, async (bytes, name, usd) => {
           ctx.signal?.throwIfAborted();
           return {file_id:"", name, usd, bytes};
-        }, ctx.signal);
+        }, ctx.signal, GENERATE_INLINE_MAX);
         return await generateApiFile(input, ctx.payer, ctx.outputProject!, keyId, ctx.signal);
       } catch (e) {
         if (e instanceof BillingRefusal) return {error:e.status === 402 ? "payment_required" : "unavailable", message:e.message};

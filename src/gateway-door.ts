@@ -32,6 +32,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
+import { exactNumbers } from "../../foldrun-core/src/generate-input.ts";
 import { cloudPayerMark, toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
@@ -1518,6 +1519,13 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   }
 }
 
+/** Files being made or sent back here now, by organization. Each is held whole, three times over in the answer, in the
+ *  pod every model call goes through: a few at once, and none kept waiting by a caller that does not read. */
+const makingFiles = new Map<string, number>();
+const FILES_AT_ONCE = { pod: 6, organization: 3 };
+/** Under the 100 s Cloudflare lets a reply be silent, for a caller that did not ask to be kept alive. */
+const GENERATE_SILENT_MS = 85_000;
+
 /** POST /v1/generate: `{input: {format, name?, template?, markdown | spec | files}, options?: {quote?, max_usd?}}` in,
  *  one file out as base64 in the tool routes' envelope: the same engine, prices and checks as the file_generate
  *  server tool, for a caller that wants the file on its own disk (Claude Code's /slides, /design), so no project
@@ -1539,8 +1547,18 @@ async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse
   const bad = (message: string, status = 400) => fail(res, status, message, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   if (req.headers["idempotency-key"] !== undefined) return bad("this route takes no Idempotency-Key: a call whose file did not come back was not charged, so send it again");
   // Before the body is read: up to 4 MB of it, and the file is made in one place per organization.
-  const rate = await rateLimit(`gwg:${who.keyId}`, 20, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
-  if (!rate.allowed) return fail(res, 429, "this key may make 20 files a minute — wait a moment", { "retry-after": String(rate.retryAfter > 0 ? rate.retryAfter : 10) }, "too_many_requests");
+  const rate = await rateLimit(`gwg:${who.keyId}`, 40, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
+  if (!rate.allowed) return fail(res, 429, "this key may ask 40 times a minute, a price and a file each being one — wait a moment", { "retry-after": String(rate.retryAfter > 0 ? rate.retryAfter : 10) }, "too_many_requests");
+  const mine = makingFiles.get(who.tenant) ?? 0;
+  if (mine >= FILES_AT_ONCE.organization) return fail(res, 429, `${FILES_AT_ONCE.organization} files are being made for this organization now — wait a moment`, { "retry-after": "5" }, "too_many_requests");
+  if ([...makingFiles.values()].reduce((a, b) => a + b, 0) >= FILES_AT_ONCE.pod) return fail(res, 503, "many files are being made just now — wait a moment", { "retry-after": "5" }, "unavailable");
+  if (res.destroyed) return;
+  makingFiles.set(who.tenant, mine + 1);
+  res.once("close", () => {
+    const left = (makingFiles.get(who.tenant) ?? 1) - 1;
+    if (left > 0) makingFiles.set(who.tenant, left);
+    else makingFiles.delete(who.tenant);
+  });
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
@@ -1551,10 +1569,11 @@ async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse
   const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
   let body: unknown;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"), exactNumbers);
   } catch {
     body = null;
   }
+  chunks.length = 0;
   if (!object(body) || !object(body.input) || (body.options !== undefined && !object(body.options))) return bad('the body is JSON: {"input": {"format": "pptx", "name": "deck.pptx", "spec": {…}}, "options": {}}');
   const options = body.options ?? {};
   const extra = [...Object.keys(body).filter((k) => k !== "input" && k !== "options"), ...Object.keys(options).filter((k) => k !== "quote" && k !== "max_usd"), ...Object.keys(body.input).filter((k) => !["format", "name", "template", "markdown", "spec", "files"].includes(k))];
@@ -1591,12 +1610,14 @@ async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse
   }
   // The first file after a quiet time waits for the engine to start: longer than Cloudflare lets a reply be silent.
   const keep = wantsKeepAlive(req) ? jsonKeepAlive(res) : null;
+  const late = keep ? null : AbortSignal.timeout(GENERATE_SILENT_MS);
   try {
     const run = serverToolRunnersFn(who.tenant, who.keyId ?? null).generate;
     if (!run) return fail(res, 503, "making files is not offered on this platform", {}, "unavailable");
-    const got = await run(input, { inline: true, payer: { who: await toolPayerOf(who, customer) }, signal: cancel.signal });
+    const got = await run(input, { inline: true, payer: { who: await toolPayerOf(who, customer) }, signal: late ? AbortSignal.any([cancel.signal, late]) : cancel.signal });
     if (cancel.signal.aborted) return;
     if ("error" in got) {
+      if (late?.aborted) return fail(res, 503, "making files is starting up — send this again; nothing was charged", { "retry-after": "10" }, "unavailable");
       if (got.error === "payment_required") return await paymentFail(res, who.tenant, "file_generate", got.refusal ?? got, {}, true);
       const status = got.error === "invalid_tool_input" ? 422 : got.error === "too_many_requests" ? 429 : 503;
       return fail(res, status, got.message, status === 422 ? {} : { "retry-after": "10" }, got.error, undefined, undefined, { verbatim: true });

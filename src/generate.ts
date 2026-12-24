@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
 import { GENERATE_TEMPLATES, generateName } from "../../foldrun-core/src/generate-input.ts";
 import { apiFilePath, newFileId } from "../../foldrun-core/src/api-files.ts";
@@ -12,7 +13,10 @@ import { assertStorageFunded } from "./entitlement.ts";
 
 let holdJob = holdFileCall;
 let sendJob = fetch;
-export function setGenerateForTests(mock: { hold: typeof holdFileCall; send: typeof fetch } | null) {
+/** How long a job waits its turn at a busy engine. */
+let busyMs = 90000;
+export function setGenerateForTests(mock: { hold: typeof holdFileCall; send: typeof fetch; busyMs?: number } | null) {
+  busyMs = mock?.busyMs ?? 90000;
   holdJob = mock?.hold ?? holdFileCall;
   sendJob = mock?.send ?? fetch;
 }
@@ -88,6 +92,7 @@ export async function generate<T>(
   payer: GeneratePayer,
   save: (bytes: Buffer, name: string, usd: number) => Promise<T>,
   signal?: AbortSignal,
+  maxBytes = 8 * GENERATE_MAX,
 ) {
   const { format, name, body, usd } = prepareGenerate(input);
   const { tenant } = payer.who;
@@ -107,13 +112,19 @@ export async function generate<T>(
       lease = await holdToolLease(GENERATE, tenant);
       base = await waitForTool(tenant, stop, process.env, undefined, GENERATE);
     }
-    const res = await sendJob(base + "/generate", {
+    const send = () => sendJob(base + "/generate", {
       method: "POST",
       body,
       headers: { "content-type": "application/json" },
       redirect: "error",
       signal: AbortSignal.any([stop, AbortSignal.timeout(35000)]),
     });
+    let res = await send();
+    // It makes one file at a time and says 503 while it does: a deck and its PDF asked for together take turns.
+    for (const until = Date.now() + busyMs; res.status === 503 && Date.now() < until; res = await send()) {
+      await res.body?.cancel();
+      await sleep(Math.min(1000, busyMs / 4), undefined, { signal: stop });
+    }
     if (res.status === 422) throw new GenerateError(422, await refusalOf(res));
     if (!res.ok) {
       await res.body?.cancel();
@@ -129,6 +140,10 @@ export async function generate<T>(
     ) {
       await res.body?.cancel();
       throw new GenerateError(502, "Invalid Generate response.");
+    }
+    if (size > maxBytes) {
+      await res.body?.cancel();
+      throw new GenerateError(422, `The file came out at ${Math.ceil(size / 1048576)} MB; the most is ${maxBytes / 1048576} MB. Use smaller pictures.`);
     }
     const bytes = Buffer.from(await res.arrayBuffer());
     if (size !== bytes.length) throw new GenerateError(502, "Incomplete Generate response.");

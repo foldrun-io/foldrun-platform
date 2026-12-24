@@ -23,7 +23,7 @@ async function post(body: unknown, headers: Json = {}) {
 }
 
 /** The engine and the meter stood in for: what was sent, and what was charged. */
-function engine(t: TestContext, reply: () => Response, refuse?: Json) {
+function engine(t: TestContext, reply: () => Response, refuse?: Json, busyMs = 40) {
   const b = billing();
   const price = b.generatePrice;
   const url = process.env.FOLDRUN_GENERATE_URL;
@@ -31,6 +31,7 @@ function engine(t: TestContext, reply: () => Response, refuse?: Json) {
   process.env.FOLDRUN_GENERATE_URL = "http://renderer";
   const seen = { jobs: [] as Json[], charged: [] as number[], labels: [] as string[] };
   setGenerateForTests({
+    busyMs,
     hold: (async (_who: unknown, _provider: unknown, _usd: number, label: string) => {
       seen.labels.push(label);
       return refuse ?? { ok: true, holdId: "h", touch: async () => {}, settle: async (usd: number) => void seen.charged.push(usd) };
@@ -91,6 +92,41 @@ test("no credits is a 402, and the engine is not asked", async (t) => {
   assert.equal(status, 402);
   assert.match(body.error.message, /credits/);
   assert.deepEqual(seen.jobs, []);
+});
+
+test("a busy engine is waited for; a file too big to send back is refused; neither is charged twice", async (t) => {
+  let n = 0;
+  const seen = engine(t, () => (n++ < 2 ? new Response(null, { status: 503 }) : file()), undefined, 400);
+  assert.equal((await post({ input: deck })).status, 200);
+  assert.deepEqual([n, seen.charged], [3, [0.0264]]);
+  const always = engine(t, () => new Response(null, { status: 503 }), undefined, 40);
+  assert.equal((await post({ input: deck })).status, 503);
+  assert.deepEqual(always.charged, [0]);
+  const big = engine(t, () => new Response("x", { headers: { "content-length": String(13 * 1024 * 1024) } }));
+  const { status, body } = await post({ input: deck });
+  assert.equal(status, 422);
+  assert.match(body.error.message, /13 MB; the most is 12 MB/);
+  assert.deepEqual(big.charged, [0]);
+});
+
+test("three files at once for one organization, and its places come back", async (t) => {
+  let open!: () => void;
+  const gate = new Promise<void>((ok) => (open = ok));
+  engine(t, (() => gate.then(file)) as never);
+  const four = [1, 2, 3, 4].map(() => post({ input: deck }));
+  assert.equal((await Promise.race(four)).status, 429);
+  open();
+  assert.deepEqual((await Promise.all(four)).map((r) => r.status).sort(), [200, 200, 200, 429]);
+  assert.equal((await post({ input: deck })).status, 200);
+});
+
+test("a long number keeps its digits", async (t) => {
+  const b = engine(t, file);
+  let raw = "";
+  setGenerateForTests({ hold: (async () => ({ ok: true, holdId: "h", touch: async () => {}, settle: async () => {} })) as never, send: async (_u, init) => ((raw = String(init?.body)), file()) });
+  await post('{"input":{"format":"xlsx","name":"a.xlsx","spec":{"rows":[[6037991234567890123]]}},"options":{"max_usd":0.0264}}');
+  assert.match(raw, /\[\[6037991234567890123\]\]/);
+  assert.deepEqual(b.jobs, []);
 });
 
 test("a bad request is refused before anything is held", async (t) => {
