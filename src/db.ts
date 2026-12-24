@@ -44,6 +44,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Client, Pool, type ClientConfig, type PoolClient } from "pg";
+import { sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./schema.ts";
 
@@ -844,8 +845,10 @@ export async function txHolding<T>(fn: (t: Db, c: PoolClient) => Promise<T>): Pr
   const c = await p.connect().catch(own);
   let broken: Error | undefined;
   try {
+    const ms = lockWaits.getStore();
     await c.query("BEGIN").catch(own);
     try {
+      if (ms) await c.query(lockWaitSql(ms)).catch(own);
       const out = await fn(ormOn(c), c);
       await c.query("COMMIT").catch(own);
       return out;
@@ -875,8 +878,22 @@ export function ormRequired(): NodePgDatabase<typeof schema> {
 
 /** Run inside a transaction, rolling back on any throw. */
 export async function tx<T>(fn: (t: Db) => Promise<T>): Promise<T> {
-  return ormRequired().transaction((t) => fn(t));
+  const ms = lockWaits.getStore();
+  return ormRequired().transaction(async (t) => {
+    if (ms) await t.execute(sql.raw(lockWaitSql(ms)));
+    return fn(t);
+  });
 }
+
+const lockWaits = new AsyncLocalStorage<number>();
+const lockWaitSql = (ms: number) => `SET LOCAL lock_timeout = ${Math.max(1, Math.round(ms))}`;
+/** Every transaction (tx, txHolding, txLocked) `fn` opens waits at most `ms`
+ *  for a lock, advisory or a row's: past it the database refuses the statement
+ *  (55P03), the transaction rolls back and its connection returns to the pool.
+ *  For work that gives up on a wait and comes back later (the settlement); a
+ *  wait left behind without it keeps its connection for as long as the lock is
+ *  held. SET LOCAL ends with the transaction: nothing stays on the connection. */
+export const withLockWaits = <T>(ms: number, fn: () => Promise<T>): Promise<T> => lockWaits.run(ms, fn);
 
 // ---------------------------------------------------------------- migrations
 //

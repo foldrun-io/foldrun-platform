@@ -1107,10 +1107,11 @@ export async function uncountedCoveredKeys(limit = 200): Promise<{ tenant: strin
  *  when the other's mark lands while this statement waits for the row. */
 export async function markCoveredPending(tenant: string, key: string): Promise<void> {
   if (databaseEnabled()) {
-    await ormRequired()
+    // In a transaction, so its wait for the rows is bounded with the settlement's others (withLockWaits).
+    await tx((t) => t
       .update(modelUsage)
       .set({ coveredCountedAt: null })
-      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true), sql`${modelUsage.coveredCountedAt} = '1970-01-01 00:00:00+00'`, sql`NOT EXISTS (SELECT 1 FROM ledger l WHERE l.tenant = ${tenant} AND l.key = ${key})`));
+      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true), sql`${modelUsage.coveredCountedAt} = '1970-01-01 00:00:00+00'`, sql`NOT EXISTS (SELECT 1 FROM ledger l WHERE l.tenant = ${tenant} AND l.key = ${key})`)));
     return;
   }
   await fileLocked(() => {
