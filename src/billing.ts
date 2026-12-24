@@ -234,6 +234,8 @@ export interface PricingCatalogue {
   /** The operator-settings version the figures were read at. */
   version: number;
   creditUsd: number;
+  /** How long a top-up lasts, in months; absent while top-ups do not end (before one wallet is on sale). */
+  topUpMonths?: number;
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   /** Which brands' teams may buy a subscription (owner, 15 Dec 2026: only
