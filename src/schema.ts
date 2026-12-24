@@ -1429,6 +1429,9 @@ export const modelUsage = pgTable(
     // every plan admission reads (model-usage pendingCovered), kept to the
     // pending few however long an account's history grows.
     index("model_usage_pending_covered_idx").on(t.tenant).where(sql`${t.covered} = true AND ${t.coveredCountedAt} IS NULL`),
+    // Calls the balance pays, by when they were settled: an admission reads
+    // the open ones and the last hour's (extra-usage.ts openCalls).
+    index("model_usage_uncovered_idx").on(t.tenant, t.settledAt).where(sql`${t.covered} IS NOT TRUE AND (${t.settledKey} IS NULL OR ${t.settledAt} IS NOT NULL)`),
     // A gateway key's spend (job `gateway:<key id>`), in all and per day:
     // read on every call it makes (10 Nov 2026). Without it the sums scanned
     // every row the account ever wrote.

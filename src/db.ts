@@ -326,6 +326,57 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
   }
 }
 
+/**
+ * txHolding with named locks (withNamedLock's key space) taken in order and
+ * held to its commit. A caller waits for one without a pooled connection: in
+ * this process in withNamedLock's line, for another process by giving the
+ * connection back between tries. Its holders may use the pool, so a waiter
+ * that kept a connection would starve them. Not to be called while holding
+ * one of the names. 55P03 after `waitMs`.
+ */
+export async function txLocked<T>(names: string[], fn: (t: Db, c: PoolClient) => Promise<T>, waitMs = 60_000): Promise<T> {
+  const st = lockState();
+  const deadline = Date.now() + waitMs;
+  const leave: (() => void)[] = [];
+  let at = names[0] ?? "";
+  try {
+    for (const name of names) {
+      at = name;
+      const local = `n:${name}`;
+      const prev = st.chains.get(local) ?? Promise.resolve();
+      let free!: () => void;
+      const mine = new Promise<void>((r) => (free = r));
+      const tail = prev.then(() => mine);
+      st.chains.set(local, tail);
+      void tail.then(() => {
+        if (st.chains.get(local) === tail) st.chains.delete(local);
+      });
+      leave.push(free);
+      if (!(await settlesBy(prev, deadline))) throw lockTimeout(name, waitMs);
+    }
+    const held = new Error("held elsewhere");
+    for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
+      try {
+        return await txHolding(async (t, c) => {
+          for (const name of names) {
+            at = name;
+            const r = await c.query("SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok", [name]);
+            if (!r.rows[0]?.ok) throw held;
+          }
+          return fn(t, c);
+        });
+      } catch (err) {
+        if (err !== held) throw err;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) throw lockTimeout(at, waitMs);
+      await new Promise((r) => setTimeout(r, Math.min(pause, left)));
+    }
+  } finally {
+    for (const free of leave) free();
+  }
+}
+
 /** What a holder of a named lock may do with it. */
 export interface HeldLock {
   /** One statement on the connection that holds the lock: for work that must not wait for a pooled connection

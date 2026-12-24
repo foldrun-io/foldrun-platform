@@ -46,7 +46,7 @@ import { openPlain } from "../../../foldrun-core/src/safe-open.ts";
 import { getFile, isReservedPath, listStorage, openRecord, recordSize } from "../../../foldrun-core/src/storage.ts";
 import { libraryDir, LIBRARY_KINDS as SHELVES } from "../../../foldrun-core/src/library.ts";
 import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.ts";
-import { recordRunCost } from "../ledger.ts";
+import { recordRunCost, spentUsd } from "../ledger.ts";
 import { billing } from "../billing.ts";
 import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
@@ -936,7 +936,7 @@ export async function askAssistant(
     const runId = opts.chargeId ?? `assistant-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     try {
       const entry = await recordRunCost(tenant, workspace, runId, { tokenCostUsd: out.costUsd, steps: 0, computeSecs: 0 }, { flow: "ai-assistant", pricing });
-      chargedUsd = entry ? Math.max(0, -entry.usd) : 0;
+      chargedUsd = entry ? spentUsd(entry) : 0;
     } catch (err) {
       // A ledger that blinks must not turn a finished reply into an error.
       opsError("assistant.cost_not_recorded", err, { tenant, usd: out.costUsd });

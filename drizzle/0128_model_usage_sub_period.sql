@@ -1,1 +1,2 @@
-ALTER TABLE "model_usage" ADD COLUMN "sub_period" timestamp with time zone;
+ALTER TABLE "model_usage" ADD COLUMN "sub_period" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "model_usage_uncovered_idx" ON "model_usage" USING btree ("tenant","settled_at") WHERE "model_usage"."covered" IS NOT TRUE AND ("model_usage"."settled_key" IS NULL OR "model_usage"."settled_at" IS NOT NULL);
