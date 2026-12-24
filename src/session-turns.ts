@@ -23,7 +23,7 @@ import type { RunRecord } from "../../foldrun-core/src/store.ts";
 import { db } from "./db.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { projectLockName, sendSessionMessage, SessionMessagesUnavailable, WAITING_MAX, type SessionMessageRow } from "./session-messages.ts";
-import { granted, sessionOwner } from "./code-sessions.ts";
+import { granted, recipientOf, sessionOwner } from "./code-sessions.ts";
 
 /** How a platform answer begins: the same lead koder writes (foldrun-cli REPLY_LEAD), so either side tells an answer. */
 export const REPLY_LEAD = "↩ answer from ";
@@ -264,6 +264,8 @@ export async function sendFromTurn(turn: SessionTurn, to: string, text: string):
   if (to === turn.context) throw new NoGrant("that is this session's own id — a message goes to another session");
   const refusal = `this session may not write to ${to} unasked — its owner allows that with /sessions trust ${to}; the person can send it from their computer`;
   if (!(await granted(turn.tenant, turn.workspace, "out", to, turn.context))) throw new NoGrant(refusal);
+  // The grant names a session; that anyone can read it there is asked now (FOL-611): NoRecipient says why not.
+  await recipientOf(turn.tenant, turn.workspace, to);
   let noGrant = false;
   try {
     return await sendSessionMessage({

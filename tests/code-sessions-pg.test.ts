@@ -21,7 +21,7 @@ if (!url) {
   });
   after(async () => {
     const { db } = await import("../src/db.ts");
-    for (const t of ["code_sessions", "session_trust", "session_messages"]) await db()!.query(`DELETE FROM ${t} WHERE tenant=$1`, [T]);
+    for (const t of ["code_sessions", "session_trust", "session_messages", "users"]) await db()!.query(`DELETE FROM ${t} WHERE tenant=$1`, [T]);
     await db()?.end();
   });
   const cs = () => import("../src/code-sessions.ts");
@@ -67,5 +67,39 @@ if (!url) {
     assert.equal(a!.outside, true);
     assert.equal(b!.fromPlace, "local");
     assert.equal(b!.outside, false);
+  });
+
+  test("who would read a message: the owner while they may, whoever continues a known conversation, else a refusal that tells nothing of other projects (FOL-611)", async () => {
+    const { registerSession, recipientOf, listRegistered, NoRecipient } = await cs();
+    const { sendSessionMessage } = await import("../src/session-messages.ts");
+    const { db } = await import("../src/db.ts");
+    const [ana, bob] = [`ana-${T}`, `bob-${T}`];
+    for (const [i, id] of [ana, bob].entries())
+      await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, role, owner) VALUES ($1, $2, $3, 'x', 'x', $4, 'editor', $5)`, [id, `${id}@example.com`, T, new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), i === 0]);
+    const refusal = async (workspace: string, context: string, tenant = T) => {
+      const err = await recipientOf(tenant, workspace, context).then(() => null, (e) => e);
+      assert.ok(err instanceof NoRecipient, `${context} is refused`);
+      return err;
+    };
+    await registerSession({ tenant: T, workspace: "talk", context: "code-of-bob", owner: bob });
+    await registerSession({ tenant: T, workspace: "elsewhere", context: "code-hidden", owner: bob });
+    assert.deepEqual(await recipientOf(T, "talk", "code-of-bob"), { owner: bob });
+    const none = await refusal("talk", "code-never");
+    const hidden = await refusal("talk", "code-hidden");
+    assert.equal(none.status, 404);
+    assert.equal(hidden.message.replaceAll("code-hidden", "X"), none.message.replaceAll("code-never", "X"), "a session of another project answers as one that does not exist");
+    assert.equal((await refusal("talk", "code-of-bob", `${T}x`)).code, "session_unknown", "nor another organization's");
+    // An outside agent's return address: known here once it has sent, never registered.
+    await refusal("talk", "claude-desk-k3x9");
+    await sendSessionMessage({ tenant: T, workspace: "talk", context: "code-of-bob", sender: "key:k", senderName: "k", fromContext: "claude-desk-k3x9", text: "hi" });
+    assert.deepEqual(await recipientOf(T, "talk", "claude-desk-k3x9"), { owner: null });
+    // A message waiting for an id proves nothing about anyone reading it.
+    await sendSessionMessage({ tenant: T, workspace: "talk", context: "code-typo", sender: "key:k", senderName: "k", text: "lost" });
+    await refusal("talk", "code-typo");
+    // The owner lost the right to take messages here: said, not stored for nobody.
+    await db()!.query(`UPDATE users SET role='viewer' WHERE id=$1`, [bob]);
+    assert.equal((await refusal("talk", "code-of-bob")).code, "session_owner_gone");
+    await registerSession({ tenant: T, workspace: "talk", context: "code-of-ana", owner: ana });
+    assert.deepEqual((await listRegistered(T, "talk")).map((x) => [x.context, x.owner]), [["code-of-ana", ana], ["code-of-bob", bob]]);
   });
 }

@@ -5,6 +5,8 @@
 //   sessionOwner    — the owner, or null for an id with no row (a legacy id: no owner, never given one here).
 //   mayUseSession   — may this person speak as, run under, or read the inbox of this session? Only its owner. A legacy id
 //                     is not usable by a new client.
+//   recipientOf     — may a message to this id be read by anyone here, and by whom? A sender is told the truth (FOL-611).
+//   listRegistered  — the project's registered sessions, so an agent finds one without asking the person (FOL-437).
 //   grantTrust / revokeTrust / trusted — the grants, by the owner of the session that holds them.
 //   mayDeliverUnasked — design 4's rule: inbound grant, outbound grant, the message not `outside`, a receiver that enforces.
 //
@@ -12,6 +14,8 @@
 
 import crypto from "node:crypto";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
+import { records } from "../../foldrun-core/src/records.ts";
+import { listRunSummaries } from "../../foldrun-core/src/store.ts";
 import { db } from "./db.ts";
 import { projectLockName, SessionMessagesUnavailable } from "./session-messages.ts";
 
@@ -46,6 +50,57 @@ export async function sessionOwner(tenant: string, workspace: string, context: s
 /** Only the owner may use a session id as a sender, run context, inbox or thread. An id nobody registered is refused. */
 export async function mayUseSession(tenant: string, workspace: string, context: string, person: string): Promise<boolean> {
   return (await sessionOwner(tenant, workspace, context)) === person;
+}
+
+/** Refused before anything is stored: nobody here could ever read a message to this id (FOL-611). */
+export class NoRecipient extends Error {
+  status: number;
+  code: "session_unknown" | "session_owner_gone";
+  constructor(code: NoRecipient["code"], context: string) {
+    super(
+      code === "session_unknown"
+        ? `no session ${context} is known in this project — nothing was sent. If it exists, it is in another project or organization, or under another sign-in there: its own status line says which`
+        : `the person ${context} belongs to can no longer take messages in this project — nothing was sent`,
+    );
+    this.code = code;
+    this.status = code === "session_unknown" ? 404 : 409;
+  }
+}
+
+/**
+ * Who would read a message to `context` in this project: its registered owner, or null for a conversation nobody
+ * registered (whoever continues it). Known without an owner: a run of the project belongs to it, it has sent a message
+ * here (an outside agent's return address), or it has read one. Anything else throws NoRecipient, with one answer for
+ * an id that does not exist and one that lives elsewhere, so nobody learns of a session outside the project.
+ */
+export async function recipientOf(tenant: string, workspace: string, context: string): Promise<{ owner: string | null }> {
+  const key = contextKey(context);
+  const own = (await pool().query<{ owner: string; archived: boolean }>(`SELECT owner, archived FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [tenant, workspace, key])).rows[0];
+  if (own?.archived) throw new NoRecipient("session_unknown", context);
+  if (own) {
+    // Only its owner takes its messages, with the right to start runs in this project (the take route).
+    const { sharedMember } = await import("./shared-agent.ts");
+    if (!(await sharedMember(tenant, workspace, own.owner))?.editor) throw new NoRecipient("session_owner_gone", context);
+    return { owner: own.owner };
+  }
+  const seen = await pool().query(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM run_records WHERE tenant=$1 AND workspace=$2 AND (summary -> 'context' ->> 'key') = $3)
+        OR EXISTS (SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND from_context=$4)
+        OR EXISTS (SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND claimed_run IS NOT NULL)`,
+    [tenant, workspace, key, context],
+  );
+  // A project whose runs are still files has them in no row above.
+  if (seen.rows.length || (records(tenant, workspace) === null && listRunSummaries(tenant, workspace).some((r) => r.context?.key === key))) return { owner: null };
+  throw new NoRecipient("session_unknown", context);
+}
+
+/** The project's registered sessions, the most recently opened first. */
+export async function listRegistered(tenant: string, workspace: string, limit = 50): Promise<{ context: string; owner: string; lastSeenAt: string }[]> {
+  const r = await pool().query<{ context_id: string; owner: string; last_seen_at: Date }>(
+    `SELECT context_id, owner, last_seen_at FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND NOT archived ORDER BY last_seen_at DESC, context_id LIMIT $3`,
+    [tenant, workspace, Math.max(1, Math.min(200, Math.floor(limit)))],
+  );
+  return r.rows.map((x) => ({ context: x.context_id, owner: x.owner, lastSeenAt: new Date(x.last_seen_at).toISOString() }));
 }
 
 type Direction = "in" | "out";
