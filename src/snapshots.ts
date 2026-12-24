@@ -179,13 +179,16 @@ const SUPERSEDED_AFTER_MS = 60 * 60 * 1000;
 
 /**
  * Free the shared sessions' superseded code, oldest first, until `enough`
- * (FOL-646). Nothing reaches it any more: only the current revision is served,
+ * says the room is there (FOL-646). It is asked first with everything that could
+ * go counted as gone: when even that is not enough, nothing is deleted, unless
+ * `whatever` (a turn's end, stored either way, so what goes still bounds the
+ * storage). Nothing reaches it any more: only the current revision is served,
  * and a shared turn is never re-run (queue.ts rerunFrom). So it is in a shared
  * session's history, is not that project's current code nor the result of a
  * turn still being finished, and every run that keeps it is an ended shared
  * turn. Under the account's lock; archive first, record after, as the sweep.
  */
-async function freeSupersededShared(tenant: string, keep: string, now: Date, t: Db, enough: () => Promise<boolean>): Promise<number> {
+async function freeSupersededShared(tenant: string, keep: string, now: Date, t: Db, enough: (without?: ReadonlySet<string>) => Promise<boolean>, whatever: boolean): Promise<number> {
   if (await snapshotsStaging(t, tenant)) return 0;
   const { rows } = await t.execute(sql`
     SELECT s.workspace, s.sha256 FROM snapshots s
@@ -197,8 +200,10 @@ async function freeSupersededShared(tenant: string, keep: string, now: Date, t: 
        AND NOT EXISTS (SELECT 1 FROM unnest(s.run_ids) AS k(run_id) WHERE NOT EXISTS (
              SELECT 1 FROM shared_turns e WHERE e.tenant=s.tenant AND e.workspace=s.workspace AND e.run_id=k.run_id AND e.status NOT IN ('waiting','running')))
      ORDER BY s.expires_at, s.workspace, s.sha256`);
+  const superseded = rows as { workspace: string; sha256: string }[];
+  if (!superseded.length || (!whatever && !(await enough(new Set(superseded.map((g) => `${g.workspace}/${g.sha256}`)))))) return 0;
   let n = 0;
-  for (const g of rows as { workspace: string; sha256: string }[]) {
+  for (const g of superseded) {
     if (await enough()) break;
     const one = and(eq(snapshots.tenant, tenant), eq(snapshots.workspace, g.workspace), eq(snapshots.sha256, g.sha256));
     const named = await t.execute(sql`SELECT 1 FROM snapshots WHERE tenant=${tenant} AND sha256=${g.sha256} AND workspace <> ${g.workspace} LIMIT 1`);
@@ -220,8 +225,9 @@ async function freeSupersededShared(tenant: string, keep: string, now: Date, t: 
  * the account's quota, store it once by hash, record it for this workspace.
  * Throws SnapshotRefused (a 400/413 for the caller) naming why.
  *
- * Over the quota, the shared sessions' superseded code goes first. Still over,
- * an upload is refused: nothing has been run or paid for yet. `turnEnd` is the
+ * Over the quota, the shared sessions' superseded code goes, when that makes the
+ * room. When it would not, an upload is refused and nothing is deleted: nothing
+ * has been run or paid for yet. `turnEnd` is the
  * code a shared turn left, which was paid for: never refused for the quota
  * (FOL-646). It becomes its project's current code, one per project, and what
  * it replaced is freed by the next save that needs the room.
@@ -253,8 +259,9 @@ export async function saveSnapshot(
       (r) => r.workspace === workspace && r.sha256 === sha256,
     );
     if (!mine) {
-      const problem = async (): Promise<string | null> => {
-        const use = await quotaUse(tenant, await liveOf(tenant, now, t), t);
+      const problem = async (without?: ReadonlySet<string>): Promise<string | null> => {
+        const held = await liveOf(tenant, now, t);
+        const use = await quotaUse(tenant, without ? held.filter((r) => !without.has(`${r.workspace}/${r.sha256}`)) : held, t);
         if (use.loose + 1 > SNAPSHOT_QUOTA.count)
           return `this organization has ${use.loose} snapshots no run has used yet — the most is ${SNAPSHOT_QUOTA.count}; each goes ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
         if (use.bytes + bytes > SNAPSHOT_QUOTA.bytes)
@@ -262,7 +269,7 @@ export async function saveSnapshot(
         return null;
       };
       let why = await problem();
-      if (why && t && (await freeSupersededShared(tenant, sha256, now, t, async () => (await problem()) === null))) why = await problem();
+      if (why && t && (await freeSupersededShared(tenant, sha256, now, t, async (without) => (await problem(without)) === null, opts.turnEnd === true))) why = await problem();
       if (why && !opts.turnEnd) throw new SnapshotRefused(why);
       if (why) opsLog("warn", "snapshots.turn_end_over_quota", { tenant, workspace, bytes });
     }

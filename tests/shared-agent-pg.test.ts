@@ -1257,7 +1257,19 @@ if (!url) {
       assert.equal((await turn(4)).revision, 4);
       assert.deepEqual(await kept(), [id(W, "revision 2"), id(W, "revision 3"), id(W, "revision 4"), id("own", "loose"), id("own", "used")].sort(), "the oldest replaced revision went; the code of the turn that just ended, and everything else, stayed");
       await assert.rejects(snaps.getSnapshot(Q, W, tree("revision 1").sha256).then((r) => assert.ok(r)));
-      await assert.rejects(snaps.saveSnapshot(Q, "own", tree("one more").archive), snaps.SnapshotRefused, "a new upload is still refused, before anything runs");
+      // A new upload is still refused, before anything runs. Revision 3 is old enough to go, but that would not make the
+      // room (one unused folder is already the most): nothing goes for an upload that is refused all the same.
+      await db()!.query(`UPDATE snapshots SET expires_at = now() + interval '5 days' WHERE tenant=$1 AND workspace=$2 AND sha256=$3`, [Q, W, tree("revision 3").sha256]);
+      const all = await kept();
+      await assert.rejects(snaps.saveSnapshot(Q, "own", tree("one more").archive), snaps.SnapshotRefused);
+      assert.deepEqual(await kept(), all, "every record is still there");
+      for (const n of [2, 3, 4]) assert.equal((await snaps.snapshotEntries(Q, W, tree(`revision ${n}`).sha256)).length, 1, `and revision ${n}'s archive`);
+      // Were the bytes all that is short, and it enough, it goes and the upload is stored.
+      snaps.SNAPSHOT_QUOTA.count = 50;
+      snaps.SNAPSHOT_QUOTA.bytes = (await snaps.getSnapshot(Q, "own", tree("loose").sha256))!.bytes + (await snaps.getSnapshot(Q, "own", tree("used").sha256))!.bytes + (await snaps.getSnapshot(Q, W, tree("revision 2").sha256))!.bytes + tree("enough").bytes;
+      await snaps.saveSnapshot(Q, "own", tree("enough").archive);
+      assert.deepEqual(await kept(), [...all.filter((x) => x !== id(W, "revision 3")), id("own", "enough")].sort());
+      await db()!.query(`DELETE FROM snapshots WHERE tenant=$1 AND workspace='own' AND sha256=$2`, [Q, tree("enough").sha256]);
       snaps.SNAPSHOT_QUOTA.count = 2;
       snaps.SNAPSHOT_QUOTA.bytes = 1000;
       await db()!.query(`DELETE FROM snapshots WHERE tenant=$1 AND workspace=$2 AND sha256=ANY($3)`, [Q, W, [tree("revision 2").sha256, tree("revision 3").sha256]]);
