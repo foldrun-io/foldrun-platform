@@ -1082,7 +1082,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
     const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal: short ? AbortSignal.any([signal, short]) : signal, ...(keep ? {} : { startMs: BROWSE_LIMITS.quietStartMs }) });
     // A call that may have run stays unknown, never a "try again" (Codex).
     if (!answer.ok && answer.interrupted && answer.error !== "outcome_unknown" && short?.aborted && !signal.aborted) return fail(res, 504, "the browser call did not answer in time — if it had an Idempotency-Key, the same key answers it once it is done", {}, "timeout");
-    if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
+    if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, answer.why?.retry_after ? { "retry-after": String(answer.why.retry_after) } : {}, answer.error);
     // A replay was charged when it first ran.
     ok = !answer.replayed;
     reply(answer);

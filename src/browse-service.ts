@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { deleteAccountResource, ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
-import { engineProgram, hostedBrowserDefault } from "./browser-default.ts";
+import { engineProgram, hostedBrowserDefault, webProgram } from "./browser-default.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
@@ -54,8 +54,8 @@ export function galleryBrowseProgram(): string {
 /** The ConfigMap the pods mount, named by its content: a pod keeps the
  *  program it was made with while a deploy rolls a new one out. */
 export function programConfigMap(): object {
-  const data = { "service.mjs": serviceProgram(), "browse.mjs": galleryBrowseProgram(), "engine.mjs": engineProgram() };
-  const hash = crypto.createHash("sha256").update(data["service.mjs"]).update("\0").update(data["browse.mjs"]).update("\0").update(data["engine.mjs"]).digest("hex").slice(0, 10);
+  const data = { "service.mjs": serviceProgram(), "browse.mjs": galleryBrowseProgram(), "engine.mjs": engineProgram(), "refusal.mjs": webProgram("refusal.mjs") };
+  const hash = crypto.createHash("sha256").update(data["service.mjs"]).update("\0").update(data["browse.mjs"]).update("\0").update(data["engine.mjs"]).update("\0").update(data["refusal.mjs"]).digest("hex").slice(0, 10);
   return {
     apiVersion: "v1",
     kind: "ConfigMap",

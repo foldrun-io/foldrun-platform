@@ -38,6 +38,7 @@ import { browserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { checkBrowseInput, type BrowseErrorCode, type BrowseInput, type BrowseResult } from "./browse-jobs.ts";
 import { checkCodeInput, checkFileOp, CODE_LIMITS, type CodeCall, type CodeErrorCode, type CodeInput, type CodeResult } from "./code-jobs.ts";
 import { checkDocsInput, type DocsRefusal, type DocsToolError, type DocsToolInput, type DocsToolResult } from "./docs-read.ts";
+import { readRefusal, refusalFields, refusalText, type Refusal } from "./web-refusal.mjs";
 import { loadedInConversation, referencedInConversation, searchTools, TOOL_SEARCH_LIMITS } from "./tool-search.ts";
 
 type Json = Record<string, unknown>;
@@ -230,12 +231,22 @@ export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
 export function walletRefusalText(what: string): string {
   return `${what} is paid from credits, and this call cannot use them now: there are too few, or this key may not spend them. Top up under Billing, or raise the key's credit limit on the API keys page`;
 }
-/** A result block's error, as the line the model reads: its code, and for a top-up refusal the one amount-free
+/** Why a fetch or browse failed, in words, from the block's closed fields (web-refusal.mjs): the same on replay. */
+function whyText(label: string, cj: Json | undefined): string | undefined {
+  const why = label === "fetch" || label === "browse" ? readRefusal(cj) : null;
+  if (!why) return undefined;
+  const acted = cj?.error_code === "outcome_unknown" ? " The steps before it may have acted: look at the page before you repeat any." : "";
+  return refusalText(why, label === "fetch" ? "a browser tool (web_browse)" : undefined) + acted;
+}
+/** A result block's error, as the line the model reads: its code, why a page
+ *  could not be read (whyText), and for a top-up refusal the one amount-free
  *  sentence, derived from the code — never a message the block carries, which a replayed conversation may have
  *  written itself (Codex r5). Any other error: the code alone, as before. */
 function errLine(label: string, cj: Json | undefined): string {
   const code = String(cj?.error_code ?? "unavailable");
-  return code === "wallet_only_unfunded" ? `${label} error: ${code} — ${WALLET_REFUSAL_TEXT}` : `${label} error: ${code}`;
+  if (code === "wallet_only_unfunded") return `${label} error: ${code} — ${WALLET_REFUSAL_TEXT}`;
+  const why = whyText(label, cj);
+  return `${label} error: ${code}${why ? ` — ${why}` : ""}`;
 }
 export type SearchError = "too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long" | "unavailable";
 export type FetchError = "invalid_tool_input" | "url_too_long" | "url_not_allowed" | "url_not_in_prior_context" | "url_not_accessible" | "too_many_requests" | "unsupported_content_type" | "max_uses_exceeded" | "unavailable";
@@ -285,10 +296,10 @@ export interface ToolRunners {
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
    *  connection carries no byte meanwhile (browse-jobs.ts quietStartMs, POST /v1/browse without a kept-alive reply). */
-  browse?(input: BrowseInput, ctx: { signal?: AbortSignal; startMs?: number }): Promise<{ result: BrowseResult; via: string; replayed?: true } | { error: BrowseErrorCode } | WalletRefusal>;
+  browse?(input: BrowseInput, ctx: { signal?: AbortSignal; startMs?: number }): Promise<{ result: BrowseResult; via: string; replayed?: true } | { error: BrowseErrorCode; why?: Refusal } | WalletRefusal>;
   search(q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json }, ctx: { signal?: AbortSignal }): Promise<{ results: SearchResult[]; via: string } | { error: SearchError } | WalletRefusal>;
   /** `allow` is the tool's domain rule, checked on the first URL and every redirect hop. */
-  fetchPage(url: string, opts: { maxChars: number; use_cache?: boolean; allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ page: FetchResult; via: string } | { error: FetchError } | WalletRefusal>;
+  fetchPage(url: string, opts: { maxChars: number; use_cache?: boolean; allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ page: FetchResult; via: string } | { error: FetchError; why?: Refusal } | WalletRefusal>;
   /** model_debate (FOL-416): one call to a model of another provider, with
    *  no tools, given only `system` and `prompt`. Absent: refused as unavailable. */
   consult?(q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] }, ctx: { signal?: AbortSignal }): Promise<{ result: ConsultResult; via: string } | { error: ConsultError } | ConsultCreditRefusal | WalletRefusal>;
@@ -849,7 +860,8 @@ function editorViewText(view: Json): string {
 /** On both transports a server_tool_use is paired by tool_use_id with <name>_tool_result.
  *  Browse returns text/image blocks, docs and extraction return a plain-text document
  *  (source metadata in its title), and code_run uses the bash execution result.
- *  Failures carry only {type: "<name>_tool_result_error", error_code}.
+ *  Failures carry {type: "<name>_tool_result_error", error_code}; a page that could not be read adds
+ *  optional reason, http_status, retry_after and message.
  *  The same wire blocks feed the next model call and later conversation replay. */
 function textDocument(title: string, data: string) {
   return { type: "document", title, source: { type: "text", media_type: "text/plain", data } };
@@ -1727,7 +1739,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       return { block: { type: "mcp_tool_result", is_error: true, content: [{ type: "text", text }] }, text, isError: true };
     }
     const input = (rawInput ?? {}) as Json;
-    const err = async (raw: string, detail?: string, admitted?: WalletRefusal["creditError"]) => {
+    const err = async (raw: string, detail?: string, admitted?: WalletRefusal["creditError"], why?: Refusal) => {
       let code = c.kind === "exec" ? execErrorCode(raw) : raw;
       if (c.kind === "advisor") code = advisorErrorCode(raw);
       let credit = admitted;
@@ -1741,11 +1753,11 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
         }
       }
       const type = resultTypeOf(c.kind, called);
-      const message = credit?.message ?? (code === "wallet_only_unfunded" ? WALLET_REFUSAL_TEXT : detail);
-      const content: Json = { type: `${type}_error`, error_code: credit?.type ?? code };
+      const content: Json = { type: `${type}_error`, error_code: credit?.type ?? code, ...(why ? refusalFields(why) : {}) };
+      const message = credit?.message ?? (code === "wallet_only_unfunded" ? WALLET_REFUSAL_TEXT : detail ?? whyText(c.kind, content));
       if (c.kind === "tool_search") content.error_message = null;
       // Only the existing provider tools carry diagnostic messages on the wire.
-      if (message && ["search", "fetch", "exec", "advisor", "generate"].includes(c.kind)) content.message = message;
+      if (message && ["search", "fetch", "browse", "exec", "advisor", "generate"].includes(c.kind)) content.message = message;
       const block: Block = { type, content };
       return { block, text: credit ? (runners.person ? `${credit.message}\n\n${TELL_PERSON}` : credit.message) : errLine(c.kind === "exec" ? called : c.kind, content), isError: true };
     };
@@ -1837,7 +1849,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!credentialsIn(checked.input.url).every((v) => st.personText.includes(v))) return await err("url_not_allowed");
       if (!runners.browse) return await err("unavailable");
       const got = await runners.browse(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return await err(got.error, undefined, "creditError" in got ? got.creditError : undefined);
+      if ("error" in got) return await err(got.error, undefined, "creditError" in got ? got.creditError : undefined, "why" in got ? got.why : undefined);
       st.ran.browse++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1963,7 +1975,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       return { block, ...shown };
     }
     const got = await runners.fetchPage(url, { maxChars, allow, ...(c.use_cache !== undefined ? { use_cache: c.use_cache } : {}), ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-    if ("error" in got) return await err(got.error, undefined, "creditError" in got ? got.creditError : undefined);
+    if ("error" in got) return await err(got.error, undefined, "creditError" in got ? got.creditError : undefined, "why" in got ? got.why : undefined);
     st.ran.fetch++;
     st.vias.add(got.via);
     const p = got.page;

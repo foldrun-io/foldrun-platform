@@ -457,7 +457,7 @@ test("direct fetch: html to text, a challenge page is not accessible, a PDF wait
     assert.match(ok.page.text, /- one/);
     assert.doesNotMatch(ok.page.text, /x\(\)/);
   }
-  assert.deepEqual(await runnersMod.directFetch("https://a.com", { maxChars: 10 }, { fetchPublic: page("challenge", { status: 200, headers: { "cf-mitigated": "challenge" } }) }), { error: "url_not_accessible" });
+  assert.deepEqual(await runnersMod.directFetch("https://a.com", { maxChars: 10 }, { fetchPublic: page("challenge", { status: 200, headers: { "cf-mitigated": "challenge" } }) }), { error: "url_not_accessible", why: { reason: "bot_check" } });
   assert.deepEqual(await runnersMod.directFetch("https://a.com", { maxChars: 10 }, { fetchPublic: page("%PDF", { headers: { "content-type": "application/pdf" } }) }), { error: "unsupported_content_type" });
 });
 
