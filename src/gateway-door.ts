@@ -326,7 +326,7 @@ async function paymentFail(res: http.ServerResponse, tenant: string, name: strin
         error = {
           ...error,
           needs: { ...error.needs, name: "fast mode" },
-          message: `Fast mode is paid from credits, and you don't have enough. Top up at ${error.top_up_url}`,
+          message: `Fast mode is paid from ${error.wallet ? "top-up " : ""}credits, and you don't have enough. Top up at ${error.top_up_url}`,
         };
       }
       // A second model's caller can keep the original refusal without
@@ -544,6 +544,9 @@ export interface GatewayUsage {
   subscriptionCredit?: { leftUsd: number; ofUsd: number; resetsAt: string };
   /** Where this organization tops up. */
   topUpUrl?: string;
+  /** One wallet, everything in credits; absent on the old terms (OneWallet).
+   *  Only for a key that sees the account's money, as `leftUsd`. */
+  wallet?: import("./billing.ts").OneWallet;
 }
 
 /** Usage answers are kept this long per key and pod: Claude Code redraws its
@@ -626,8 +629,8 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
 /** The account's figures for the status line, kept per account this long:
  *  they read the ledger, and the line needs no fresher number. */
 const ACCOUNT_LINE_MS = 30_000;
-const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
-type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl">;
+const accountLineCache = new Map<string, { at: number; v: AccountLine | null; notice?: { id: string; text: string } }>();
+type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl" | "wallet">;
 
 /** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
 function creditsRate(): number | undefined {
@@ -648,6 +651,7 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
   if (hit && now - hit.at < ACCOUNT_LINE_MS) return hit.v;
   const b = billing();
   let v: AccountLine | null = null;
+  let notice: { id: string; text: string } | undefined;
   // The light read made for this (no ledger; Codex): the database's balance
   // sum, the live plan and its allowance.
   if (b.walletLine && b.enabled()) {
@@ -659,21 +663,32 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           .map((x) => ({ name: x.name, percent: Math.min(100, x.usedPct as number), resetsAt: x.resetsAt, ...(x.capped ? { capped: true as const } : {}) }));
         v = {
           ...(w.plan ? { plan: w.plan } : {}),
-          leftUsd: Math.max(0, w.totalUsd),
+          // One wallet: both kinds of credits are one balance.
+          leftUsd: w.wallet ? w.wallet.leftCredits / (creditsRate() ?? 100) : Math.max(0, w.totalUsd),
           ...(caps.length ? { caps } : {}),
           // Room only where billing said it (a subscriber); else nothing claimed (Codex).
           ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
-          ...(w.credit ? { subscriptionCredit: { leftUsd: w.credit.leftUsd, ofUsd: w.credit.usd, resetsAt: w.credit.endsAt } } : {}),
+          ...(w.credit && !w.wallet ? { subscriptionCredit: { leftUsd: w.credit.leftUsd, ofUsd: w.credit.usd, resetsAt: w.credit.endsAt } } : {}),
           ...(w.topUpUrl ? { topUpUrl: w.topUpUrl } : {}),
+          ...(w.wallet ? { wallet: w.wallet } : {}),
         };
+        notice = w.notice;
       }
     } catch (err) {
       opsError("gateway.usage_account_not_read", err);
     }
   }
   if (accountLineCache.size >= 10_000) accountLineCache.clear();
-  accountLineCache.set(tenant, { at: now, v });
+  accountLineCache.set(tenant, { at: now, v, ...(notice ? { notice } : {}) });
   return v;
+}
+
+/** The headers of an answer top-up pays because a limit is full: one sentence
+ *  and an id that lasts until the limit resets, so a client says it once. */
+async function topUpPaysHeaders(tenant: string): Promise<Record<string, string>> {
+  await accountLineOf(tenant, Date.now());
+  const n = accountLineCache.get(tenant)?.notice;
+  return n ? { "x-foldrun-notice": encodeURIComponent(n.text), "x-foldrun-notice-id": n.id } : {};
 }
 
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
@@ -735,12 +750,20 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     // No room in the plan, said first (a narrow status line cuts the end): a
     // stop, or the wallet carrying on with pay as you go (Codex).
     const planStop = u.room === false && !u.extraUsage;
-    if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
-    // The plan's limit (a wallet-only model may still run on top-ups) (Codex).
-    if (planStop) parts.push("plan limit reached");
-    parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    if (u.wallet) {
+      // One wallet: which limit is full, and that top-up goes on.
+      const w = u.wallet;
+      if (w.limitReached) parts.push(`${w.limitReached === "week" ? "weekly limit reached" : "this period's credits used"}${w.paidFrom === "top_up" && !u.walletOff ? " · top-ups pay" : ""}`);
+      parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+      if (w.week && w.week.ofCredits > 0 && !w.limitReached) parts.push(`weekly limit ${Math.min(100, Math.floor(((w.week.ofCredits - w.week.leftCredits) / w.week.ofCredits) * 100))}%`);
+    } else {
+      if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
+      // The plan's limit (a wallet-only model may still run on top-ups) (Codex).
+      if (planStop) parts.push("plan limit reached");
+      parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    }
     if (u.walletOff) parts.push("this key: plan only");
-    for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
+    for (const w of u.wallet ? [] : u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
     if (u.metered) {
       if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
       if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);
@@ -3068,7 +3091,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const out: Record<string, string> = {};
     if (json.speed === "fast" && h["retry-after"]) out["retry-after"] = h["retry-after"];
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
-    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from"]) if (h[k]) out[k] = h[k]!;
+    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from", "x-foldrun-notice", "x-foldrun-notice-id"]) if (h[k] && !(k.startsWith("x-foldrun-notice") && res.hasHeader("x-foldrun-notice"))) out[k] = h[k]!;
     if (opts.batch && h["retry-after"]) out["retry-after"] = h["retry-after"];
     return out;
   };
@@ -4491,7 +4514,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   const out: Record<string, string> = {};
-  if (metered?.paidFromCredits && upstream.ok) out["foldrun-paid-from"] = "credits";
+  if (metered?.paidFromCredits && upstream.ok) {
+    out["foldrun-paid-from"] = "credits";
+    // The operator's own notice stays; this one is on the next answer again.
+    if (!res.hasHeader?.("x-foldrun-notice")) Object.assign(out, await topUpPaysHeaders(who.tenant).catch(() => ({})));
+  }
   upstream.headers.forEach((v, k) => {
     if (!DROP_BACK.test(k)) out[k] = v;
   });

@@ -17,6 +17,7 @@
 // Without a database (tests, a self-host) the rows live in one file under
 // the data root, serialised in this process.
 
+import { billing } from "./billing.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -200,6 +201,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
   // An account key's wallet budget (FOL-208): only for a call the wallet
   // pays — what the plan covers never counts against it.
   const walletCap = call.jobLimits?.walletUsd !== undefined && !call.covered ? call.jobLimits.walletUsd : null;
+  const oneWallet = walletCap === 0 && ((await billing().oneWallet?.(call.tenant).catch(() => false)) ?? false);
   const keyWalletFull = (spent: number, cap: number): Reserved => ({
     ok: false,
     spentUsd: round6(spent),
@@ -207,6 +209,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     reason:
       cap > 0
         ? `this key's credit limit has no room for this call (${usdText(spent)} of ${usdText(cap)} used). Raise it on the API keys page`
+        : oneWallet ? "this key may spend only your subscription's credits, and they do not cover this call. Allow top-ups for this key on the API keys page"
         : "this key may not spend credits, and your subscription credit does not cover this call. Allow credits for this key on the API keys page",
   });
   // 0: the plan alone pays — a call it does not cover is refused whatever

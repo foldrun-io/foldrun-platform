@@ -34,6 +34,8 @@ data/
 /src/support-views.ts
 /src/top-up.ts
 /src/wallet-db.ts
+/src/wallet-facts.ts
+/src/wallet-mail.ts
 /src/wallet.ts
 /src/schema-console.ts
 /src/schema-billing.ts
@@ -101,6 +103,7 @@ data/
 /tests/one-wallet-claude.test.ts
 /tests/one-wallet-supply.test.ts
 /tests/one-wallet-draw.test.ts
+/tests/one-wallet-facts.test.ts
 /tests/one-wallet-load.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
