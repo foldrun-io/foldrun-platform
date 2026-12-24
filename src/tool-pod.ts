@@ -175,7 +175,7 @@ export const GENERATE: ToolKind = {
       name: "generate", image: env.FOLDRUN_GENERATE_IMAGE, securityContext: locked,
       ports: [{name:"http", containerPort:8091}],
       volumeMounts: [{name:"scratch", mountPath:"/tmp"}],
-      resources: {requests:{cpu:"100m",memory:"256Mi"}, limits:{cpu:"1",memory:"1Gi"}},
+      resources: {requests:{cpu:"100m",memory:"512Mi"}, limits:{cpu:"1",memory:"1Gi"}},
       readinessProbe: {httpGet:{path:"/health",port:8091},periodSeconds:3},
     }],
     volumes: [{name:"scratch",emptyDir:{sizeLimit:"128Mi"}}],
