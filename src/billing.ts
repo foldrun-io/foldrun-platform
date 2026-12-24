@@ -295,6 +295,8 @@ export interface OperatorWaive {
 /** `credits` on covered: the period's credits pay the call at this margin,
  *  and it is counted in that period. `oneWallet` on wallet: such a period had
  *  no room, so top-up pays the real price (docs/one-wallet-plan.md). */
+/** What Claude is sold on to an organization (claudeTerms). */
+export type ClaudeTerms = "credits" | "top-up" | "old";
 export type PlanCover = { kind: "covered"; credits?: { margin: number; subPeriod: string } } | { kind: "wallet"; creditUsed?: true; limit?: string; oneWallet?: true } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
 
 /** An account pod's session (search, browser) as it is charged: its life,
@@ -686,9 +688,12 @@ export interface Billing {
   /** Subscription credit for direct Claude messages (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
-  /** Do the Claude logins serve only what this team's subscription credits
-   *  pay (one wallet: owner, 24 Dec 2026)? Absent: no such rule. */
-  loginsForCreditsOnly?(tenant: string): Promise<boolean>;
+  /** What Claude is sold on to this organization now, read fresh:
+   *  "credits"  a live period sold in credits: subscription credits pay it
+   *             on the Claude logins alone, top-up elsewhere;
+   *  "top-up"   no period, one wallet on sale: top-up pays, never a login;
+   *  "old"      any other, as before. Absent: old. */
+  claudeTerms?(tenant: string): Promise<ClaudeTerms>;
   /** Does one wallet apply to this organization: a live period sold in
    *  credits, or one wallet on sale? Then the platform-wide daily amount
    *  holds none of its calls. Absent: no. */

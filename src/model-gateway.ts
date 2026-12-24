@@ -31,16 +31,16 @@
 import { StringDecoder } from "node:string_decoder";
 import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
-import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
+import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
@@ -120,8 +120,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** Subscription cover for direct Claude messages (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
-  /** billing().loginsForCreditsOnly. */
-  loginsForCreditsOnly(tenant: string): Promise<boolean>;
+  /** billing().claudeTerms. */
+  claudeTerms(tenant: string): Promise<ClaudeTerms>;
   /** Prompt tokens this key's recent covered calls left in the provider's cache (0: none, cold, or one still open). */
   warmPrompt(tenant: string, job: string, provider: string, model: string): Promise<number>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
@@ -218,7 +218,7 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
-  loginsForCreditsOnly: async (tenant) => (await billing().loginsForCreditsOnly?.(tenant)) ?? false,
+  claudeTerms: async (tenant) => (await billing().claudeTerms?.(tenant)) ?? "old",
   warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
   entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
@@ -1181,6 +1181,9 @@ export interface CallWho {
    *  cloud pays from cloud"; the subscription is the /v1/messages door).
    *  Fast Messages calls and their tools also draw on top-ups alone. */
   topUpsOnly?: true;
+  /** The logins could not take the subscription's call: hold it on top-up, at
+   *  the real price, without asking the subscription again. */
+  loginsBusy?: true;
   /** A call moved to the platform key gets no run finishing allowance. */
   noWalletGrace?: true;
 }
@@ -1253,7 +1256,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly" | "customer"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1269,6 +1272,10 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
   // them (Codex review).
+  // The cloud's Claude on the subscription's credits, as admitCall decides it.
+  const credits = ent.kind === "active" && ent.source === "subscription" && provider === "anthropic" && !who?.customer &&
+    who?.topUpsOnly === true && who.kind !== "coding" && (await deps.claudeTerms(tenant).catch(() => "old")) === "credits";
+  if (credits) return null;
   if (who?.topUpsOnly === true || walletOnlyProvider(provider)) {
     let topped: number | null;
     try {
@@ -1593,11 +1600,30 @@ async function admit(
   const unsubscribed = await subscriptionRefusal(who.tenant, inRun, ent);
   if (unsubscribed) return { refuse: unsubscribed };
   const subscribed = ent.kind === "active" && ent.source === "subscription";
+  // Who may pay for Claude, and so where it may go, is decided here: once one
+  // wallet applies, a call that does not say who pays is refused.
+  const claude = !fixed && provider === "anthropic";
+  let terms: ClaudeTerms = "old";
+  if (claude && ent.kind !== "exempt") {
+    try {
+      terms = await deps.claudeTerms(who.tenant);
+    } catch {
+      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    }
+    if (terms !== "old" && rule === "metered" && who.funding !== "direct" && who.funding !== "wallet") {
+      opsLog("error", "gateway.claude_payer_unknown", { tenant: who.tenant, kind: who.kind });
+      return { refuse: { status: 503, message: "foldrun's models: this call could not be started. Nothing was charged; try again in a moment", code: "unavailable" } };
+    }
+  }
+  // On the subscription's credits, from a computer or in the cloud alike.
+  // Fast mode, batches and an end customer's calls are top-up's.
+  const onCredits = terms === "credits" && subscribed && !fast && !who.customer && !batchMeterAttempt.getStore();
+  if (rule === "free" && onCredits) return { free: true };
   // Token counts and model lists are free even when the provider would
   // charge for a message. Keep the standing and provider checks above.
   if (rule === "free" && subscribed && who.kind === "coding" && !who.topUpsOnly && provider === "anthropic") return { free: true };
   const toolTopUp = !!fixed && toolUsesTopUps(who);
-  const cloudCall = who.topUpsOnly === true;
+  const cloudCall = who.topUpsOnly === true && !onCredits;
   const walletOnlyCall = !!fast || cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
   // Claude at the real price is top-up's alone; the rest may draw on a
   // subscription's credits too.
@@ -1619,9 +1645,9 @@ async function admit(
   // Credits always pay past subscription credit, subject to the monthly limit (owner, 16 Dec 2026).
   const walletOnly = ent.kind === "active" && ent.source === "wallet";
   const claudeMessage = subscribed && !fixed && !walletOnlyCall && provider === "anthropic" &&
-    pathname === "/v1/messages" && who.kind === "coding" && !who.customer;
+    pathname === "/v1/messages" && (who.kind === "coding" || onCredits) && !who.customer;
   const routing = !fixed && rule === "metered" && who.funding !== undefined;
-  const directClaude = claudeMessage && (routing ? who.funding === "direct" : who.credentialSource === "login-pool");
+  const directClaude = claudeMessage && (routing ? who.funding === "direct" || onCredits : who.credentialSource === "login-pool");
   const jobLimits = routing && subscribed && who.subscriptionLimits ? who.subscriptionLimits : who.jobLimits;
   const pooledClaude = directClaude && (routing || who.pooledCreditUsed === true);
   // A just-completed top-up may still be absent from standingOf's cache.
@@ -1656,25 +1682,17 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const named = readModelName(body) ?? "";
-  const offer = managed ? bedrockOffer(provider, named) : undefined;
+  const paidRoutes = claude && terms !== "old" ? paidClaudeRoutes(who.tenant) : null;
+  // Priced by Bedrock only where a call may go there.
+  const offer = managed && (!paidRoutes || paidRoutes.includes("bedrock")) ? bedrockOffer(provider, named) : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
-  const poolFirst = claudePoolFirst(who.tenant, provider);
+  // The operator's switch to the logins ends where one wallet applies.
+  const poolFirst = !paidRoutes && claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
-  const apiRoute = routing && provider === "anthropic" && (claudeRouteOrder(who.tenant)?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
-  // A login already picked (the routing before wallet inference on Bedrock)
-  // carries nothing that top-up pays on one wallet, unless the operator's
-  // switch sends the organization's Claude there.
-  let creditsLogin = false;
-  if (!routing && !fixed && !poolFirst && provider === "anthropic" && who.credentialSource === "login-pool") {
-    try {
-      creditsLogin = await deps.loginsForCreditsOnly(who.tenant);
-    } catch {
-      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
-    }
-  }
-  const missingWalletSupply = creditsLogin || (managed && !offer && !poolFirst && !apiRoute);
+  const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
+  const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
@@ -1782,6 +1800,10 @@ async function admit(
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
         if (!subscription) {
           // A wallet-only Claude version has no allowance valuation.
+          paidFromCredits = true;
+          return onExtra(PAYG_TOPUP_REASON);
+        }
+        if (onCredits && who.loginsBusy) {
           paidFromCredits = true;
           return onExtra(PAYG_TOPUP_REASON);
         }
@@ -1925,5 +1947,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute) } : {}) };
+  return { metered: true, body: read.body, call, ...(held.covered && terms === "credits" ? { credits: true as const } : {}), ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute, paidRoutes?.filter((r) => r === "api" ? apiRoute : !managed || !!offer)) } : {}) };
 }

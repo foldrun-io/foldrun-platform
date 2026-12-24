@@ -19,7 +19,7 @@ import { processState } from "../../foldrun-core/src/process-state.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, listedPrice, offeredProviders, priceProblem } from "./model-gateway.ts";
@@ -796,7 +796,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // the platform-key lever's organizations too (cloudRule false, so not
   // "managed"): its calls were served while GET /v1/models listed no Claude
   // (dev, 22 Dec 2026).
-  const poolFirst = hosted && claudePoolFirst(tenant, "anthropic");
+  // One wallet: subscription credits pay Claude in the cloud too, on the
+  // logins; top-up pays it on the paid routes alone. Unread: as before, and
+  // the door decides the call.
+  const claudeTerms = hosted && billing().enabled() ? await (billing().claudeTerms?.(tenant) ?? Promise.resolve("old" as const)).catch(() => "old" as const) : "old";
+  const paidRoutes = claudeTerms === "old" ? null : paidClaudeRoutes(tenant);
+  const poolFirst = hosted && !paidRoutes && claudePoolFirst(tenant, "anthropic");
   const apiReady = new Set(hosted ? offeredProviders().filter((p) => (managed || (poolFirst && p === "anthropic") ? supplyCredentialSet(p) : nonPoolCredentialSet(p))) : []);
   const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
   const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";
@@ -831,7 +836,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // An account the operator charges nothing is funded, as admitCall says (Codex).
   const exempt = cloudRule ? await walletOnlyFunds(tenant).then((v) => v === Number.POSITIVE_INFINITY, () => false) : false;
   const cloudReads = async (read: (t: string) => Promise<number | null>) => (!cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await read(tenant).then((v) => v, () => undefined));
-  const cloudFunds = { claude: await cloudReads(toppedUpUsd), other: await cloudReads(spendableUsd) };
+  const cloudFunds = { claude: await cloudReads(claudeTerms === "credits" ? spendableUsd : toppedUpUsd), other: await cloudReads(spendableUsd) };
   const cloudOf = (provider: string) => {
     const funds = isClaude(provider) ? cloudFunds.claude : cloudFunds.other;
     return { unfunded: cloudRule && funds !== null && short(funds), whyNot: funds === undefined ? "this organization's credits could not be read just now — try again in a moment" : "runs, agents and flows are paid from credits — top up to use it" };
@@ -859,19 +864,22 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   }
   // The platform's Anthropic API key in this organization's route order
   // (models.claude_route): what the door admits a wallet Claude call on.
-  const routeOrder = hosted && walletBedrockEnabled() && nonPoolCredentialSet("anthropic") ? claudeRouteOrder(tenant) : null;
+  const routeOrder = hosted && walletBedrockEnabled() && nonPoolCredentialSet("anthropic") ? paidRoutes ?? claudeRouteOrder(tenant) : null;
   const apiRoute = !routeOrder?.includes("api") ? undefined
     : !routeOrder.includes("pool") || routeOrder.indexOf("api") < routeOrder.indexOf("pool") ? "first" as const : "after" as const;
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
-    const offer = bedrockOffer(p.provider, p.model);
+    const offer = p.provider === "anthropic" && paidRoutes && !paidRoutes.includes("bedrock") ? undefined : bedrockOffer(p.provider, p.model);
     const has = isClaude(p.provider, p.model) ? claudeTopped : topped;
     const [unfunded, whyNot] = [short(has), whyNotOf(has)];
     const { unfunded: cloudUnfunded, whyNot: cloudWhyNot } = cloudOf(isClaude(p.provider, p.model) ? "anthropic" : p.provider);
     const supply = walletSupplyFor(tenant, p.provider, offer, () => {
       const price = listedPrice("anthropic", p.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS.anthropic, price) === null;
-    }, p.provider === "anthropic" ? apiRoute : undefined);
+    }, p.provider === "anthropic" ? apiRoute : undefined, p.provider === "anthropic" && poolFirst);
+    // A step the subscription's credits may pay goes on a login, whatever
+    // top-up could reach.
+    const onCredits = claudeTerms === "credits" && p.provider === "anthropic" && apiCovers[i] === true;
     const walletReady = !managed || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
@@ -880,7 +888,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     // lists it with the top-up reason, never as callable (independent review).
     const apiBlocked = blocked || (poolFirst && !managed && p.provider === "anthropic" && !apiCovers[i] && unfunded && walletReady);
     const operatorPaid = platformCatalogue && p.provider !== "anthropic";
-    const stepTopUps = wo || cloudRule || operatorPaid;
+    const stepTopUps = (wo || cloudRule || operatorPaid) && !onCredits;
     const stepBlocked = ((wo || operatorPaid) && unfunded) || cloudUnfunded;
     const id = `${p.provider}/${p.model}`;
     const aliases = aliasesById.get(id);
@@ -899,8 +907,8 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: walletReady && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
-      covered: stepTopUps ? false : (covers[i] ?? false),
+      available: (walletReady || (onCredits && claudePoolReady())) && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
+      covered: onCredits || (stepTopUps ? false : (covers[i] ?? false)),
       ...(stepTopUps ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER }
         : platformCatalogue && p.provider === "anthropic" ? { payer: "credits" } : {}),
       // A cloud-only refusal is said apart (cloudReason): the top-level reason

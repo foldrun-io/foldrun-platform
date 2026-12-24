@@ -231,6 +231,13 @@ export function claudeRouteOrder(tenant: string): ClaudeRoute[] | null {
   return typeof got === "string" ? null : got;
 }
 
+/** The order for Claude paid by top-up on one wallet: the operator's, without
+ *  the logins. Nothing named: Bedrock where it is on, else the API key. */
+export function paidClaudeRoutes(tenant: string): ("api" | "bedrock")[] {
+  const named = (claudeRouteOrder(tenant) ?? []).filter((r): r is "api" | "bedrock" => r === "api" || (r === "bedrock" && walletBedrockEnabled()));
+  return named.length ? named : [walletBedrockEnabled() ? "bedrock" : "api"];
+}
+
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
 export const OPEN_SETTINGS: SettingDef[] = [

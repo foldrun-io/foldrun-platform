@@ -10,6 +10,9 @@ import { checkTree } from "../../../foldrun-core/src/workspace-check.ts";
 import { lintFlow } from "../../../foldrun-core/src/flow-lint.ts";
 import { platformModelEnv } from "../../../foldrun-core/src/runner.ts";
 import { accountModelEnv, ModelKeyError } from "../../../foldrun-core/src/model-env.ts";
+import { opsLog } from "../../../foldrun-core/src/ops-log.ts";
+import { billing } from "../billing.ts";
+import { BILLING_UNREADABLE_MESSAGE } from "../entitlement.ts";
 import type { TranslatorSpec } from "../../../foldrun-core/src/translator.ts";
 
 export interface DraftIssue {
@@ -71,6 +74,22 @@ export function mergedIssues(tenant: string, workspace: string, files: { path: s
     }
   }
   return issues;
+}
+
+/** Claude on the platform's credential from here names no payer, so once one
+ *  wallet applies to the organization it is refused: only foldrun's door, which
+ *  holds each call on its payer, may send it. */
+export async function assertMeteredSupply(tenant: string, supply: "provider" | "platform" | "foldrun"): Promise<void> {
+  if (supply !== "platform" || !billing().enabled()) return;
+  let terms: string;
+  try {
+    terms = (await billing().claudeTerms?.(tenant)) ?? "old";
+  } catch {
+    throw refuse(BILLING_UNREADABLE_MESSAGE, 503);
+  }
+  if (terms === "old") return;
+  opsLog("error", "assistant.claude_payer_unknown", { tenant });
+  throw refuse("this model is not available right now", 503);
 }
 
 /**

@@ -54,7 +54,7 @@ import { listSecrets, SECRET_NAME } from "../../../foldrun-core/src/secrets.ts";
 import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { modelWordProblem } from "../../../foldrun-core/src/model-names.ts";
-import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
+import { assertMeteredSupply, draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
 
 /** Ceilings, so a reply is a bounded call whatever is typed. */
@@ -844,6 +844,7 @@ export function unreachableModelHost(env: Record<string, string | undefined>, ho
 const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, model, onText, brand = "foldrun" }) => {
   const m = draftModelEnv(tenant, workspace, model);
   const { env, supply, translator } = m;
+  await assertMeteredSupply(tenant, supply);
   // The assistant's tool loop does not run through a translator; such a
   // provider is refused here, as before FOL-16 let drafts and judges use it.
   if (translator) {

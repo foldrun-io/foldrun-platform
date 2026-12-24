@@ -3297,10 +3297,12 @@ export function leaseMeterAs(lease: Lease, customer: string | null, via: "login"
   // account pays as it always did until it moves to the waiver (S8 step 3).
   // The lever is read itself (cloudPayerMark), not only the lease: a lease
   // marks "operator" only where the model door is on.
+  // Work in the cloud, said to the meter: who pays decides where Claude goes.
+  const funding = "wallet" as const;
   const cloud = via === "login" && edition() === "hosted" ? { topUpsOnly: true as const } : via === null ? cloudPayerMark(lease.tenant) : {};
   return lease.job
-    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}), ...cloud }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}), ...cloud };
+    ? { tenant: lease.tenant, kind: lease.job.kind, funding, job: lease.job.name ?? null, ...(customer ? { customer } : {}), ...cloud }
+    : { tenant: lease.tenant, kind: "run", funding, runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}), ...cloud };
 }
 
 /** Platform tools spend credits even on a laptop or an older login lease
@@ -4015,7 +4017,17 @@ async function forwardExchange(
     // own login path (serveModelCall), counted in the plan's windows.
     // A lease from before the door (the provider's own host): served as it
     // was until such leases have drained.
-    if (via === "login" || bedrockEnabled) {
+    // Once one wallet applies, every Claude call goes by the door, which
+    // knows who pays; the platform's key is never sent from here for it.
+    let sold = false;
+    if (providerName === "anthropic" && via !== "login" && !bedrockEnabled) {
+      try {
+        sold = ((await billing().claudeTerms?.(lease.tenant)) ?? "old") !== "old";
+      } catch {
+        return refuse(503, "this organization's plan could not be read just now — try again in a moment", true);
+      }
+    }
+    if (via === "login" || bedrockEnabled || sold) {
       const placedLogin = placementProblem(provider, name, req.headers);
       if (placedLogin) return refuse(403, placedLogin);
       return forwardToDoor(req, res, lease, parsed.target, name, providerName, via, started, refuse);
@@ -4220,7 +4232,8 @@ async function forwardExchange(
     const admitted = await admitCall(
       // The run's or the job's, as at foldrun's door: the cloud on top-ups (owner, 16 Dec 2026; Codex). A job's customer
       // was never on this path's payer; kept so.
-      lease.job ? leaseMeterAs(lease, null, supplyCall.via) : leaseMeterAs(lease, lease.grant.customer ?? null, supplyCall.via),
+      // No payer is said here: a Claude call one wallet applies to is refused, never sent on this key.
+      { ...leaseMeterAs(lease, lease.job ? null : lease.grant.customer ?? null, supplyCall.via), funding: undefined },
       supplyCall.provider,
       method,
       supplyCall.pathname,
@@ -4506,17 +4519,18 @@ async function forwardToDoor(
     res.writeHead(429, { "content-type": "application/json", "retry-after": "2" });
     return void res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `this organization's runs have ${gatewayLimits().concurrency} model calls open at once already — waiting for one to finish` } }));
   }
+  const paid = new Set<string>();
   try {
     // The lease's own decision goes with the call: its provider (a model of
     // another is refused), its credential (never re-decided at the door),
     // and whether it is a test.
-    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => res.destroyed || req.aborted, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
+    await serveModelCall(req, res, who, { paidBy: (payer) => paid.add(payer), method, pathname: url.pathname, search: url.search, customer, isGone: () => res.destroyed || req.aborted, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
   } finally {
     await slot.release();
   }
   const label = via === "login" && !walletBedrockEnabled() ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
   await store()
-    .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${label})`, ms: Date.now() - started, secrets: [name] })
+    .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${[label, ...paid].join(", ")})`, ms: Date.now() - started, secrets: [name] })
     .catch(() => {});
 }
 
