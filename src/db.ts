@@ -291,7 +291,7 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
     }
     mark.off();
     st.held++;
-    const since = Date.now();
+    const since = stintSince(local);
     let unlocked = false;
     const unlock = async () => {
       if (unlocked) return;
@@ -301,9 +301,10 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
       // true leaves the lock on a session that lives on: the connection is thrown away so it goes.
       const c = st.client;
       if (!c || st.gen !== gen) return;
-      const long = Date.now() - since >= LONG_HOLD_MS;
-      const ok = await lockQuery(c, `SELECT pg_advisory_unlock(${key}) AS ok${long ? `, ${OTHERS_WAIT} AS others` : ""}`, long ? [name, local] : [name])
+      const look = Date.now() - since >= STINT_MS;
+      const ok = await lockQuery(c, `SELECT pg_advisory_unlock(${key}) AS ok${look ? `, ${OTHERS_WAIT} AS others` : ""}`, look ? [name, local] : [name])
         .then((r) => { yieldTo = r.rows[0]?.others === true; return r.rows[0]?.ok === true; }, () => false);
+      stintEnds(local, look ? Date.now() : since, yieldTo);
       if (!ok) loseLockConnection(c, new Error(`the unlock of ${name} did not succeed`));
     };
     try {
@@ -345,10 +346,28 @@ const retryIn = (waitedMs: number) => 5 + Math.random() * Math.min(95, Math.max(
 
 // Processes do not queue for a name, they ask again (retryIn): one whose callers follow one another took it again
 // before anyone else asked, and with holds of a second the others waited past their 10 s (25 Dec 2026). So one that
-// waits says so, with a shared lock beside the name on the lock connection, and a holder that had the name for long
-// looks for others as it lets go. Finding one, it leaves the name alone for longer than a waiter sleeps.
-const LONG_HOLD_MS = 20;
+// waits says so, with a shared lock beside the name on the lock connection, and a process that had the name for
+// STINT_MS, in one hold or several in a row, looks for others as it lets go. Finding one, it leaves the name alone
+// for longer than a waiter sleeps.
+const STINT_MS = 40;
 const YIELD_MS = 105;
+/** When this process's holds of a name in a row began, and when the last one ended. */
+const stints = new Map<string, { since: number; ended: number }>();
+function stintSince(local: string): number {
+  const last = stints.get(local);
+  const now = Date.now();
+  return last && now - last.ended < YIELD_MS ? last.since : now;
+}
+function stintEnds(local: string, since: number, yielded: boolean): void {
+  const now = Date.now();
+  stints.delete(local);
+  if (!yielded) stints.set(local, { since, ended: now });
+  // Oldest first: those over are forgotten.
+  for (const [k, s] of stints) {
+    if (now - s.ended < YIELD_MS) break;
+    stints.delete(k);
+  }
+}
 const WAITS = 0x666f6c64;
 const OTHERS_WAIT = `EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = ${WAITS} AND objid = (hashtext($2)::bigint & 4294967295)::oid
   AND objsubid = 2 AND pid <> pg_backend_pid() AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`;

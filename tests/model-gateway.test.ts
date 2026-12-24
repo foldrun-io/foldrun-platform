@@ -1392,7 +1392,8 @@ test("wallet calls that wait for one lock are judged on one read of the money, n
     price: () => PRICE, balance: async () => 50, key: () => "real-key-0000", host: () => "api.anthropic.com", planCover: async () => null,
     planLock: (_t, fn) => {
       if (lock === "busy") return Promise.reject(new Error("held elsewhere"));
-      const mine = tail.then(() => fn({ live }));
+      let lost = false;
+      const mine = tail.then(() => fn({ live: () => !(lost ||= !live()) }));
       tail = mine.catch(() => {});
       return mine;
     },
