@@ -43,6 +43,9 @@ test("an approval with no long prompt card takes the list's, never the short pri
   Object.assign(billing(), { modelPrice: () => ({ ...list, over: long }) });
   try {
     assert.deepEqual([per(p().input), per(p().over?.input), per(p().over?.output), p().over?.overPromptTokens], [2.2, 10, 50, 100000]);
+    // A list whose long rate is below the approval's own short one never makes a long prompt cheaper.
+    Object.assign(billing(), { modelPrice: () => ({ ...list, over: { ...long, inputPerMTok: 2.1, cacheReadPerMTok: null } }) });
+    assert.deepEqual([per(p().over?.input), per(p().over?.output), per(p().over?.cacheRead)], [2.2, 50, 0.11]);
   } finally {
     Object.assign(billing(), { modelPrice: () => list });
   }

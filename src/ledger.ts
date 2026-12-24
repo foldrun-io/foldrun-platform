@@ -65,6 +65,16 @@ export interface LedgerEntry {
      *  move only for a line that says so. A line without it was counted by
      *  the release before, or waived, and its calls are only marked. */
     planMove?: true;
+    /** One wallet: the period whose credits paid part of this line, counted
+     *  in its sums by the write that made the line. */
+    subPeriod?: string;
+    /** The legs those credits paid. The legs above are top-up's, so they
+     *  still sum to the charge; `agents` split both together. */
+    covered?: { modelUsd: number; computeUsd: number; networkUsd: number };
+    /** One wallet: written after a period that renews had ended and before its
+     *  renewal, whose period begins at that end: what of this charge that
+     *  period pays instead, once it is there. */
+    awaits?: { closes: string; usd: number };
   };
   /** Legacy grant metadata, retained for statement replay and trial extensions. */
   carriedUsd?: number;
@@ -135,7 +145,49 @@ export interface LedgerEntry {
   landedAt?: string;
 }
 
+/** The key of the line that gives top-up back what a renewed period paid of
+ *  the charges written before its renewal (split.awaits). */
+export const RENEWAL_PAID = "renewal-paid:";
+
+/** How long after its work a charge may land and still be dated by it. A
+ *  top-up that ended meanwhile is kept open as long (foldrun-admin credits.ts). */
+export const CHARGE_LATE_MS = 6 * 3_600_000;
+
+/** A charge's date: when its work ended, where the writer knows, but never
+ *  longer ago than CHARGE_LATE_MS, so a past day or month is soon settled. */
+export function workedAt(ended: string | number | null | undefined, now = Date.now()): string {
+  const at = typeof ended === "number" ? ended : Date.parse(ended ?? "");
+  return new Date(Number.isFinite(at) ? Math.min(now, Math.max(at, now - CHARGE_LATE_MS)) : now).toISOString();
+}
+
 export type LedgerBucket = "plan" | "bought";
+
+/** What a period's credits paid of a line (one wallet). */
+export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
+  const c = e.split?.covered;
+  return c ? micro(c.modelUsd + c.computeUsd + c.networkUsd) : 0;
+};
+/** What a line used: its charge, and the part a period's credits paid. */
+export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
+
+/** What a renewed period paid back of each charge written before it began: the
+ *  give-back line's amount over the charges that wait on it, in the book's
+ *  order, as it was worked out (foldrun-admin subscription-draw.ts). */
+export function renewalPaid(book: LedgerEntry[]): Map<LedgerEntry, number> {
+  const out = new Map<LedgerEntry, number>();
+  for (const line of book) {
+    if (!(line.usd > 0) || !line.key?.startsWith(RENEWAL_PAID)) continue;
+    let left = line.usd;
+    for (const e of book) {
+      if (!(left > 0)) break;
+      if (!e.split?.awaits || e.split.awaits.closes !== line.receipt?.closes) continue;
+      const got = Math.min(left, e.split.awaits.usd);
+      left = micro(left - got);
+      out.set(e, got);
+    }
+  }
+  return out;
+}
 
 /** A run's step booked on its own line before its final one (FOL-713
  *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
@@ -251,7 +303,7 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
  *  one definition of "usage" every report and the admin console count. */
 export function isUsage(e: LedgerEntry): boolean {
   const r = entryReason(e);
-  return e.usd < 0 && (r === "usage" || r === "pod");
+  return spentUsd(e) > 0 && (r === "usage" || r === "pod");
 }
 
 /** What the account burns: usage and the daily fees. Not an expiry (credit
@@ -259,12 +311,13 @@ export function isUsage(e: LedgerEntry): boolean {
  *  went back), not an operator's correction. */
 export function isBurn(e: LedgerEntry): boolean {
   const r = entryReason(e);
-  return e.usd < 0 && (r === "usage" || r === "pod" || r === "fee");
+  return spentUsd(e) > 0 && (r === "usage" || r === "pod" || r === "fee");
 }
 
 /** A line as a statement names it — from its reason, never from guessing
  *  at the note. */
 export function ledgerLabel(e: LedgerEntry): string {
+  if (e.key?.startsWith(RENEWAL_PAID)) return "Given back: the renewed plan paid";
   const r = entryReason(e);
   switch (r) {
     case "usage":
@@ -369,9 +422,9 @@ export function edition(): "self-hosted" | "hosted" {
  * the first case is a query — and a balance read from two different places
  * depending on the caller is how a ledger stops agreeing with itself.
  */
-export async function readLedger(tenant: string): Promise<LedgerEntry[]> {
-  const book = databaseEnabled() ? await readLedgerDb(tenant) : readLedgerFile(tenant);
-  return book.filter(e => !(e.receipt && e.usd === 0));
+export async function readLedger(tenant: string, since?: Date): Promise<LedgerEntry[]> {
+  const book = databaseEnabled() ? await readLedgerDb(tenant, undefined, since) : readLedgerFile(tenant);
+  return book.filter(e => !(e.receipt && e.usd === 0) && !(since && Date.parse(e.t) < since.getTime()));
 }
 
 /** The file, which stays the fallback and the thing backups already carry. */
@@ -740,6 +793,10 @@ export async function recordRunCost(
     /** FOL-595: the member who pays (the run record's payer), written on
      *  the line. Absent: unattributed. */
     payer?: string | null;
+    /** When the run finished, the line's date (workedAt). Absent: now. */
+    endedAt?: string | null;
+    /** When the run began: the period that pays for it, once its hold is gone. */
+    startedAt?: string;
   },
 ): Promise<LedgerEntry | null> {
   const m = asMeter(meter);
@@ -773,7 +830,7 @@ export async function recordRunCost(
   const netInBytes = Math.round(m.netInBytes ?? 0);
   const netOutBytes = Math.round(m.netOutBytes ?? 0);
   const entry: LedgerEntry = {
-    t: new Date().toISOString(),
+    t: workedAt(attribution?.endedAt),
     kind: "run",
     usd: -charge,
     cost: m.tokenCostUsd > 0 ? micro(m.tokenCostUsd) : 0,
@@ -798,12 +855,14 @@ export async function recordRunCost(
         })()
       : {}),
   };
-  const landed = await append(tenant, entry);
+  // The whole of it drawn as the run was admitted: on both kinds of credit.
+  const write = billing().appendCharge;
+  const landed = write ? await write(tenant, entry, { startedAt: attribution?.startedAt }) : (await append(tenant, entry)) ? entry : null;
   if (landed && !databaseEnabled()) {
     // Preserve the historical receipt even if an operator later rotates the ledger.
     writeFileWhole(path.join(accountDir(tenant), "billed", runId), runId, true);
   }
-  return landed ? entry : null;
+  return landed;
 }
 
 /**

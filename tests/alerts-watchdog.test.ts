@@ -60,3 +60,17 @@ test("a failure rate over the threshold alerts once a day; a run past run_minute
   assert.equal(tomorrow.alerted, 0, "the next day the runs are older than 24h, and the slow run was told once");
   server.close();
 });
+
+test("credits_day counts what a subscription's credits paid", async () => {
+  const { append } = await import("../src/ledger.ts");
+  const dir = workspaceDir("paid", "desk");
+  fs.mkdirSync(path.join(dir, "agents", "a"), { recursive: true });
+  let got = 0;
+  const server = http.createServer((req, res) => void (got++, req.resume(), res.end()));
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  fs.writeFileSync(path.join(dir, "AGENTS.md"), `---\nname: desk\nnotify: http://127.0.0.1:${(server.address() as { port: number }).port}/hook\nalerts:\n  credits_day: 200\n---\n`);
+  await append("paid", { t: iso(5), kind: "run", usd: 0, workspace: "desk", runId: "r1", key: "run:r1", split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, coveredUsd: 3, subPeriod: iso(60), covered: { modelUsd: 0, computeUsd: 3, networkUsd: 0 } } } as never);
+  await sweepGatesAndSlas(NOW);
+  server.close();
+  assert.equal(got, 1, "300 credits used, over 200");
+});

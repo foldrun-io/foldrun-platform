@@ -135,7 +135,54 @@ export interface PlanAllowanceBars {
 }
 
 /** The account's credits as the Usage page shows them. */
+/** One wallet, everything in credits, as GET /v1/usage's `wallet` says it
+ *  (foldrun-infra docs/one-wallet-plan.md). Whole credits, rounded down. */
+export interface OneWallet {
+  /** What can still be spent: the two parts together, never below zero. */
+  leftCredits: number;
+  /** The live period's credits; null without one. */
+  subscription: { leftCredits: number; ofCredits: number; endsAt: string } | null;
+  /** Below zero: owed. `nextEnds*`: the soonest end among them, null when none ends. */
+  topUp: { leftCredits: number; nextEndsAt: string | null; nextEndsCredits: number | null };
+  /** What this week may still use of the period's credits. */
+  week: { leftCredits: number; ofCredits: number; resetsAt: string } | null;
+  /** What Claude's list price is divided by while the subscription pays. */
+  claudeDiscount: number | null;
+  /** What the next call is paid from. */
+  paidFrom: "subscription" | "top_up" | "none";
+  /** The full limit, also while top-up pays: "period" when both are. */
+  limitReached: null | "week" | "period";
+}
+
+/** What the wallet page, the notices, the mails and the console say beside
+ *  `wallet`, worked out with it so no two of them can disagree. */
+export interface WalletFacts {
+  /** Null on a plan still on the old terms. */
+  wallet: OneWallet | null;
+  /** `up`: the next bigger plan on sale here, by name. */
+  plan: { id: string; name: string; renews: boolean; up: string | null } | null;
+  /** The plan's period is over and its renewal is being made. */
+  renewing: boolean;
+  /** The credits still missing for it, while the wallet cannot pay it; null: it can. */
+  renewalShort: number | null;
+  /** Top-ups and gifts that end, soonest first, and what never does (below
+   *  zero: owed). */
+  ends: { kind: "topup" | "gift"; credits: number; endsAt: string }[];
+  neverEndsCredits: number;
+  /** Old terms: when the renewal moves this plan to one wallet, and to what. */
+  changes: { at: string; name: string; credits: number; week: number; claudeDiscount: number } | null;
+}
+
+/** What Claude costs an organization from its subscription's credits, USD per
+ *  million tokens; a model its plan does not include is not listed. */
+export interface SubscriberPrices {
+  discount: number;
+  prices: { provider: string; model: string; inputPerMTok: number; outputPerMTok: number; over?: { inputPerMTok: number; outputPerMTok: number } }[];
+}
+
 export interface AccountCredits {
+  /** One wallet (see OneWallet); absent on the old terms. */
+  wallet?: OneWallet;
   pots: CreditPots;
   plan: (PlanTerms & { status: "active" | "past_due" | "cancelled" | null; resetsAt: string | null }) | null;
   /** When the oldest bought credit still unspent expires, if any. */
@@ -170,6 +217,12 @@ export interface SubscriptionTerms {
   fable: boolean;
   /** The size one up, for "used it up → upgrade"; null at the top. */
   upgradeTo: "starter" | "pro" | "max" | "ultra" | null;
+  /** One wallet: the credits thirty days load, the most a week may use of
+   *  them, and what Claude's list price is divided by while they pay. Only
+   *  while it is on sale. */
+  creditsPerMonth?: number;
+  creditsPerWeek?: number;
+  claudeDiscount?: number;
   /** The plan's limits (FOL-713 step 6, plan-limits.ts), each the console's
    *  figure; absent while plan limits are not switched on. */
   limits?: Partial<Record<import("./plan-limits.ts").PlanLimitName, import("./plan-limits.ts").PlanLimitValue>>;
@@ -181,6 +234,8 @@ export interface PricingCatalogue {
   /** The operator-settings version the figures were read at. */
   version: number;
   creditUsd: number;
+  /** How long a top-up lasts, in months; absent while top-ups do not end (before one wallet is on sale). */
+  topUpMonths?: number;
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   /** Which brands' teams may buy a subscription (owner, 15 Dec 2026: only
@@ -292,7 +347,15 @@ export interface OperatorWaive {
  *  the model itself is outside it (Fable on Pro, or past Max's Fable part). */
 /** `limit` on wallet: the plan's limit this call is past, with when it resets,
  *  said to the caller when the wallet cannot serve the model either. */
-export type PlanCover = { kind: "covered" } | { kind: "wallet"; creditUsed?: true; limit?: string } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
+/** `credits` on covered: the period's credits pay the call at this margin,
+ *  and it is counted in that period. `oneWallet` on wallet: such a period had
+ *  no room, so top-up pays the real price (docs/one-wallet-plan.md). */
+/** Why top-up pays a call the subscription was asked for, once by its id:
+ *  `text` to the person, `why` in a run's record. Without figures. */
+export interface PaidNotice { id: string; text: string; why: string }
+/** What Claude is sold on to an organization (claudeTerms). */
+export type ClaudeTerms = "credits" | "top-up" | "old";
+export type PlanCover = { kind: "covered"; credits?: { margin: number; subPeriod: string } } | { kind: "wallet"; creditUsed?: true; limit?: string; oneWallet?: true; notice?: PaidNotice } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
 
 /** An account pod's session (search, browser) as it is charged: its life,
  *  its bytes, and the prices stamped on it when it was made. */
@@ -546,10 +609,30 @@ export type CreditError = {
   type: "credits_empty" | "subscription_credit_used";
   message: string;
   needs: { balance: "credits" | "subscription_credit"; name?: string };
-  balances: { credits: number; subscription_credit: number | null };
-  plan_adds: { credits: number; subscription_credit: number } | null;
+  /** On one wallet: without `subscription_credit`, and to who may see the
+   *  organization's money alone. */
+  balances?: { credits: number; subscription_credit?: number | null };
+  /** Not on one wallet. */
+  plan_adds?: { credits: number; subscription_credit: number } | null;
   top_up_url: string;
+  /** One wallet: the same facts as GET /v1/usage's `wallet`, to who may see
+   *  the organization's money; to any other caller, who pays now and when a
+   *  full limit comes back. */
+  wallet?: OneWallet;
+  walletState?: WalletState;
 };
+
+/** One wallet, without figures: for a caller limited to some projects. */
+export interface WalletState {
+  paidFrom: OneWallet["paidFrom"];
+  limitReached: OneWallet["limitReached"];
+  /** When the full limit comes back; null: none is full, or the plan ends. */
+  resetsAt: string | null;
+  /** The weekly limit's next reset, full or not; null without a subscription. */
+  weekResetsAt: string | null;
+  /** Whether a bigger plan is on sale to this organization. */
+  biggerPlan: boolean;
+}
 
 /** `unsaid`: the line did not reach the person, so its day is free again. */
 export interface LowCreditsNotice { text: string; unsaid(): Promise<void> }
@@ -644,11 +727,20 @@ export interface Billing {
   boughtBalanceUsd?(tenant: string): Promise<number>;
   /** Spendable credits available to credits-only models and tools. */
   toppedUpUsd?(tenant: string): Promise<number>;
+  /** One wallet: what the subscription's credits may still pay for anything
+   *  but Claude, beside `toppedUpUsd`; 0 for any other organization. `limit`,
+   *  with nothing left: which limit is reached and when it resets. */
+  subscriptionLeft?(tenant: string): Promise<{ usd: number; limit?: string; comesBack?: boolean }>;
+  /** Write a charge that is not a Claude call, paid from the subscription's
+   *  credits first on one wallet, then top-up; `topUpOnlyUsd` of it from
+   *  top-up alone. The line as written, null when it is there already.
+   *  Absent: the ledger's own append. */
+  appendCharge?(tenant: string, entry: LedgerEntry, opts?: { topUpOnlyUsd?: number; worked?: { usd: number; from: string; to?: string }[]; startedAt?: string }): Promise<LedgerEntry | null>;
   /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
    *  the account's plan lock (model-gateway.ts admitCall). */
-  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<{ status: number; code: string; message: string } | null>;
+  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude"): Promise<{ status: number; code: string; message: string } | null>;
   /** Whether the account may store `addBytes` more now (FOL-784): once plan
    *  credit pays Claude only, storage past the plan is the top-ups', and a
    *  new upload waits while they cannot pay another day of what is stored
@@ -674,6 +766,16 @@ export interface Billing {
   /** Subscription credit for direct Claude messages (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
+  /** What Claude is sold on to this organization now, read fresh:
+   *  "credits"  a live period sold in credits: subscription credits pay it
+   *             on the Claude logins alone, top-up elsewhere;
+   *  "top-up"   no period, one wallet on sale: top-up pays, never a login;
+   *  "old"      any other, as before. Absent: old. */
+  claudeTerms?(tenant: string): Promise<ClaudeTerms>;
+  /** Does one wallet apply to this organization: a live period sold in
+   *  credits, or one wallet on sale? Then the platform-wide daily amount
+   *  holds none of its calls. Absent: no. */
+  oneWallet?(tenant: string): Promise<boolean>;
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a
    *  model the plan leaves out (Fable on Pro)? What the model catalogue
@@ -722,7 +824,16 @@ export interface Billing {
     /** The plan's subscription credit, a balance of its own beside totalUsd. */
     credit?: { usd: number; leftUsd: number; endsAt: string };
     topUpUrl?: string;
+    /** One wallet (see OneWallet); absent on the old terms. */
+    wallet?: OneWallet;
+    /** A limit is full and top-up pays: one sentence without figures, and an
+     *  id that lasts until the limit resets, so a reader says it once. */
+    notice?: { id: string; text: string };
   } | null>;
+  /** One wallet's facts, or null where it does not apply. */
+  walletFacts?(tenant: string): Promise<WalletFacts | null>;
+  /** Claude's prices from this organization's subscription credits, or null. */
+  subscriberPrices?(tenant: string): Promise<SubscriberPrices | null>;
   /** The public catalogue of plans and rates. Absent: nothing is sold. */
   catalogue?(): PricingCatalogue;
 
@@ -745,8 +856,10 @@ export interface Billing {
   planStanding(tenant: string): Promise<PlanStanding | null>;
   /** Whether the account may start new paid work now (entitlement.ts). A
    *  build without it is a self-hosted one: exempt. `fresh` skips any kept
-   *  copy — for admission, where a plan that just ended must be seen. */
-  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" | "model" }): Promise<Entitlement>;
+   *  copy — for admission, where a plan that just ended must be seen.
+   *  `renew`: a plan whose period is over and set to renew is renewed first;
+   *  never asked with a lock or a transaction held. */
+  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" | "model"; renew?: boolean }): Promise<Entitlement>;
   /** The account's extra usage in its current period, or null without a
    *  live subscription. */
   extraUsage?(tenant: string): Promise<ExtraUsage | null>;

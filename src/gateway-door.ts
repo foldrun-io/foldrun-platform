@@ -56,8 +56,9 @@ import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse
 import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
-import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
-import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
+import { billing, type ClaudeTerms, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
+import { noteMoneyScope, withMoneyScope } from "./money-scope.ts";
+import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
@@ -291,6 +292,8 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
     extra = { "retry-after": "5", ...extra };
   }
+  // A read that failed is worth a retry soon, whichever check it failed in.
+  if (status === 503 && reason === BILLING_UNREADABLE) extra = { "retry-after": String(BILLING_UNREADABLE_RETRY_AFTER), ...extra };
   if (res instanceof CaptureResponse) {
     if (extra["x-should-retry"] === "false" || reason === "not_claude_code") res.batchRetryable = false;
     else if (status === 503 && reason === "supply_busy") res.batchRetryable = true;
@@ -330,7 +333,7 @@ async function paymentFail(res: http.ServerResponse, tenant: string, name: strin
         error = {
           ...error,
           needs: { ...error.needs, name: "fast mode" },
-          message: `Fast mode is paid from credits, and you don't have enough. Top up at ${error.top_up_url}`,
+          message: `Fast mode is paid from ${error.wallet ? "top-up " : ""}credits, and you don't have enough. Top up at ${error.top_up_url}`,
         };
       }
       // A second model's caller can keep the original refusal without
@@ -449,6 +452,12 @@ export function setGatewayKeyLookupForTests(fn: Parameters<typeof setKeyLookupFo
 export interface GatewayRefusal { status: number; message: string; reason: string; tenant?: string; keyId?: string }
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
+  const got = await authenticateKeys(headers, now);
+  if ("who" in got) noteMoneyScope(got.who.wide === true || got.who.seesBalance === true);
+  return got;
+}
+
+async function authenticateKeys(headers: http.IncomingHttpHeaders, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const keys = presentedKeys(headers);
   if (!keys.length) return { status: 401, message: NO_KEY_SENT, reason: "no_key" };
   // Both headers: the first that opens the door wins; else the refusal of
@@ -548,6 +557,9 @@ export interface GatewayUsage {
   subscriptionCredit?: { leftUsd: number; ofUsd: number; resetsAt: string };
   /** Where this organization tops up. */
   topUpUrl?: string;
+  /** One wallet, everything in credits; absent on the old terms (OneWallet).
+   *  Only for a key that sees the account's money, as `leftUsd`. */
+  wallet?: import("./billing.ts").OneWallet;
 }
 
 /** Usage answers are kept this long per key and pod: Claude Code redraws its
@@ -631,7 +643,7 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
  *  they read the ledger, and the line needs no fresher number. */
 const ACCOUNT_LINE_MS = 30_000;
 const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
-type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl">;
+type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl" | "wallet">;
 
 /** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
 function creditsRate(): number | undefined {
@@ -663,12 +675,14 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           .map((x) => ({ name: x.name, percent: Math.min(100, x.usedPct as number), resetsAt: x.resetsAt, ...(x.capped ? { capped: true as const } : {}) }));
         v = {
           ...(w.plan ? { plan: w.plan } : {}),
-          leftUsd: Math.max(0, w.totalUsd),
+          // One wallet: both kinds of credits are one balance.
+          leftUsd: w.wallet ? w.wallet.leftCredits / (creditsRate() ?? 100) : Math.max(0, w.totalUsd),
           ...(caps.length ? { caps } : {}),
           // Room only where billing said it (a subscriber); else nothing claimed (Codex).
           ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
-          ...(w.credit ? { subscriptionCredit: { leftUsd: w.credit.leftUsd, ofUsd: w.credit.usd, resetsAt: w.credit.endsAt } } : {}),
+          ...(w.credit && !w.wallet ? { subscriptionCredit: { leftUsd: w.credit.leftUsd, ofUsd: w.credit.usd, resetsAt: w.credit.endsAt } } : {}),
           ...(w.topUpUrl ? { topUpUrl: w.topUpUrl } : {}),
+          ...(w.wallet ? { wallet: w.wallet } : {}),
         };
       }
     } catch (err) {
@@ -739,12 +753,20 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     // No room in the plan, said first (a narrow status line cuts the end): a
     // stop, or the wallet carrying on with pay as you go (Codex).
     const planStop = u.room === false && !u.extraUsage;
-    if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
-    // The plan's limit (a wallet-only model may still run on top-ups) (Codex).
-    if (planStop) parts.push("plan limit reached");
-    parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    if (u.wallet) {
+      // One wallet: which limit is full, and that top-up goes on.
+      const w = u.wallet;
+      if (w.limitReached) parts.push(`${w.limitReached === "week" ? "weekly limit reached" : "this period's credits used"}${w.paidFrom === "top_up" && !u.walletOff ? " · top-ups pay" : ""}`);
+      parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+      if (w.week && w.week.ofCredits > 0 && !w.limitReached) parts.push(`weekly limit ${Math.min(100, Math.floor(((w.week.ofCredits - w.week.leftCredits) / w.week.ofCredits) * 100))}%`);
+    } else {
+      if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
+      // The plan's limit (a wallet-only model may still run on top-ups) (Codex).
+      if (planStop) parts.push("plan limit reached");
+      parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    }
     if (u.walletOff) parts.push("this key: plan only");
-    for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
+    for (const w of u.wallet ? [] : u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
     if (u.metered) {
       if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
       if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);
@@ -2466,6 +2488,8 @@ export interface ModelCallOptions {
    *  list. A Claude second opinion can use the login pool, metered
    *  separately from the requesting round. */
   secondModel?: boolean;
+  /** Told who pays each call sent, for a run's trace. */
+  paidBy?: (payer: "subscription credits" | "top-up credits" | `top-up credits: ${string}`) => void;
   /** A test run's call made by the door itself (a second model): held to
    *  read-safe hosts, so never sent on a subscription login (FOL-549). */
   testRun?: boolean;
@@ -3186,7 +3210,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const out: Record<string, string> = {};
     if (json.speed === "fast" && h["retry-after"]) out["retry-after"] = h["retry-after"];
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
-    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from"]) if (h[k]) out[k] = h[k]!;
+    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from", "x-foldrun-notice", "x-foldrun-notice-id"]) if (h[k] && !(k.startsWith("x-foldrun-notice") && res.hasHeader("x-foldrun-notice"))) out[k] = h[k]!;
     if (opts.batch && h["retry-after"]) out["retry-after"] = h["retry-after"];
     return out;
   };
@@ -3382,7 +3406,22 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (walletRouting && pathname === "/v1/messages" && !usesBedrockSupply(provider) && !(opts.operatorRun && !opts.operatorMetered)) {
     return fail(res, 503, "that model is not available right now", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
   }
-  const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && walletRouting;
+  // One wallet's rules hold with wallet inference on Bedrock off as well, and
+  // a step that bills its own tokens has no payer here.
+  const unmetered = opts.operatorRun === true && !opts.operatorMetered;
+  let sold = false;
+  if (pathname === "/v1/messages" && provider === "anthropic" && (!walletRouting || unmetered) && billing().enabled()) {
+    try {
+      sold = ((await billing().claudeTerms?.(who.tenant)) ?? "old") !== "old";
+    } catch {
+      return fail(res, 503, BILLING_UNREADABLE_MESSAGE, { "retry-after": "5", [UNSENT]: "1" }, BILLING_UNREADABLE);
+    }
+    if (sold && unmetered) {
+      opsLog("error", "gateway.claude_payer_unknown", { tenant: who.tenant, key: who.keyId });
+      return fail(res, 503, "this call could not be started. Nothing was charged; try again in a moment", { [UNSENT]: "1" }, "unavailable");
+    }
+  }
+  const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && (walletRouting || sold);
   const funded = enforce && !(opts.operatorRun && !opts.operatorMetered);
   const cloudLease = billing().enabled() && opts.fromLease !== undefined && !opts.operatorRun;
   if (cloudLease || (billing().enabled() && opts.secondModel && !opts.operatorRun) || (funded && (opts.fromLease || opts.secondModel || opts.batch))) {
@@ -3512,6 +3551,23 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     meteredOnLogin = true;
     cloudOnPool = true;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
+  }
+  // A count costs nothing, but it goes where the message would: top-up never
+  // reaches a login, so its counts are the estimate.
+  if (pathname === "/v1/messages/count_tokens" && provider === "anthropic" && who.grant.credential === "login" && billing().enabled() && !opts.operatorRun) {
+    let terms: ClaudeTerms;
+    try {
+      terms = (await billing().claudeTerms?.(who.tenant)) ?? "old";
+    } catch {
+      return fail(res, 503, BILLING_UNREADABLE_MESSAGE, { [UNSENT]: "1" }, BILLING_UNREADABLE);
+    }
+    if (terms === "top-up" || (terms === "credits" && (who.requireCustomer || customer))) {
+      const refused = await accountStands(who.tenant, provider, meterPaid);
+      if (refused?.status === 402 && needsCredits(refused.code)) return paymentFail(res, who.tenant, namedModel(mapped) ?? undefined, refused);
+      if (refused) return fail(res, refused.status, refused.message, {}, refused.code, refused.detail);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-foldrun-estimate": "1" });
+      return void res.end(JSON.stringify({ input_tokens: route.estimate ?? Math.ceil((mapped?.length ?? 0) / 4) }));
+    }
   }
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
   // 2026): metered on the plan, then the wallet, with no dollar limit of
@@ -3714,7 +3770,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Bind admission to the actual upstream, including a key selected after
   // an exhausted pool. A paid key cannot reuse the pool's allowance check.
   const payerFor = (source: "paid" | "login-pool"): CallWho => ({
-    ...meterPaid, credentialSource: source,
+    ...meterPaid, funding: undefined, credentialSource: source,
     ...(source === "paid" && { pooledCreditUsed: undefined }),
     ...(source === "paid" && who.grant.credential === "login" && { noWalletGrace: true as const }),
   });
@@ -3723,6 +3779,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     ? { ...meterPaid, funding: direct ? "direct" : "wallet", ...(direct && !opts.meterAs && who.grant.credential !== "login" ? { subscriptionLimits: planKeyLimitsOf(who) } : {}) }
     : payerFor(pooled ? "login-pool" : "paid");
   let admission: FundedRoute | undefined;
+  // Held on the subscription's credits: past the logins it goes on from top-up.
+  let onCredits = false;
   // Snapshot the clean admitted body before adding the login-only identity.
   let walletClaude: ReturnType<typeof bedrockRequest> | null = null;
   const acquire = async (pool: LoginPool | null): Promise<Awaited<ReturnType<LoginPool["pick"]>> | null> => {
@@ -3780,6 +3838,51 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     return { freeAt };
   };
+  const paidOrder = (a: FundedRoute): readonly ClaudeRoute[] | null => ("routes" in a && a.routes) || claudeRouteOrder(who.tenant);
+  const openRoutes = (a: FundedRoute, order: readonly ClaudeRoute[], approved: boolean) => {
+    const bedrockOk = !!walletClaude && (!managedWallet || approved);
+    claudeOrdered = true;
+    claudeRoutes = order.filter((r) => r === "api" ? a.payer === "wallet" && a.api === true
+      : r === "pool" ? a.supply === "login-pool-then-bedrock" && !!loginPoolFn() : bedrockOk);
+    admittedBody = sendBody;
+  };
+  // The logins could not take a call the subscription's credits pay. A hold
+  // at the discount goes nowhere else: it is closed at nothing, and only then
+  // the call is held again on top-up, at the real price, for the operator's
+  // paid routes. False: no top-up, no route, or a close not known to have
+  // landed (it could settle beside the new hold), so the call waits.
+  const toTopUp = async (): Promise<boolean> => {
+    if (!onCredits || !metered || res.headersSent || res.destroyed || isGone()) return false;
+    const freed = await metered.finish(0, false).then((r) => r.landed !== false, (e) => (opsError("gateway.close_failed", e), false));
+    if (!freed) return false;
+    const again = await admitCall({ ...meterHere, loginsBusy: true }, provider, method, route.path, outBody);
+    if ("refuse" in again) {
+      opsLog("info", "gateway.subscription_waits", { tenant: who.tenant, key: who.keyId, code: again.refuse.code ?? null });
+      return false;
+    }
+    if (!("metered" in again) || again.route?.payer !== "wallet") {
+      if ("metered" in again) await again.call.finish(0, false);
+      return false;
+    }
+    onCredits = false;
+    metered = again.call;
+    admission = again.route;
+    sendBody = again.body;
+    walletClaude = null;
+    if (sendBody && bedrockReady()) {
+      const native = claudeBedrockRequest(sendBody, admission.model, again.target ? [again.target] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"), betasFor(req.headers).kept);
+      if (native !== "invalid-stream") walletClaude = native;
+    }
+    openRoutes(admission, paidOrder(admission) ?? [], !!again.target);
+    pooled = null;
+    if (!("took" in (await takeClaudeRoute()))) {
+      await metered.finish(0, false);
+      return false;
+    }
+    if (res instanceof CaptureResponse) res.meterWho = { who: meterHere, provider };
+    opsLog("warn", "gateway.subscription_to_topup", { tenant: who.tenant, key: who.keyId, to: onApi ? "api" : "bedrock" });
+    return true;
+  };
   // A run's call on the operator's credential (operatorRun) is metered here
   // like every other call through the door: the door is the one meter, so a
   // call the runtime does not report — another process in the sandbox — is
@@ -3836,6 +3939,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     sendBody = "metered" in admitted ? admitted.body : outBody;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterHere, provider };
     admission = "metered" in admitted ? admitted.route : undefined;
+    onCredits = "metered" in admitted && admitted.credits === true;
     const approvedTarget = "metered" in admitted ? admitted.target : undefined;
     if (funded && !admission) {
       await metered?.finish(0, false);
@@ -3851,17 +3955,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       walletClaude = native;
     }
-    const order = admission?.payer === "wallet" && provider === "anthropic" ? claudeRouteOrder(who.tenant) : null;
+    const order = admission?.payer === "wallet" && provider === "anthropic" ? paidOrder(admission) : null;
     if (admission && order) {
       // Each route only where this call may use it: the API key where the
       // admission allowed it, the pool for an organization on it, Bedrock
       // on an approved target (never a legacy tier on a managed install).
-      const bedrockOk = !!walletClaude && (!managedWallet || !!approvedTarget);
-      const admitted = admission;
-      claudeOrdered = true;
-      claudeRoutes = order.filter((r) => r === "api" ? admitted.payer === "wallet" && admitted.api === true
-        : r === "pool" ? admitted.supply === "login-pool-then-bedrock" && !!loginPoolFn() : bedrockOk);
-      admittedBody = sendBody;
+      openRoutes(admission, order, !!approvedTarget);
       const noRoute = !claudeRoutes.length; // before the tries, which use the list up
       const got = await takeClaudeRoute();
       if (!("took" in got)) {
@@ -3880,14 +3979,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         pooled = { pool, login: got.login, model: admission.model };
         credential = { authorization: `Bearer ${got.token}` };
         betaExtra = OAUTH_BETA;
-        if (admission.payer === "subscription" && res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterHere), provider };
+        if (direct && admission.payer === "subscription" && res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterHere), provider };
       } else if (walletClaude) {
         bedrockCall = walletClaude;
         sendBody = walletClaude.body;
       } else if (admission.payer === "wallet" && !poolOnly) {
         await metered?.finish(0, false);
         return fail(res, 503, "this model is not available right now", { "x-should-retry": "false", [UNSENT]: "1" }, "model_unavailable");
-      } else {
+      } else if (!(await toTopUp())) {
         await metered?.finish(0, false);
         const when = got && "refuse" in got ? got.refuse.freeAt : undefined;
         return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(when)), [UNSENT]: "1" }, "supply_busy");
@@ -4124,6 +4223,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const from: ClaudeRoute = onApi ? "api" : "pool";
     const got = await takeClaudeRoute();
     if (!("took" in got)) return false;
+    dressRoute();
+    opsLog(from === "api" && (status === 400 || status === 401 || status === 403) ? "error" : "warn", "gateway.claude_route_moved", { from, to: got.took, status, tenant: who.tenant, key: who.keyId });
+    quiet();
+    return true;
+  };
+  // The address and headers of the route taken.
+  const dressRoute = () => {
     if (bedrockCall) target = (bedrockCall as { url: string }).url;
     else {
       target = keyTarget;
@@ -4135,11 +4241,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (betas.length) headers["anthropic-beta"] = betas.join(",");
       else delete headers["anthropic-beta"];
     }
-    opsLog(from === "api" && (status === 400 || status === 401 || status === 403) ? "error" : "warn", "gateway.claude_route_moved", { from, to: got.took, status, tenant: who.tenant, key: who.keyId });
+  };
+  // Before any output only, as every other move between suppliers.
+  const moveToTopUp = async (): Promise<boolean> => {
+    if (abort.signal.aborted || !(await toTopUp())) return false;
+    dressRoute();
     quiet();
     return true;
   };
-  const fallBack = async (status: number) => fallBackToBedrock() || (await moveClaudeRoute(status));
+  const fallBack = async (status: number) => fallBackToBedrock() || (await moveClaudeRoute(status)) || (await moveToTopUp());
 
   const directAnthropic = provider === "anthropic" && !xlate;
   const streamMessages = directAnthropic && method === "POST" && pathname === "/v1/messages";
@@ -4383,7 +4493,19 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (admission || !poolOnly || !supplyKeyOf(provider))) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        triedPoolLogins.add(pooled.login);
         const next = await rotateLogin(pooled, caller);
+        // On the subscription's credits: another login, else top-up.
+        const other = onCredits && next && !("refuse" in next) && next.token && !triedPoolLogins.has(next.login) ? next : null;
+        if (!isGone() && !res.destroyed && (other || (onCredits && (await moveToTopUp())))) {
+          await reply.body?.cancel().catch(() => {});
+          if (other) {
+            pooled = { ...pooled, login: other.login };
+            headers.authorization = `Bearer ${other.token}`;
+          }
+          tries--;
+          continue;
+        }
         if (next && "refuse" in next && (admission || (next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
           await reply.body?.cancel().catch(() => {});
           const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
@@ -4502,6 +4624,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The login that carried it hears what came back (its limits ride on
   // every reply), without holding the reply up.
   if (onLogin) void recordProviderLogin(provider, onLogin.id, upstream);
+  if (upstream.ok && provider === "anthropic") metered?.servedBy(bedrockCall ? "bedrock" : onApi ? "api" : pooled || credential?.authorization ? "login" : "api");
+  if (!upstream.ok) { /* nothing is charged */ }
+  else if (onCredits) opts.paidBy?.("subscription credits");
+  else if (admission && "routes" in admission && admission.routes) opts.paidBy?.(metered?.paidNotice ? `top-up credits: ${metered.paidNotice.why}` : "top-up credits");
   const settlement = metered && !upstream.ok
     ? await metered.finish(upstream.status, true).catch((e) => { opsError("gateway.close_failed", e); })
     : undefined;
@@ -4524,7 +4650,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   const out: Record<string, string> = {};
-  if (metered?.paidFromCredits && upstream.ok) out["foldrun-paid-from"] = "credits";
+  if (metered?.paidFromCredits && upstream.ok) {
+    out["foldrun-paid-from"] = "credits";
+    // The operator's own notice stays; this one is on the next answer again.
+    const n = metered.paidNotice;
+    if (n && !res.hasHeader?.("x-foldrun-notice")) Object.assign(out, { "x-foldrun-notice": encodeURIComponent(n.text), "x-foldrun-notice-id": n.id });
+  }
   upstream.headers.forEach((v, k) => {
     if (!DROP_BACK.test(k)) out[k] = v;
   });
@@ -6095,7 +6226,7 @@ export async function loginAllowedFor(tenant: string): Promise<boolean> {
 export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "unreadable"> {
   if (loginAllowedFn(tenant)) return "yes";
   if (!loginPoolFn()) return "no";
-  const e = await entitlementOf(tenant, { door: "model" });
+  const e = await entitlementOf(tenant, { door: "model", renew: true });
   if (e.kind === "unreadable") {
     opsError("gateway.login_allowed_not_read", new Error(`the subscription of ${tenant} could not be read`));
     return "unreadable";
@@ -6141,7 +6272,7 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       } catch {
         /* no notice on this answer */
       }
-      handle(req, res).catch((err) => {
+      withMoneyScope(() => handle(req, res)).catch((err) => {
         // The database not answering is an outage to wait out, said as one:
         // a 503 with Retry-After, which Claude Code retries, and nothing was
         // sent to the provider (admission comes first). Anything else is ours.

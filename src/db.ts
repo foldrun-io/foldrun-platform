@@ -228,7 +228,7 @@ function caOf(file: string): string {
  * connection and then waited on it, so a burst of waiters took as many
  * connections as there were callers, past the database's budget. A session
  * holds any number of advisory locks, so one connection serves them all; the
- * lock is taken with pg_try_advisory_lock and retried with backoff, never a
+ * lock is taken with pg_try_advisory_lock and retried (retryIn), never a
  * blocking wait, so the shared connection is never stuck behind one name.
  * Callers in this process queue per name, in order, and a waiter waits only
  * on holders of its own name: no wait across names is added, so no new cycle.
@@ -274,7 +274,7 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
   try {
     if (waitMs && !(await settlesBy(prev, deadline))) return busy();
     let gen = -1;
-    for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
+    for (;;) {
       const { client, gen: g } = await lockClient();
       // Not sent at all once the caller's wait is over (it may have waited in line behind other locks' statements).
       const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name], waitMs ? { notAfter: deadline, late: () => lockTimeout(name, waitMs) } : {});
@@ -284,7 +284,7 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
       }
       const left = deadline - Date.now();
       if (left <= 0) return busy();
-      await new Promise((res) => setTimeout(res, Math.min(pause, left)));
+      await new Promise((res) => setTimeout(res, Math.min(retryIn(waitMs - left), left)));
     }
     st.held++;
     let unlocked = false;
@@ -323,6 +323,63 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
     void tail.then(() => {
       if (st.chains.get(local) === tail) st.chains.delete(local);
     });
+  }
+}
+
+/** How long a waiter leaves a lock another process holds before it asks
+ *  again. Short, or a process whose own callers follow one another keeps the
+ *  lock for itself: a backoff to 500 ms starved the others for seconds. It
+ *  grows once the lock is one held for long, and is never the same twice. */
+const retryIn = (waitedMs: number) => 5 + Math.random() * Math.min(95, Math.max(20, waitedMs / 40));
+
+/**
+ * txHolding with named locks (withNamedLock's key space) taken in order and
+ * held to its commit. A caller waits for one without a pooled connection: in
+ * this process in withNamedLock's line, for another process by giving the
+ * connection back between tries. Its holders may use the pool, so a waiter
+ * that kept a connection would starve them. Not to be called while holding
+ * one of the names. 55P03 after `waitMs`.
+ */
+export async function txLocked<T>(names: string[], fn: (t: Db, c: PoolClient) => Promise<T>, waitMs = 60_000): Promise<T> {
+  const st = lockState();
+  const deadline = Date.now() + waitMs;
+  const leave: (() => void)[] = [];
+  let at = names[0] ?? "";
+  try {
+    for (const name of names) {
+      at = name;
+      const local = `n:${name}`;
+      const prev = st.chains.get(local) ?? Promise.resolve();
+      let free!: () => void;
+      const mine = new Promise<void>((r) => (free = r));
+      const tail = prev.then(() => mine);
+      st.chains.set(local, tail);
+      void tail.then(() => {
+        if (st.chains.get(local) === tail) st.chains.delete(local);
+      });
+      leave.push(free);
+      if (!(await settlesBy(prev, deadline))) throw lockTimeout(name, waitMs);
+    }
+    const held = new Error("held elsewhere");
+    for (;;) {
+      try {
+        return await txHolding(async (t, c) => {
+          for (const name of names) {
+            at = name;
+            const r = await c.query("SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok", [name]);
+            if (!r.rows[0]?.ok) throw held;
+          }
+          return fn(t, c);
+        });
+      } catch (err) {
+        if (err !== held) throw err;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) throw lockTimeout(at, waitMs);
+      await new Promise((r) => setTimeout(r, Math.min(retryIn(waitMs - left), left)));
+    }
+  } finally {
+    for (const free of leave) free();
   }
 }
 

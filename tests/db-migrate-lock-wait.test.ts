@@ -61,4 +61,31 @@ if (!url) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // One wallet's column and index on model_usage: every model call writes there, so neither may queue calls behind it for long.
+  test("a busy model_usage: its column waits 5 seconds at most, then boot tries again; its index is a step of its own", async () => {
+    const { migrate, db } = await import("../src/db.ts");
+    const { transientReason } = await import("../src/boot.ts");
+    await migrate();
+    const names = ["0129_model_usage_sub_period", "0131_model_usage_uncovered_idx"];
+    await db()!.query("DROP INDEX model_usage_uncovered_idx");
+    await db()!.query("ALTER TABLE model_usage DROP COLUMN sub_period");
+    await db()!.query("DELETE FROM schema_migrations WHERE name = ANY($1)", [names]);
+    const reader = new pg.Client({ connectionString: url });
+    await reader.connect();
+    try {
+      await reader.query("BEGIN");
+      await reader.query("SELECT 1 FROM model_usage LIMIT 1");
+      const t0 = Date.now();
+      const err = await migrate().then(() => null, (e: unknown) => e);
+      assert.equal(transientReason(err), "lock_wait", String((err as Error)?.message));
+      assert.ok(Date.now() - t0 < 9_000, "calls behind it wait seconds, not for the reader");
+    } finally {
+      await reader.end();
+      assert.deepEqual(await migrate(), names);
+    }
+    // Made by hand first (CONCURRENTLY, on a big table), the step finds it there.
+    await db()!.query("DELETE FROM schema_migrations WHERE name = $1", [names[1]]);
+    assert.deepEqual(await migrate(), [names[1]]);
+  });
 }

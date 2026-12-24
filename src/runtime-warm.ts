@@ -29,7 +29,7 @@ import { fingerprint, systemInstallSh, type RuntimeSpec } from "../../foldrun-co
 import { RUNTIME_CACHE, classDisk, heldCores, memoryGiB, resolveResources } from "../../foldrun-core/src/run-container.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
 import { anyMemoryMi } from "../../foldrun-core/src/resources.ts";
-import { kc, namespace, netOf, podNetIO, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
+import { kc, namespace, netOf, podNetIO, endPod, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
@@ -553,24 +553,27 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap
       const late = await scheduledAt(ns, name).catch(() => null);
       if (late !== null) [ran, placed] = [true, late];
     }
-    await kc(["delete", "pod", name, "-n", ns, "--wait=false", "--ignore-not-found"]);
+    const remove = () => kc(["delete", "pod", name, "-n", ns, "--wait=false", "--ignore-not-found"]);
     // The account pays for the seconds the pod held and the bytes it moved,
     // whether the build worked or not: the capacity was used either way.
     // Keyed by the pod and its start, so it is written once.
-    let billed = !ran;
-    if (ran) {
+    if (!ran) {
+      await remove();
+      await releaseOneOffPod(tenant, "warm", name);
+    } else {
       // Seen on a node but its placement time unreadable: from when it was
       // first seen running, never from the request (it may have waited).
       const from = new Date(Math.max(placed ?? seenAt ?? Date.now(), startedAt.getTime()));
       const secs = Math.max(1, (Date.now() - from.getTime()) / 1000);
-      billed = await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...size, pricing }).then(
-        () => true,
-        (err) => (opsError("runtime_warm.bill_failed", err, { tenant }, "warn"), false),
-      );
+      const session = { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...size, pricing };
+      const failed = (err: unknown) => (opsError("runtime_warm.bill_failed", err, { tenant }, "warn"), true);
+      // Nothing sweeps a build's pod: it goes even when its session could not
+      // be written down, and is charged now or not at all.
+      if (!(await endPod(tenant, session, async () => (await remove(), true)).catch(failed))) {
+        await remove();
+        await recordAccountPodSession(tenant, session).then(() => releaseOneOffPod(tenant, "warm", name), failed);
+      }
     }
-    // Its hold goes once its line is written, or it never ran (FOL-784); a
-    // failed write keeps it for the sweep (Codex r4).
-    if (billed) await releaseOneOffPod(tenant, "warm", name);
   }
 }
 

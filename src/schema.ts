@@ -1407,12 +1407,20 @@ export const modelUsage = pgTable(
      *  unattributed (automation, a key not minted for a person, rows from
      *  before). Not `payer_reason`, which says plan or wallet. */
     payer: text("payer"),
+    /** One wallet (docs/one-wallet-plan.md): the start of the subscription
+     *  period whose credits pay for this covered call, set when it is held.
+     *  It is counted there and in the week of created_at, whenever it
+     *  closes. NULL: not paid that way. */
+    subPeriod: timestamp("sub_period", { withTimezone: true }),
     /** FOL-660: the run step's own meter id (StepRecord.meterId), from the
      *  lease the call came through: which step of the run made it, stable
      *  across its leases and retries, where `step` is only the index it had
      *  then (records spliced in later move it). NULL: not a run step's call,
      *  or a row from before. */
     meter: text("meter"),
+    /** Who served it (one wallet, slice 5): "login", "api" or "bedrock", for a
+     *  Claude call the door sent. NULL: nothing came back, or not told. */
+    route: text("route"),
     // A batch releases all its round and tool holds once its result is durable.
     batchAttempt: text("batch_attempt"),
     batchBillable: boolean("batch_billable"),
@@ -1430,6 +1438,9 @@ export const modelUsage = pgTable(
     // every plan admission reads (model-usage pendingCovered), kept to the
     // pending few however long an account's history grows.
     index("model_usage_pending_covered_idx").on(t.tenant).where(sql`${t.covered} = true AND ${t.coveredCountedAt} IS NULL`),
+    // Calls the balance pays, by when they were settled: an admission reads
+    // the open ones and the last hour's (extra-usage.ts openCalls).
+    index("model_usage_uncovered_idx").on(t.tenant, t.settledAt).where(sql`${t.covered} IS NOT TRUE AND (${t.settledKey} IS NULL OR ${t.settledAt} IS NOT NULL)`),
     // A gateway key's spend (job `gateway:<key id>`), in all and per day:
     // read on every call it makes (10 Nov 2026). Without it the sums scanned
     // every row the account ever wrote.

@@ -304,7 +304,7 @@ test("FOL-569: a step's file is charged to its run — the parser's bound held, 
       const ok = await post(base, token(lease.url), file("paid"));
       assert.equal(ok.status, 200);
       assert.deepEqual(routes, ["/probe", "/extract"]);
-      assert.deepEqual(holds[0]!.who, { tenant: "acme", kind: "run", runId: "run-paid", step: 2, payer: "u-1" });
+      assert.deepEqual(holds[0]!.who, { tenant: "acme", kind: "run", funding: "wallet", runId: "run-paid", step: 2, payer: "u-1" });
       assert.equal(holds[0]!.usd, 0.003);
       assert.deepEqual(holds[0]!.settled, [0.003]);
       assert.equal(((await ok.json()) as { charge: { usd: number } }).charge.usd, 0.003);
