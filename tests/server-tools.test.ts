@@ -3257,7 +3257,7 @@ test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept ali
     assert.equal(broke.status, 200);
     const err = JSON.parse(await broke.text()) as { type: string; error: { type: string; message: string } };
     assert.equal(err.type, "error");
-    assert.match(err.error.message, /second round was refused/);
+    assert.match(err.error.message, /The model cannot take this request as it is/, "a sentence foldrun does not know stays here (FOL-506)");
 
     // A provider answer that is not JSON still reaches the caller as an error object it can parse.
     upFails = "html";

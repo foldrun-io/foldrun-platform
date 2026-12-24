@@ -300,6 +300,11 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     if (extra["x-should-retry"] === "false" || reason === "not_claude_code") res.batchRetryable = false;
     else if (status === 503 && reason === "supply_busy") res.batchRetryable = true;
   }
+  // For a caller inside the door alone (callSecondModel): never on the wire.
+  if (!(res instanceof CaptureResponse) && extra[PROVIDER_SAID] !== undefined) {
+    const { [PROVIDER_SAID]: _said, ...rest } = extra;
+    extra = rest;
+  }
   const requestId = requestIdOf(res);
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
@@ -4862,7 +4867,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const told = publicError({ status: upstream.status, ...said, reason, claude: provider === "anthropic" });
       if (told.noRetry) out["x-should-retry"] = "false";
       delete out["content-type"];
-      res.writeHead(told.status, { ...out, "content-type": "application/json", [PROVIDER_SAID]: reason });
+      res.writeHead(told.status, { ...out, "content-type": "application/json", ...(res instanceof CaptureResponse ? { [PROVIDER_SAID]: reason } : {}) });
       res.end(JSON.stringify({ type: "error", error: { type: told.type, message: told.message }, request_id: requestIdOf(res) }));
     }
     return void (await tell());
@@ -5143,12 +5148,13 @@ async function apiAccountStopped(reply: Response): Promise<boolean> {
  *  is only when its error says so: a 403 about the request (a model or beta
  *  the plan cannot use) would otherwise set every login aside in turn, and
  *  the pool would be empty for ten minutes from one request (review, 22 Dec
- *  2026). The body is read from a copy, so a passed-through reply is intact. */
+ *  2026). "OAuth authentication is currently not allowed for this organization"
+ *  and "Request not allowed" are said of the login too. The body is read from a copy, so a passed-through reply is intact. */
 async function loginRefusedOutright(reply: Response): Promise<boolean> {
   if (reply.status === 401) return true;
   if (reply.status !== 403) return false;
   const text = await reply.clone().text().catch(() => "");
-  return /\b(revoked|disabled|suspended|banned|terminated|deactivated)\b/i.test(text);
+  return /\b(revoked|disabled|suspended|banned|terminated|deactivated)\b|OAuth authentication is currently not (?:allowed|supported)|\bRequest not allowed\b/i.test(text);
 }
 
 /** The operator's subscription logins for other providers (FOL-549). */

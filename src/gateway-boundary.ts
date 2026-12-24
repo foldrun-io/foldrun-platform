@@ -79,20 +79,48 @@ const PLAIN_REFUSAL = "The model cannot take this request as it is. Check the re
 const OUR_SIDE = "This model is not available right now. The cause is on our side, not your key or your credits.";
 const FAILED = "The model could not answer just now. Try again in a moment.";
 
-/** An id that names an account, a workspace or a request at the provider. */
-const PROVIDER_IDS = /\b(?:req|org|wrkspc|acct|user|proj)[_-][A-Za-z0-9_-]{8,}|\barn:aws[a-z-]*:\S+|\bsk-[A-Za-z0-9_-]{8,}|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+/** An id the provider made (`req_011CSH…`, `org-9fK2…`, `sk-…`, an ARN, an
+ *  account's UUID): one long run with a digit in it, so a caller's own name for
+ *  a tool or a field (`user_profile_get`, `org_chart_lookup`) stays as written. */
+const PROVIDER_IDS = /\b(?:req|org|wrkspc|acct|proj)[_-](?=[A-Za-z]*\d)[A-Za-z0-9]{16,}\b|\barn:aws[a-z-]*:\S+|\bsk-(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{16,}|(?<=\b(?:organi[sz]ation|workspace|account|project)(?: id)?\W{1,3})[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 /** A sentence about the provider's customer, who is foldrun, not the caller. */
-const ABOUT_OUR_ACCOUNT = /\b(?:your|this|the) (?:organi[sz]ation|workspace|account|project|subscription|credits?|billing|api key)\b|credit balance|usage limits?|\bbilling\b|\boauth token\b|\bprojects?[/ ]\d{5,}|\b(?:console|platform)\.(?:anthropic|claude|openai)\.com|\bcontact (?:sales|support|anthropic|openai)\b/i;
-/** "tools.3.custom.name: …": the words after a field path quote the request. */
-const FIELD_PATH = /^[a-z_]+(?:\.[A-Za-z0-9_]+)*\s*:/;
+const ABOUT_OUR_ACCOUNT = /\b(?:your|this|the) (?:organi[sz]ation|workspace|account|project|subscription|plan|credits?|billing|api key)\b|usage limits?|\bbilling\b|\boauth\b|\bprojects?[/ ]\d{5,}|\b(?:console|platform)\.(?:anthropic|claude|openai)\.com|\bcontact (?:sales|support|anthropic|openai)\b/i;
+/** The same, in words no message about a request has, even under a field path. */
+const ABOUT_OUR_SUPPLY = /\bextra usage\b|\busage credits?\b|\bplan limits?\b|credit balance|third-party apps|chatgpt|\bcodex\b|claude\.ai\b|help\.openai\.com/i;
+/** "tools.3.custom.name: …": a field of a model request, then what is wrong
+ *  with it. The words after it quote the request. */
+const FIELD_PATH = /^`?(?:messages|system|tools|tool_choice|thinking|max_tokens|max_completion_tokens|max_output_tokens|model|temperature|top_p|top_k|stop_sequences|stream|metadata|service_tier|speed|output_config|output_format|response_format|context_management|container|mcp_servers|cache_control|betas|fallbacks?|safeguards|resumption|fallback_credit_token|reasoning|input|instructions|contents|generation_config|defer_loading)\b[^\s:]*\s*:/i;
+/** Anthropic's, OpenAI's and Gemini's sentences about a request that name no
+ *  field path, beside those upstreamReason has a word for. A new one is added
+ *  here; until then the caller reads PLAIN_REFUSAL, and the log says `other`. */
+const KNOWN_REQUEST_WORDS = new RegExp([
+  "^request_too_large\\b", "^request too large", "too many total text bytes", "(?:request|message) size \\(\\d+ bytes\\) exceeds", "string too long\\. expected a string", "too much media",
+  "input is too long", "\\broles must alternate\\b", "unexpected role", "at least one message is required", "must have non-empty content", "content blocks must be non-empty", "system content must contain", "cannot end with trailing whitespace", "(?:conversation|messages?) must end with a user message", "assistant message prefill",
+  "tool names must be unique", "\\binput_schema\\b", "json schema", "\\bdefer_loading\\b", "not available for \\S+ tool", "`fallbacks?`", "server-side fallback", "is not a valid fallback target", "no default fallback configuration", "\\bredacted_thinking\\b", "signature in thinking", "advisor[_ ]tool", "names a declared", "not created in this conversation", "bound to a different conversation", "\\binvalid model name\\b", "\\bmodel\\b.{0,60}\\bnot supported\\b|\\bnot supported on this model\\b",
+  "requires a model that supports", "\\beffort\\b.{0,60}\\b(?:supported|supports?|invalid)\\b", "output blocked by content filtering", "field required", "invalid json payload", "could not parse the json body", "request contains an invalid argument",
+  "^(?:invalid|missing|unknown|unsupported)(?: required)? (?:value|parameter|type|schema|argument)\\b", "^invalid (?:'|`)?(?:messages|tools|input|schema|max_\\w*tokens)\\b", "^unsupported (?:parameter|value)", "expected (?:a |an )?maxlength",
+].join("|"), "i");
+
+/** Claude's two answers to a prompt over the standard context size that need
+ *  words of their own: Claude Code finds them by these words and compacts the
+ *  conversation. The provider's sentence goes on about its own subscription. */
+function longContextWords(message: string): string | null {
+  if (/(?:Extra usage is|Usage credits are) required for long context/i.test(message)) return "Extra usage is required for long context requests: this one is over the model's standard context size. Shorten the conversation (/compact in Claude Code) and send it again.";
+  if (/long context beta/i.test(message)) return "The long context beta is not available here: this request is over the model's standard context size. Shorten the conversation (/compact in Claude Code) and send it again.";
+  return null;
+}
 
 /** The provider's words about the caller's request, with nothing in them
- *  about foldrun's account; a plain sentence where that is what they say. */
-function requestWords(message: string | null): string {
+ *  about foldrun's account. Only words known to be about a request pass; any
+ *  other is a plain sentence, for a provider also answers a 400 about its own
+ *  customer (a subscription's extra usage, an app it does not like). */
+function requestWords(message: string | null, reason: string): string {
   if (!message?.trim()) return PLAIN_REFUSAL;
   // Claude Code reads these words to turn fast mode off.
   if (/fast mode is not enabled/i.test(message)) return "Fast mode is not enabled for this model.";
-  if (!FIELD_PATH.test(message) && ABOUT_OUR_ACCOUNT.test(message)) return PLAIN_REFUSAL;
+  if (ABOUT_OUR_SUPPLY.test(message)) return PLAIN_REFUSAL;
+  const field = FIELD_PATH.test(message);
+  if (!field && (ABOUT_OUR_ACCOUNT.test(message) || !(ABOUT_THE_REQUEST.has(reason) || KNOWN_REQUEST_WORDS.test(message)))) return PLAIN_REFUSAL;
   return message.replace(PROVIDER_IDS, "[id]");
 }
 
@@ -110,16 +138,22 @@ export interface PublicError {
  *  account: a 401 or a 402 would read as the caller's key or money. */
 export function publicError(o: { status: number; type: string | null; message: string | null; reason: string; claude: boolean }): PublicError {
   const { status, reason } = o;
-  // A 403 about what was asked for (a model or a feature this route does not
-  // have) is an answer to the request; one about the credential is ours.
-  if (status === 403 && !/\b(?:revoked|disabled|suspended|banned|terminated|deactivated|credentials?|token|api key)\b/i.test(o.message ?? "")) return { status, type: "permission_error", message: requestWords(o.message) };
+  const long = longContextWords(o.message ?? "");
+  if (long) return { status, type: status === 429 ? "rate_limit_error" : "invalid_request_error", message: long, noRetry: true };
+  // A 403 that names what was asked for (a model, a beta, a feature this route
+  // does not have) is an answer to the request. Any other is about foldrun's
+  // login or address: "Request not allowed", a web page, no words at all.
+  if (status === 403 && /\b(?:models?|betas?|features?)\b/i.test(o.message ?? "") && !/\b(?:revoked|disabled|suspended|banned|terminated|deactivated|oauth|credentials?|token|api key)\b/i.test(o.message ?? "")) {
+    const said = ABOUT_OUR_ACCOUNT.test(o.message!) || ABOUT_OUR_SUPPLY.test(o.message!);
+    return { status, type: "permission_error", message: said ? "This model or feature is not available here. Pick another model, or send the request without it." : o.message!.replace(PROVIDER_IDS, "[id]") };
+  }
   if (OUR_ACCOUNT.has(reason) || status === 401 || status === 402 || status === 403) return { status: 503, type: "api_error", message: OUR_SIDE, noRetry: true };
   const busy = o.claude ? "Claude is busy right now. Please try again." : "This model is busy right now. Please try again.";
   if (status === 429 || reason === "rate_limit") return { status: 429, type: "rate_limit_error", message: busy };
   if (status === 529 || o.type === "overloaded_error") return { status, type: "overloaded_error", message: busy };
   if (status >= 500 || status < 400 || status === 408) return { status: status < 400 ? 502 : status, type: status === 504 ? "timeout_error" : "api_error", message: reason === "overloaded" ? busy : FAILED };
   const type = o.type && TYPES.has(o.type) && !/^(rate_limit|authentication|billing|permission|api|timeout)_error$/.test(o.type) ? o.type : status === 404 ? "not_found_error" : status === 413 ? "request_too_large" : "invalid_request_error";
-  return { status, type, message: requestWords(o.message) };
+  return { status, type, message: requestWords(o.message, reason) };
 }
 
 /** The words for an answer that failed after it began, where only a sentence
@@ -127,7 +161,7 @@ export function publicError(o: { status: number; type: string | null; message: s
 export function brokenAnswerWords(message: string, reason: string): string {
   // Core's own sentence, with the provider's one-word reason in it.
   if (/^the provider ended the (?:reply|response) /.test(message)) return message;
-  return ABOUT_THE_REQUEST.has(reason) ? requestWords(message) : FAILED;
+  return longContextWords(message) ?? (ABOUT_THE_REQUEST.has(reason) ? requestWords(message, reason) : FAILED);
 }
 
 const HELD_MAX = 1024 * 1024;

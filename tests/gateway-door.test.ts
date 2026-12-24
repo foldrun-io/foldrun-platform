@@ -1864,6 +1864,7 @@ test("a provider's 429 comes back as Anthropic's rate-limit error with its Retry
     const err = (await busy.json()) as { type: string; error: { type: string; message: string } };
     assert.equal(err.type, "error");
     assert.equal(err.error.type, "rate_limit_error");
+    assert.equal(busy.headers.get("x-foldrun-provider-said"), null, "nor from a translated provider");
     assert.match(err.error.message, /This model is busy right now\. Please try again\.$/);
     assert.doesNotMatch(err.error.message, /gpt-busy/, "the provider's words stay here (FOL-506)");
     const failed = await call(url, { "x-api-key": "mda_busy" }, "gpt-fail");
@@ -2473,7 +2474,7 @@ test("a caller that asked for one JSON reply gets the stream rebuilt; a cut stre
     const body = await overloaded.json();
     assert.equal(body.error.type, "overloaded_error");
     assert.equal(body.error.message, "Claude is busy right now. Please try again.");
-    assert.equal(overloaded.headers.get("x-foldrun-provider-said"), "overloaded", "the provider's overload, not the door's own refusal");
+    assert.equal(overloaded.headers.get("x-foldrun-provider-said"), null, "a note for a caller inside the door, never on the wire");
 
     const cut = await ask("eof-x");
     assert.equal(cut.status, 502);
@@ -2903,6 +2904,7 @@ test("Anthropic's refusal about the request keeps its words, under foldrun's id,
         assert.equal(r.status, 400);
         const id = r.headers.get("request-id")!;
         assert.match(id, /^req_fr_/);
+        assert.equal(r.headers.get("x-foldrun-provider-said"), null, "a note for a caller inside the door, never on the wire");
         assert.deepEqual(await r.json(), { type: "error", error: { type: "invalid_request_error", message }, request_id: id }, "Claude Code reads these words to compact");
         ids.push(id);
       }

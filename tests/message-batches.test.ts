@@ -66,6 +66,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   process.env.FOLDRUN_GATEWAY_RETRIES = "0";
+  // These tests poll their batches through the door on one key, many times a second.
+  process.env.FOLDRUN_GATEWAY_RPM = "100000";
   const db = await import("../src/db.ts");
   await db.migrate();
   const orm = db.ormRequired();
