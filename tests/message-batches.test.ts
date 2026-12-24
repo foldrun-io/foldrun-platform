@@ -59,6 +59,17 @@ test("batch items require a positive integer max_tokens", () => {
   assert.equal(batches.validateBatch({ requests: [item("one", { ...params(), max_tokens: 1 })] })[0].result, null);
 });
 
+test("only foldrun's own refusals wait for room; a provider's 429 still spends a retry", async () => {
+  const { catalogError } = await import("../src/error-catalog.ts");
+  const says = (message: string, code?: string) => ({ status: 429, body: { type: "error", error: catalogError("rate_limit_error", message, code, 429) } });
+  assert.ok(batches.doorHadNoRoom(says("this key has reached its limit of 300 requests a minute")));
+  for (const code of ["too_many_open", "customer_rate", "customer_concurrency"]) assert.ok(batches.doorHadNoRoom(says("x", code)), code);
+  assert.ok(!batches.doorHadNoRoom(says("Rate limit reached for gpt-5.5")), "a translated provider's");
+  assert.ok(!batches.doorHadNoRoom(says("x", "not_claude_code")));
+  assert.ok(!batches.doorHadNoRoom({ status: 429, body: { type: "error", error: { type: "rate_limit_error", message: "busy" } } }), "Anthropic's");
+  assert.ok(!batches.doorHadNoRoom({ status: 402, body: { type: "error", error: { code: "too_many_open" } } }));
+});
+
 test("Messages batches through the HTTP door and competing Postgres workers", { skip: !url && "set FOLDRUN_TEST_DATABASE_URL" }, async t => {
   const u = new URL(url!);
   process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
@@ -434,6 +445,34 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(lines.retry.type, "succeeded");
     assert.equal(lines.final.error.error.message, "Claude is busy right now. Please try again.");
     await configure("retries", null);
+  });
+
+  await t.test("an item the door had no room for waits as long as it takes: no retry spent, never errored, charged once", async t => {
+    await configure("retries", 1);
+    t.after(() => configure("retries", null));
+    const previous = process.env.FOLDRUN_GATEWAY_RPM;
+    const room = () => { if (previous === undefined) delete process.env.FOLDRUN_GATEWAY_RPM; else process.env.FOLDRUN_GATEWAY_RPM = previous; };
+    t.after(room);
+    await tick();
+    const before = await spend();
+    const b = await create([item("no-room", params("room at last"))]);
+    const row = async () => (await orm.execute(sql`SELECT state, attempts, busy_retries, retry_at > now() AS later FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows[0];
+    // The key's own minute is full (its owner polls, or calls directly): the door turns the item away, more times than it has retries.
+    process.env.FOLDRUN_GATEWAY_RPM = "1";
+    for (let i = 0; i < 4; i++) {
+      await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+      await tick();
+      await until(async () => batches.activeBatchCalls(), n => n === 0);
+      assert.deepEqual(await row(), { state: "pending", attempts: 0, busy_retries: 0, later: true }, `refusal ${i + 1}`);
+    }
+    assert.ok(!seen.includes("room at last"), "nothing was sent");
+    room();
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    assert.equal(seen.filter(x => x === "room at last").length, 1, "sent once");
+    await tick();
+    assert.equal(Number((await until(spend, n => n > before) - before).toFixed(6)), 0.00045, "charged once");
   });
 
   await t.test("a cached media read keeps its measured charge across overload, failure and reuse", async t => {

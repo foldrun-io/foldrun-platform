@@ -446,6 +446,19 @@ async function dispatch(w: BatchWork, call: Executor, signal: AbortSignal): Prom
   return batchMeterAttempt.run(w.attempt, () => call(w, signal));
 }
 
+/**
+ * The door had no room for this item: the key's or its customer's own minute or open calls were full, often from the
+ * customer's direct calls or polling. Nothing was sent, so the item waits for room, however often: it never spends a
+ * retry and never comes back errored (the batch's own expiry is the bound). A provider's 429 is not this, and one that
+ * is translated looks like the key's refusal but for its words (no `code` on either).
+ */
+export function doorHadNoRoom(reply: Pick<Reply, "status" | "body">): boolean {
+  if (reply.status !== 429) return false;
+  const e = (reply.body as { error?: { code?: unknown; message?: unknown } }).error;
+  if (typeof e?.code === "string") return ["too_many_open", "customer_rate", "customer_concurrency"].includes(e.code);
+  return typeof e?.message === "string" && /this key has reached its limit of \d+ requests a minute$/.test(e.message);
+}
+
 async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   let reply: Reply;
   try { reply = await dispatch(w, call, signal); }
@@ -457,8 +470,9 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   const result: Result = succeeded ? { type: "succeeded", message: reply.body, toolExtras: reply.toolExtras } : { type: "errored", error: reply.body };
   let retryAt: Date | undefined;
   const busy = reply.retryable ?? (reply.status === 429 || reply.status === 529 || (reply.status === 503 && !!reply.retryAfter));
+  const noRoom = doorHadNoRoom(reply);
   if (w.loginRecordPending && reply.status === 503) retryAt = new Date(Date.now() + 60_000);
-  else if (busy && w.busyRetries < limit("retries")) {
+  else if (noRoom || (busy && w.busyRetries < limit("retries"))) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
     retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));
@@ -469,7 +483,7 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
       await w.settleLogin();
       w.settleLogin = undefined;
     }
-    try { await finish(w, result, { retryAt, continuation: w.continuation, busyRetry: !w.loginRecordPending }); }
+    try { await finish(w, result, { retryAt, continuation: w.continuation, undispatched: noRoom, busyRetry: !w.loginRecordPending && !noRoom }); }
     catch (e) { if (!(e instanceof BatchError && e.status === 404)) throw e; }
   });
 }
