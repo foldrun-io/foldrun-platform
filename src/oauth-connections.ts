@@ -84,8 +84,12 @@ export function reconnectUrl(name: string, workspace?: string, origin?: string |
 /** The same page on the organization's own brand's dashboard, for a message to its people.
  *  A brand with no address set, or one that cannot be read: a path alone, never another brand's address. */
 async function reconnectLink(tenant: string, name: string, workspace?: string): Promise<string> {
+  return reconnectUrl(name, workspace, await brandAddress(tenant));
+}
+/** undefined: the install's own address; "": none that is the organization's. */
+async function brandAddress(tenant: string): Promise<string | undefined> {
   const brand = await teamBrand(tenant).catch(() => null);
-  return reconnectUrl(name, workspace, brand === "foldrun" ? undefined : (brand && mailFaceOf(brand)?.origin) || "");
+  return brand === "foldrun" ? undefined : (brand && mailFaceOf(brand)?.origin) || "";
 }
 /** The mail's button, when there is an address to open. */
 const reconnectAct = (url: string) => (/^https?:\/\//i.test(url) ? { act: { en: "Reconnect", fa: "اتصال دوباره", url } } : {});
@@ -328,6 +332,7 @@ export function stateOf(rec: ConnectionRecord, now = Date.now()): ConnectionStat
 export async function connectionStatus(tenant: string, now = Date.now()): Promise<ConnectionStatus[]> {
   await migrateConnections(tenant);
   const all = await store.all(tenant);
+  const address = await brandAddress(tenant);
   // An OAuth consent that returned no refresh token (GitHub) is stored as a
   // plain secret; its record still says which saved app made it, so it is
   // listed too and keeps its Reconnect (Codex review, 22 Oct 2026).
@@ -338,7 +343,7 @@ export async function connectionStatus(tenant: string, now = Date.now()): Promis
     .map((r) => ({ name: r.name, ...(r.workspace ? { workspace: r.workspace } : {}), updatedAt: r.connectedAt ?? "" }));
   return [...oauth2Secrets(tenant), ...statics].map((s) => {
     const rec = all[keyOf(s.name, s.workspace)] ?? { name: s.name, workspace: s.workspace, client: null };
-    return { ...rec, status: stateOf(rec, now), daysLeft: daysLeft(rec, now), reconnectUrl: reconnectUrl(s.name, s.workspace) };
+    return { ...rec, status: stateOf(rec, now), daysLeft: daysLeft(rec, now), reconnectUrl: reconnectUrl(s.name, s.workspace, address) };
   });
 }
 
