@@ -36,7 +36,7 @@ import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PaidNotice, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
-import { databaseEnabled, withNamedLock } from "./db.ts";
+import { databaseEnabled, withNamedLock, type HeldLock } from "./db.ts";
 import { bedrockOffer, claudePoolFirst, managedBedrock, notBelow } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
 import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
@@ -145,7 +145,7 @@ export interface GatewayDeps {
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
    *  across every copy of the gateway): the plan's room is read again and
    *  the call held in one step (Codex review, 20 Nov 2026). */
-  planLock<T>(tenant: string, fn: () => Promise<T>): Promise<T>;
+  planLock<T>(tenant: string, fn: (lock?: Pick<HeldLock, "live">) => Promise<T>): Promise<T>;
   /** Whether the account may start new paid work. */
   entitlement(tenant: string, door?: "model", fresh?: boolean): Promise<Entitlement>;
   /** The account's extra usage this period (limit, spent and held), or null. */
@@ -212,6 +212,8 @@ interface WalletTurnCall<T> {
 const TURN_CALLS = 64;
 /** Holds one turn writes at once: a pooled connection each. */
 const TURN_HOLDS = 4;
+/** How long a turn goes on judging its calls alone before it lets others have the lock. */
+const TURN_ALONE_MS = 100;
 const walletTurns = new Map<string, WalletTurnCall<unknown>[]>();
 
 /** Wallet calls of one organization judged together under its plan lock.
@@ -225,8 +227,10 @@ const walletTurns = new Map<string, WalletTurnCall<unknown>[]>();
  *
  *  Nothing is judged on an older read: a turn takes no more calls once it has
  *  the lock, so every read starts after its last call came in. The lock is
- *  let go only when every hold is written or refused, so the next turn, in
- *  this process or another, reads them all. */
+ *  let go only when every hold begun is written or refused, so the next turn,
+ *  in this process or another, reads them all. A turn that has judged alone
+ *  for TURN_ALONE_MS, or whose lock was lost with its connection, takes the
+ *  lock again for the calls it has left and reads the money anew. */
 function walletTurn<T>(tenant: string, roomFor: (usd: number) => Promise<boolean>, call: Omit<WalletTurnCall<T>, "settle">): Promise<T> {
   return new Promise<T>((resolve) => {
     // Each keeps its own async context (a batch's attempt), whoever opened the turn.
@@ -238,19 +242,26 @@ function walletTurn<T>(tenant: string, roomFor: (usd: number) => Promise<boolean
     const close = () => {
       if (walletTurns.get(tenant) === turn) walletTurns.delete(tenant);
     };
-    deps.planLock(tenant, async () => {
+    const some = () => deps.planLock(tenant, async (lock) => {
       close();
+      const until = Date.now() + TURN_ALONE_MS;
       // A micro-dollar more each: a hold is kept rounded.
       const fits = turn.length > 1 && (await roomFor(turn.reduce((n, c) => n + Math.ceil(c.chargeUsd * 1e6 + 1) / 1e6, 0)));
       const next = async () => {
-        for (let c = turn.shift(); c; c = turn.shift()) {
+        while (turn.length && lock?.live() !== false) {
+          const c = turn.shift()!;
           const out = fits ? c.hold() : c.alone();
           c.settle(out);
           await out.catch(() => {});
+          if (!fits && Date.now() >= until) return;
         }
       };
       await Promise.all(Array.from({ length: fits ? TURN_HOLDS : 1 }, next));
-    }).catch((err) => {
+    });
+    (async () => {
+      do await some();
+      while (turn.length);
+    })().catch((err) => {
       // The lock was not had: said to each call still waiting on it.
       close();
       for (const c of turn.splice(0)) c.settle(Promise.reject(err));

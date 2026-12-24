@@ -1384,6 +1384,7 @@ test("wallet calls that wait for one lock are judged on one read of the money, n
   let reads = 0;
   let lock: "free" | "busy" = "free";
   let onRead = () => {};
+  let live = () => true;
   let tail: Promise<unknown> = Promise.resolve();
   const rows = () => usage.callsInDays("acme", "2000-01-01", "2999-12-31");
   const heldUsd = async () => (await rows()).reduce((n, r) => n + r.costUsd * (r.margin ?? 1), 0);
@@ -1391,7 +1392,7 @@ test("wallet calls that wait for one lock are judged on one read of the money, n
     price: () => PRICE, balance: async () => 50, key: () => "real-key-0000", host: () => "api.anthropic.com", planCover: async () => null,
     planLock: (_t, fn) => {
       if (lock === "busy") return Promise.reject(new Error("held elsewhere"));
-      const mine = tail.then(fn);
+      const mine = tail.then(() => fn({ live }));
       tail = mine.catch(() => {});
       return mine;
     },
@@ -1419,6 +1420,18 @@ test("wallet calls that wait for one lock are judged on one read of the money, n
     await late;
     assert.equal(reads, 2);
     onRead = () => {};
+    // The lock lost with its connection as a turn writes its holds, and another gateway's holds leaving room for six
+    // of the twelve: those not written yet are judged again, under the lock and on a new read.
+    const were = (await rows()).length;
+    let asked = 0;
+    live = () => {
+      if (++asked !== 6) return true;
+      limitUsd = each * (were + 6.5);
+      return false;
+    };
+    assert.equal((await many(12)).filter((a) => "metered" in a).length, 6);
+    live = () => true;
+    limitUsd = 1e6;
     // The lock not had: every call says so, none is left waiting or let in.
     lock = "busy";
     const before = (await rows()).length;

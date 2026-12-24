@@ -271,6 +271,8 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
   const tail = prev.then(() => mine);
   st.chains.set(local, tail);
   wanted(+1);
+  const mark = waitingMark();
+  let yieldTo = false;
   try {
     if (waitMs && !(await settlesBy(prev, deadline))) return busy();
     let gen = -1;
@@ -284,9 +286,12 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
       }
       const left = deadline - Date.now();
       if (left <= 0) return busy();
+      mark.on(client, local);
       await new Promise((res) => setTimeout(res, Math.min(retryIn(waitMs - left), left)));
     }
+    mark.off();
     st.held++;
+    const since = Date.now();
     let unlocked = false;
     const unlock = async () => {
       if (unlocked) return;
@@ -296,13 +301,16 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
       // true leaves the lock on a session that lives on: the connection is thrown away so it goes.
       const c = st.client;
       if (!c || st.gen !== gen) return;
-      const ok = await lockQuery(c, `SELECT pg_advisory_unlock(${key}) AS ok`, [name]).then((r) => r.rows[0]?.ok === true, () => false);
+      const long = Date.now() - since >= LONG_HOLD_MS;
+      const ok = await lockQuery(c, `SELECT pg_advisory_unlock(${key}) AS ok${long ? `, ${OTHERS_WAIT} AS others` : ""}`, long ? [name, local] : [name])
+        .then((r) => { yieldTo = r.rows[0]?.others === true; return r.rows[0]?.ok === true; }, () => false);
       if (!ok) loseLockConnection(c, new Error(`the unlock of ${name} did not succeed`));
     };
     try {
       // Taken, but past the caller's wait (the last try, or the connection, was slow): it is not entered.
       if (waitMs && Date.now() > deadline) return busy();
       return await fn({
+        live: () => !unlocked && st.client !== null && st.gen === gen,
         query: (text, values = []) => {
           if (unlocked) return Promise.reject(new Error(`the lock ${name} is no longer held`));
           const c = st.client;
@@ -316,7 +324,10 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
       await unlock();
     }
   } finally {
-    free();
+    mark.off();
+    // The caller has its answer; the next one here waits a little when another process does.
+    if (yieldTo) setTimeout(free, YIELD_MS);
+    else free();
     wanted(-1);
     // The line is forgotten only once it is empty: a waiter that gave up must not clear it while the one
     // before it still holds the name.
@@ -332,6 +343,34 @@ async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, wa
  *  grows once the lock is one held for long, and is never the same twice. */
 const retryIn = (waitedMs: number) => 5 + Math.random() * Math.min(95, Math.max(20, waitedMs / 40));
 
+// Processes do not queue for a name, they ask again (retryIn): one whose callers follow one another took it again
+// before anyone else asked, and with holds of a second the others waited past their 10 s (25 Dec 2026). So one that
+// waits says so, with a shared lock beside the name on the lock connection, and a holder that had the name for long
+// looks for others as it lets go. Finding one, it leaves the name alone for longer than a waiter sleeps.
+const LONG_HOLD_MS = 20;
+const YIELD_MS = 105;
+const WAITS = 0x666f6c64;
+const OTHERS_WAIT = `EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = ${WAITS} AND objid = (hashtext($2)::bigint & 4294967295)::oid
+  AND objsubid = 2 AND pid <> pg_backend_pid() AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`;
+
+/** Says that this process waits for a name, until `off`. The caller waits for neither statement. */
+function waitingMark(): { on: (c: Client, local: string) => void; off: () => void } {
+  let at: { c: Client; local: string } | null = null;
+  const say = (sql: string, m: { c: Client; local: string }) => void lockQuery(m.c, `SELECT ${sql}(${WAITS}, hashtext($1))`, [m.local]).catch((err) => loseLockConnection(m.c, err));
+  const off = () => {
+    if (at) say("pg_advisory_unlock_shared", at);
+    at = null;
+  };
+  return {
+    on: (c, local) => {
+      if (at?.c === c && at.local === local) return;
+      off();
+      say("pg_advisory_lock_shared", (at = { c, local }));
+    },
+    off,
+  };
+}
+
 /**
  * txHolding with named locks (withNamedLock's key space) taken in order and
  * held to its commit. A caller waits for one without a pooled connection: in
@@ -345,6 +384,7 @@ export async function txLocked<T>(names: string[], fn: (t: Db, c: PoolClient) =>
   const deadline = Date.now() + waitMs;
   const leave: (() => void)[] = [];
   let at = names[0] ?? "";
+  const mark = waitingMark();
   try {
     for (const name of names) {
       at = name;
@@ -376,15 +416,20 @@ export async function txLocked<T>(names: string[], fn: (t: Db, c: PoolClient) =>
       }
       const left = deadline - Date.now();
       if (left <= 0) throw lockTimeout(at, waitMs);
+      const lock = await lockClient().catch(() => null);
+      if (lock) mark.on(lock.client, `n:${at}`);
       await new Promise((r) => setTimeout(r, Math.min(retryIn(waitMs - left), left)));
     }
   } finally {
+    mark.off();
     for (const free of leave) free();
   }
 }
 
 /** What a holder of a named lock may do with it. */
 export interface HeldLock {
+  /** False once the lock was let go, or lost with its connection, as far as this process has heard. Asks nothing. */
+  live(): boolean;
   /** One statement on the connection that holds the lock: for work that must not wait for a pooled connection
    *  while holding it (others take a pooled connection, then wait for this lock). Short statements only: every
    *  lock in the process shares this connection. Refused once the lock was lost with its connection. */
