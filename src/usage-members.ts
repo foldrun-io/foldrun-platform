@@ -6,7 +6,7 @@
 // top-ups, refunds, expiries or the daily fees; a run on the customer's own key has no model line at all.
 // A line with no payer is "unattributed" (before FOL-595, automation, a key not made for a person) — never guessed.
 
-import { readLedger, entryReason, micro, isUsage, type LedgerEntry } from "./ledger.ts";
+import { readLedger, entryReason, micro, isUsage, renewalPaid, type LedgerEntry } from "./ledger.ts";
 import { usagePeriod } from "./usage-breakdown.ts";
 
 export interface MemberSpend {
@@ -41,7 +41,10 @@ export function lineValue(e: LedgerEntry): { usd: number; covered: number; walle
 export async function membersUsage(tenant: string, opts: { from?: string; to?: string; only?: string | null } = {}): Promise<MembersUsage> {
   const period = usagePeriod(opts.from, opts.to);
   const by = new Map<string | null, MemberSpend>();
-  for (const e of await readLedger(tenant)) {
+  const book = await readLedger(tenant);
+  // Charged between a period's end and its renewal, which then paid it.
+  const gaveBack = renewalPaid(book);
+  for (const e of book) {
     const day = e.t.slice(0, 10);
     if (day < period.from || day > period.to) continue;
     const v = lineValue(e);
@@ -50,8 +53,9 @@ export async function membersUsage(tenant: string, opts: { from?: string; to?: s
     if (opts.only !== undefined && member !== opts.only) continue;
     const cur = by.get(member) ?? { member, usd: 0, coveredUsd: 0, walletUsd: 0, lines: 0 };
     cur.usd += v.usd;
-    cur.coveredUsd += v.covered;
-    cur.walletUsd += v.wallet;
+    const back = gaveBack.get(e) ?? 0;
+    cur.coveredUsd += v.covered + back;
+    cur.walletUsd += v.wallet - back;
     cur.lines++;
     by.set(member, cur);
   }
