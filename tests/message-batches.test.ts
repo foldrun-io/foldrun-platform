@@ -628,8 +628,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       return Reflect.apply(query, this, args);
     });
     await batches.tickMessageBatches(60000, async () => ({ status: 429, body: { type: "error", error: { code: "key_rate" } } }));
-    await until(async () => [lost, batches.activeBatchCalls()], ([l, n]) => l === 1 && n === 1);
-    const { rows: [row] } = await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`);
+    // The item's own state: one call is active before the second claim lands too.
+    const seen = async () => (await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows[0];
+    const row = await until(seen, r => r.attempts === 2);
     assert.deepEqual(row, { state: "running", attempts: 2 }, "the second claim still holds the item");
     gate.resolve();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
