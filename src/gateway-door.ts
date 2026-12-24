@@ -4465,6 +4465,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The login that carried it hears what came back (its limits ride on
   // every reply), without holding the reply up.
   if (onLogin) void recordProviderLogin(provider, onLogin.id, upstream);
+  if (upstream.ok && provider === "anthropic") metered?.servedBy(bedrockCall ? "bedrock" : onApi ? "api" : pooled || credential?.authorization ? "login" : "api");
   if (!upstream.ok) { /* nothing is charged */ }
   else if (onCredits) opts.paidBy?.("subscription credits");
   else if (admission && "routes" in admission && admission.routes) opts.paidBy?.("top-up credits");

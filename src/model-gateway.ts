@@ -44,6 +44,7 @@ import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
+import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
  *  USD per million tokens. A cache price left null is one this model's
@@ -78,6 +79,22 @@ export function priceForPrompt(price: ModelPrice, promptTokens: number): ModelPr
   const { over, ...flat } = price;
   if (!over || !(promptTokens > over.overPromptTokens)) return flat;
   return { ...flat, inputPerMTok: over.inputPerMTok, outputPerMTok: over.outputPerMTok, cacheReadPerMTok: over.cacheReadPerMTok, cacheWritePerMTok: over.cacheWritePerMTok };
+}
+
+/** A price list card as top-up pays it: the console's margin on every rate. */
+function soldAt(price: ModelPrice, margin: number): ModelPrice {
+  const up = <T extends Pick<PromptTier, "inputPerMTok" | "outputPerMTok" | "cacheReadPerMTok" | "cacheWritePerMTok">>(r: T): T => ({ ...r, inputPerMTok: r.inputPerMTok * margin, outputPerMTok: r.outputPerMTok * margin,
+    cacheReadPerMTok: r.cacheReadPerMTok === null ? null : r.cacheReadPerMTok * margin, cacheWritePerMTok: r.cacheWritePerMTok === null ? null : r.cacheWritePerMTok * margin });
+  return { ...up(price), ...(price.over ? { over: up(price.over) } : {}) };
+}
+
+/** The dearer of two cards at every rate and prompt length, for a hold that
+ *  either route may settle. */
+function dearer(a: ModelPrice, b: ModelPrice): ModelPrice {
+  const max = (x: PromptTier | ModelPrice, y: PromptTier | ModelPrice) => ({ inputPerMTok: Math.max(x.inputPerMTok, y.inputPerMTok), outputPerMTok: Math.max(x.outputPerMTok, y.outputPerMTok),
+    cacheReadPerMTok: Math.max(x.cacheReadPerMTok ?? x.inputPerMTok, y.cacheReadPerMTok ?? y.inputPerMTok), cacheWritePerMTok: Math.max(x.cacheWritePerMTok ?? x.inputPerMTok, y.cacheWritePerMTok ?? y.inputPerMTok) });
+  const lines = [a.over, b.over].flatMap((o) => (o ? [o.overPromptTokens] : []));
+  return { ...a, ...max(a, b), ...(lines.length ? { over: { ...max(max(a, b) as PromptTier, max(a.over ?? a, b.over ?? b) as PromptTier), overPromptTokens: Math.min(...lines) } } : {}) };
 }
 
 /** The rate card to HOLD a call at before it is sent, from an upper bound
@@ -1132,6 +1149,8 @@ export interface MeteredCall {
   provider: SupplyProviderName;
   model: string;
   fastMode?: true;
+  /** Who answered, said before `finish`: what top-up pays goes by it. */
+  servedBy(route: ServedRoute): void;
   /** The reply's headers are in: its content type decides how it is read. */
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
@@ -1695,7 +1714,14 @@ async function admit(
   const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
-  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
+  // One wallet: top-up pays the route that serves the call, so each has its
+  // own card and the hold is at the dearer. An approval with no long prompt
+  // card takes the list's: a long prompt is never sold as a short one.
+  const listed = offer && paidRoutes ? deps.price(provider, offer.model) : null;
+  const onList = listed ? soldAt(listed, chargeMargin()) : null;
+  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: onList.over }, api: (apiRoute && onList) || null } : null;
+  const priced = offer && cards ? { ...offer, price: cards.api ? dearer(cards.bedrock, cards.api) : cards.bedrock } : offer;
+  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, priced)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
   if (offer && offer.model !== quote.read.model) return { refuse: unavailable };
@@ -1879,6 +1905,7 @@ async function admit(
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
   let result: { costUsd: number; estimated: boolean; landed?: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
+  let route: ServedRoute | undefined;
   // A sign of life at most once a minute while the reply comes in: the
   // sweep leaves a call that shows one alone, however long it streams
   // (FOL-592). A failed touch costs nothing: the next chunk tries again.
@@ -1897,6 +1924,14 @@ async function admit(
     provider,
     model: read.model,
     ...(fast ? { fastMode: true } : {}),
+    servedBy(by) {
+      route = by;
+      const card = held.covered ? null : by === "api" ? cards?.api : by === "bedrock" ? cards?.bedrock : null;
+      if (!card || !offer) return;
+      price = card;
+      const own = quoteCall(provider, body, undefined, undefined, { ...offer, price: card });
+      if (!("status" in own)) ({ standardEstimate, requestedEstimate } = own);
+    },
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
       beat();
@@ -1941,7 +1976,7 @@ async function admit(
       }
       // A failed write is retried until it lands (closeUntilLanded): the row
       // left open would be charged at its estimate, a refused call included.
-      const closed = await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
+      const closed = await closeUntilLanded(held.id, { ...decided, ...(fast && reader?.fast === false ? { speed: "standard" as const } : {}), ...(route ? { route } : {}) });
       saved = true;
       result = { ...result, landed: closed.landed };
       return result;

@@ -1418,6 +1418,9 @@ export const modelUsage = pgTable(
      *  then (records spliced in later move it). NULL: not a run step's call,
      *  or a row from before. */
     meter: text("meter"),
+    /** Who served it (one wallet, slice 5): "login", "api" or "bedrock", for a
+     *  Claude call the door sent. NULL: nothing came back, or not told. */
+    route: text("route"),
     // A batch releases all its round and tool holds once its result is durable.
     batchAttempt: text("batch_attempt"),
     batchBillable: boolean("batch_billable"),

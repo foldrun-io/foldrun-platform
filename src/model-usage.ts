@@ -24,6 +24,7 @@ import path from "node:path";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { modelUsage } from "./schema.ts";
 
@@ -45,6 +46,8 @@ export interface UsageTokens {
 }
 
 export interface ModelUsageRow {
+  /** Who served it (schema.ts route). */
+  route?: ServedRoute;
   id: string;
   tenant: string;
   day: string;
@@ -324,7 +327,7 @@ export async function touchCall(id: string, now = new Date()): Promise<void> {
 
 // A fast hold keeps its speed even if abandoned. Only an explicit standard
 // reply changes the rate on close, in the same write as the cost.
-type Outcome = ({ tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }) & { speed?: "standard" };
+type Outcome = ({ tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }) & { speed?: "standard"; route?: ServedRoute };
 const closing = new Set<string>();
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 /** Close a call, and if the write fails keep trying until it lands. A
@@ -392,6 +395,7 @@ export async function closeCall(id: string, outcome: Outcome, now = new Date(), 
     if (!r) return;
     r.closedAt = now.toISOString();
     if (outcome.speed === "standard") delete r.speed;
+    if (outcome.route) r.route = outcome.route;
     if ("estimated" in outcome) {
       r.status = "estimated";
       if (outcome.costUsd !== undefined && outcome.costUsd < r.costUsd) r.costUsd = round6(outcome.costUsd);
@@ -445,7 +449,7 @@ async function closeCallDb(id: string, outcome: Outcome, now: Date, opts: CloseO
       // at, as markSettled bills it.
       const asked = outcome.costUsd ?? (opts.atEstimate && r.estimate !== null ? Number(r.estimate) : undefined);
       final = asked !== undefined ? Math.min(round6(asked), Number(r.cost)) : Number(r.cost);
-      await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6), ...(outcome.speed === "standard" ? { speed: null } : {}) }).where(eq(modelUsage.id, id));
+      await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6), ...(outcome.speed === "standard" ? { speed: null } : {}), ...(outcome.route ? { route: outcome.route } : {}) }).where(eq(modelUsage.id, id));
     } else {
       final = round6(outcome.costUsd);
       await t
@@ -454,6 +458,7 @@ async function closeCallDb(id: string, outcome: Outcome, now: Date, opts: CloseO
           status: "closed",
           closedAt: at,
           ...(outcome.speed === "standard" ? { speed: null } : {}),
+          ...(outcome.route ? { route: outcome.route } : {}),
           inputTokens: outcome.tokens.input,
           outputTokens: outcome.tokens.output,
           cacheReadTokens: outcome.tokens.cacheRead,
@@ -879,6 +884,18 @@ export async function runCallRows(tenant: string, runIds: readonly string[]): Pr
   return readFileStrict().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
 }
 
+/** Who served the calls a run's step made (its meterId): the one that wrote
+ *  the most, when more than one did. */
+export async function servedRouteOf(tenant: string, runId: string, meter: string): Promise<ServedRoute | null> {
+  const n = new Map<ServedRoute, number>();
+  const add = (route: string | null | undefined, output: number) => void (route && n.set(route as ServedRoute, (n.get(route as ServedRoute) ?? 0) + output));
+  if (databaseEnabled()) {
+    const rows = await ormRequired().select({ route: modelUsage.route, output: modelUsage.outputTokens }).from(modelUsage).where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.runId, runId), eq(modelUsage.meter, meter)));
+    for (const r of rows) add(r.route, r.output);
+  } else for (const x of readFile()) if (x.tenant === tenant && x.runId === runId && x.meter === meter) add(x.route, x.tokens.output);
+  return [...n].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
 /** Every call an account made on the platform's keys on the UTC days
  *  `fromDay` to `toDay` inclusive (YYYY-MM-DD): the Usage page's tokens. */
 export async function callsInDays(tenant: string, fromDay: string, toDay: string): Promise<ModelUsageRow[]> {
@@ -1221,6 +1238,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.meter ? { meter: r.meter } : {}),
+    ...(r.route ? { route: r.route as ServedRoute } : {}),
     ...(r.subPeriod ? { subPeriod: r.subPeriod.toISOString() } : {}),
   };
 }
