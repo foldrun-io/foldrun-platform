@@ -39,7 +39,7 @@ test("the files pass foldrun check with no errors, and the token's agent never r
   assert.deepEqual(errors, []);
   const flow = files.find((f) => f.path === "flows/news.md")!.content;
   const steps = parseFlow("news.md", flow).steps;
-  assert.deepEqual(steps.map((s) => s.agent), ["news-reader", "news-writer", "news-sender"]);
+  assert.deepEqual(steps.map((s) => s.agent), ["news-sender", "news-reader", "news-writer", "news-sender"]);
   const holders = files.filter((f) => f.path.startsWith("agents/") && f.content.includes("TELEGRAM_BOT_TOKEN"));
   assert.deepEqual(holders.map((f) => f.path), ["agents/news-sender/agent.md"]);
   assert.match(holders[0].content, /network: \[api\.telegram\.org\]/);
@@ -265,4 +265,34 @@ test("a token of the wrong shape is described, never shown, and Telegram is not 
     assert.match(r.out, /^0 calls/m);
     if (token && !token.startsWith("$")) assert.ok(!r.all.includes(token), `${token} shown`);
   }
+});
+
+test("a story that fits is never cut: messages end at empty lines, and a headline keeps its link", () => {
+  const story = (i: number) => `خبر ${i} ${"ا".repeat(300 + (i % 7) * 40)}\nhttps://a.test/${i}`;
+  const stories = Array.from({ length: 40 }, (_, i) => story(i));
+  const texts = (text: string) => calls(send("", text)).filter(([m]) => m === "sendMessage").map(([, b]) => b.text!);
+  const sent = texts(stories.join("\n\n"));
+  assert.ok(sent.length > 3 && sent.every((t) => t.length <= 4096));
+  assert.deepEqual(sent.flatMap((t) => t.split("\n\n")), stories, "every story is whole");
+  // A writer that left no empty lines: still no link without its headline.
+  for (const t of texts(stories.join("\n"))) assert.doesNotMatch(t, /^https:/);
+});
+
+test("--check finds the chat before anything is read, sends nothing, and says who has not pressed Start", () => {
+  const check = `\nsys.argv.append("--check")${SHOW}`;
+  const ok = send("", "", { call: check });
+  assert.equal(ok.code, 0, ok.err);
+  assert.deepEqual(calls(ok).map(([m]) => m), ["getMe", "getUpdates"]);
+  const nobody = send('    if method == "getUpdates": return ok([])', "", { call: check });
+  assert.equal(nobody.code, 1);
+  assert.match(nobody.err, /Nobody has pressed Start/);
+});
+
+test("sites that could not be read are handed to the writer by domain, six at most, and it is told to name them", () => {
+  const list = (n: number) => ["https://ok.test/", ...Array.from({ length: n }, (_, i) => `https://www.down${i}.test/news`)].map((s) => `- ${s}`).join("\n");
+  const read = (n: number) => run("read", `def answer(url, body): return Res(url, "application/rss+xml", "<rss><channel><item><title>x</title><link>https://ok.test/1</link></item></channel></rss>") if "ok.test" in url else http(url, 503)`, { files: { "knowledge/news-sites.md": list(n), "knowledge/news-keywords.md": "" } });
+  assert.match(read(2).out, /^Name these sites at the end: down0\.test, down1\.test$/m);
+  assert.match(read(8).out, /^Name these sites at the end: down0\.test, down1\.test, down2\.test, down3\.test, down4\.test, down5\.test and 2 more$/m);
+  assert.doesNotMatch(read(0).out, /Name these sites/);
+  assert.match(files.find((f) => f.path === "agents/news-writer/agent.md")!.content, /Name each site given there/);
 });
