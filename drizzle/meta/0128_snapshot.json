@@ -1,5 +1,5 @@
 {
-  "id": "3ea8270f-1840-4d9a-828f-16716e54e115",
+  "id": "afc07f37-367e-4e57-9afa-7ef5bf2abeb9",
   "prevId": "e4e6db0e-0c68-440a-bfaa-393be1fffd01",
   "version": "7",
   "dialect": "postgresql",
@@ -4868,12 +4868,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "sub_period": {
-          "name": "sub_period",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "meter": {
           "name": "meter",
           "type": "text",
@@ -5010,28 +5004,6 @@
           ],
           "isUnique": false,
           "where": "\"model_usage\".\"covered\" = true AND \"model_usage\".\"covered_counted_at\" IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "model_usage_uncovered_idx": {
-          "name": "model_usage_uncovered_idx",
-          "columns": [
-            {
-              "expression": "tenant",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "settled_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"model_usage\".\"covered\" IS NOT TRUE AND (\"model_usage\".\"settled_key\" IS NULL OR \"model_usage\".\"settled_at\" IS NOT NULL)",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -6304,6 +6276,20 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "collecting": {
+          "name": "collecting",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "collect_deaths": {
+          "name": "collect_deaths",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         }
       },
       "indexes": {

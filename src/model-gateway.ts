@@ -31,19 +31,20 @@
 import { StringDecoder } from "node:string_decoder";
 import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
-import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
+import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
+import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
  *  USD per million tokens. A cache price left null is one this model's
@@ -78,6 +79,22 @@ export function priceForPrompt(price: ModelPrice, promptTokens: number): ModelPr
   const { over, ...flat } = price;
   if (!over || !(promptTokens > over.overPromptTokens)) return flat;
   return { ...flat, inputPerMTok: over.inputPerMTok, outputPerMTok: over.outputPerMTok, cacheReadPerMTok: over.cacheReadPerMTok, cacheWritePerMTok: over.cacheWritePerMTok };
+}
+
+/** A price list card as top-up pays it: the console's margin on every rate. */
+function soldAt(price: ModelPrice, margin: number): ModelPrice {
+  const up = <T extends Pick<PromptTier, "inputPerMTok" | "outputPerMTok" | "cacheReadPerMTok" | "cacheWritePerMTok">>(r: T): T => ({ ...r, inputPerMTok: r.inputPerMTok * margin, outputPerMTok: r.outputPerMTok * margin,
+    cacheReadPerMTok: r.cacheReadPerMTok === null ? null : r.cacheReadPerMTok * margin, cacheWritePerMTok: r.cacheWritePerMTok === null ? null : r.cacheWritePerMTok * margin });
+  return { ...up(price), ...(price.over ? { over: up(price.over) } : {}) };
+}
+
+/** The dearer of two cards at every rate and prompt length, for a hold that
+ *  either route may settle. */
+function dearer(a: ModelPrice, b: ModelPrice): ModelPrice {
+  const max = (x: PromptTier | ModelPrice, y: PromptTier | ModelPrice) => ({ inputPerMTok: Math.max(x.inputPerMTok, y.inputPerMTok), outputPerMTok: Math.max(x.outputPerMTok, y.outputPerMTok),
+    cacheReadPerMTok: Math.max(x.cacheReadPerMTok ?? x.inputPerMTok, y.cacheReadPerMTok ?? y.inputPerMTok), cacheWritePerMTok: Math.max(x.cacheWritePerMTok ?? x.inputPerMTok, y.cacheWritePerMTok ?? y.inputPerMTok) });
+  const lines = [a.over, b.over].flatMap((o) => (o ? [o.overPromptTokens] : []));
+  return { ...a, ...max(a, b), ...(lines.length ? { over: { ...max(max(a, b) as PromptTier, max(a.over ?? a, b.over ?? b) as PromptTier), overPromptTokens: Math.min(...lines) } } : {}) };
 }
 
 /** The rate card to HOLD a call at before it is sent, from an upper bound
@@ -120,8 +137,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** Subscription cover for direct Claude messages (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
-  /** billing().loginsForCreditsOnly. */
-  loginsForCreditsOnly(tenant: string): Promise<boolean>;
+  /** billing().claudeTerms. */
+  claudeTerms(tenant: string): Promise<ClaudeTerms>;
   /** Prompt tokens this key's recent covered calls left in the provider's cache (0: none, cold, or one still open). */
   warmPrompt(tenant: string, job: string, provider: string, model: string): Promise<number>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
@@ -218,7 +235,7 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
-  loginsForCreditsOnly: async (tenant) => (await billing().loginsForCreditsOnly?.(tenant)) ?? false,
+  claudeTerms: async (tenant) => (await billing().claudeTerms?.(tenant)) ?? "old",
   warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
   entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
@@ -1132,6 +1149,8 @@ export interface MeteredCall {
   provider: SupplyProviderName;
   model: string;
   fastMode?: true;
+  /** Who answered, said before `finish`: what top-up pays goes by it. */
+  servedBy(route: ServedRoute): void;
   /** The reply's headers are in: its content type decides how it is read. */
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
@@ -1181,6 +1200,9 @@ export interface CallWho {
    *  cloud pays from cloud"; the subscription is the /v1/messages door).
    *  Fast Messages calls and their tools also draw on top-ups alone. */
   topUpsOnly?: true;
+  /** The logins could not take the subscription's call: hold it on top-up, at
+   *  the real price, without asking the subscription again. */
+  loginsBusy?: true;
   /** A call moved to the platform key gets no run finishing allowance. */
   noWalletGrace?: true;
 }
@@ -1253,7 +1275,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly" | "customer"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1269,6 +1291,10 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
   // them (Codex review).
+  // The cloud's Claude on the subscription's credits, as admitCall decides it.
+  const credits = ent.kind === "active" && ent.source === "subscription" && provider === "anthropic" && !who?.customer &&
+    who?.topUpsOnly === true && who.kind !== "coding" && (await deps.claudeTerms(tenant).catch(() => "old")) === "credits";
+  if (credits) return null;
   if (who?.topUpsOnly === true || walletOnlyProvider(provider)) {
     let topped: number | null;
     try {
@@ -1536,7 +1562,7 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute };
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute; /** Held on a period's credits, at the discount. */ credits?: true };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
@@ -1593,11 +1619,30 @@ async function admit(
   const unsubscribed = await subscriptionRefusal(who.tenant, inRun, ent);
   if (unsubscribed) return { refuse: unsubscribed };
   const subscribed = ent.kind === "active" && ent.source === "subscription";
+  // Who may pay for Claude, and so where it may go, is decided here: once one
+  // wallet applies, a call that does not say who pays is refused.
+  const claude = !fixed && provider === "anthropic";
+  let terms: ClaudeTerms = "old";
+  if (claude && ent.kind !== "exempt") {
+    try {
+      terms = await deps.claudeTerms(who.tenant);
+    } catch {
+      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    }
+    if (terms !== "old" && rule === "metered" && who.funding !== "direct" && who.funding !== "wallet") {
+      opsLog("error", "gateway.claude_payer_unknown", { tenant: who.tenant, kind: who.kind });
+      return { refuse: { status: 503, message: "foldrun's models: this call could not be started. Nothing was charged; try again in a moment", code: "unavailable" } };
+    }
+  }
+  // On the subscription's credits, from a computer or in the cloud alike.
+  // Fast mode, batches and an end customer's calls are top-up's.
+  const onCredits = terms === "credits" && subscribed && !fast && !who.customer && !batchMeterAttempt.getStore();
+  if (rule === "free" && onCredits) return { free: true };
   // Token counts and model lists are free even when the provider would
   // charge for a message. Keep the standing and provider checks above.
   if (rule === "free" && subscribed && who.kind === "coding" && !who.topUpsOnly && provider === "anthropic") return { free: true };
   const toolTopUp = !!fixed && toolUsesTopUps(who);
-  const cloudCall = who.topUpsOnly === true;
+  const cloudCall = who.topUpsOnly === true && !onCredits;
   const walletOnlyCall = !!fast || cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
   // Claude at the real price is top-up's alone; the rest may draw on a
   // subscription's credits too.
@@ -1619,9 +1664,9 @@ async function admit(
   // Credits always pay past subscription credit, subject to the monthly limit (owner, 16 Dec 2026).
   const walletOnly = ent.kind === "active" && ent.source === "wallet";
   const claudeMessage = subscribed && !fixed && !walletOnlyCall && provider === "anthropic" &&
-    pathname === "/v1/messages" && who.kind === "coding" && !who.customer;
+    pathname === "/v1/messages" && (who.kind === "coding" || onCredits) && !who.customer;
   const routing = !fixed && rule === "metered" && who.funding !== undefined;
-  const directClaude = claudeMessage && (routing ? who.funding === "direct" : who.credentialSource === "login-pool");
+  const directClaude = claudeMessage && (routing ? who.funding === "direct" || onCredits : who.credentialSource === "login-pool");
   const jobLimits = routing && subscribed && who.subscriptionLimits ? who.subscriptionLimits : who.jobLimits;
   const pooledClaude = directClaude && (routing || who.pooledCreditUsed === true);
   // A just-completed top-up may still be absent from standingOf's cache.
@@ -1656,28 +1701,27 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const named = readModelName(body) ?? "";
-  const offer = managed ? bedrockOffer(provider, named) : undefined;
+  const paidRoutes = claude && terms !== "old" ? paidClaudeRoutes(who.tenant) : null;
+  // Priced by Bedrock only where a call may go there.
+  const offer = managed && (!paidRoutes || paidRoutes.includes("bedrock")) ? bedrockOffer(provider, named) : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
-  const poolFirst = claudePoolFirst(who.tenant, provider);
+  // The operator's switch to the logins ends where one wallet applies.
+  const poolFirst = !paidRoutes && claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
-  const apiRoute = routing && provider === "anthropic" && (claudeRouteOrder(who.tenant)?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
-  // A login already picked (the routing before wallet inference on Bedrock)
-  // carries nothing that top-up pays on one wallet, unless the operator's
-  // switch sends the organization's Claude there.
-  let creditsLogin = false;
-  if (!routing && !fixed && !poolFirst && provider === "anthropic" && who.credentialSource === "login-pool") {
-    try {
-      creditsLogin = await deps.loginsForCreditsOnly(who.tenant);
-    } catch {
-      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
-    }
-  }
-  const missingWalletSupply = creditsLogin || (managed && !offer && !poolFirst && !apiRoute);
+  const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
+  const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
-  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
+  // One wallet: top-up pays the route that serves the call, so each has its
+  // own card and the hold is at the dearer. An approval with no long prompt
+  // card takes the list's: a long prompt is never sold as a short one.
+  const listed = offer && paidRoutes ? deps.price(provider, offer.model) : null;
+  const onList = listed ? soldAt(listed, chargeMargin()) : null;
+  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: onList.over }, api: (apiRoute && onList) || null } : null;
+  const priced = offer && cards ? { ...offer, price: cards.api ? dearer(cards.bedrock, cards.api) : cards.bedrock } : offer;
+  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, priced)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
   if (offer && offer.model !== quote.read.model) return { refuse: unavailable };
@@ -1785,6 +1829,10 @@ async function admit(
           paidFromCredits = true;
           return onExtra(PAYG_TOPUP_REASON);
         }
+        if (onCredits && who.loginsBusy) {
+          paidFromCredits = true;
+          return onExtra(PAYG_TOPUP_REASON);
+        }
         const coverAt = (estimateUsd: number) => deps.planCover(who.tenant, provider, { model: subscription.read.model, estimateUsd, ...(pooledClaude ? { pooled: true } : {}) });
         let planHold = subscription.estimate;
         let again = await coverAt(planHold);
@@ -1857,6 +1905,7 @@ async function admit(
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
   let result: { costUsd: number; estimated: boolean; landed?: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
+  let route: ServedRoute | undefined;
   // A sign of life at most once a minute while the reply comes in: the
   // sweep leaves a call that shows one alone, however long it streams
   // (FOL-592). A failed touch costs nothing: the next chunk tries again.
@@ -1875,6 +1924,14 @@ async function admit(
     provider,
     model: read.model,
     ...(fast ? { fastMode: true } : {}),
+    servedBy(by) {
+      route = by;
+      const card = held.covered ? null : by === "api" ? cards?.api : by === "bedrock" ? cards?.bedrock : null;
+      if (!card || !offer) return;
+      price = card;
+      const own = quoteCall(provider, body, undefined, undefined, { ...offer, price: card });
+      if (!("status" in own)) ({ standardEstimate, requestedEstimate } = own);
+    },
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
       beat();
@@ -1919,11 +1976,11 @@ async function admit(
       }
       // A failed write is retried until it lands (closeUntilLanded): the row
       // left open would be charged at its estimate, a refused call included.
-      const closed = await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
+      const closed = await closeUntilLanded(held.id, { ...decided, ...(fast && reader?.fast === false ? { speed: "standard" as const } : {}), ...(route ? { route } : {}) });
       saved = true;
       result = { ...result, landed: closed.landed };
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute) } : {}) };
+  return { metered: true, body: read.body, call, ...(held.covered && terms === "credits" ? { credits: true as const } : {}), ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute, paidRoutes?.filter((r) => r === "api" ? apiRoute : !managed || !!offer)) } : {}) };
 }

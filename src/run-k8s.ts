@@ -24,6 +24,7 @@ import { watchPlacement, type PlacementWatch } from "./placement-watch.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { markCollecting, stepKey } from "./collect-mark.ts";
 import { stepWaitAllowanceSec } from "../../foldrun-core/src/operator.ts";
 import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
@@ -3063,6 +3064,10 @@ async function runStepInK8sOnce(
       }
     }
 
+    // Noted before anything of it comes here: if it takes this worker down, the
+    // claim shows it, and the run is not tried for ever (collect-mark.ts).
+    const collectKey = stepKey(args.input);
+    await markCollecting(args.runId, collectKey, true);
     // A snapshot step's patch, made in the still-held pod by our own script
     // after the agent is done, against a fresh copy of what it was handed
     // (snapshot-patch.ts). Before the copy-out, so it rides back in outputs/.
@@ -3160,6 +3165,9 @@ async function runStepInK8sOnce(
       if (!oom && args.stopRequested?.()) args.emit("error", "stopped by a person mid-step — its sandbox was destroyed, so the step's file changes were not kept");
       else if (!oom) args.emit("error", `copy-out failed — the step's file changes were lost:\n${back.out.slice(0, 500)}`);
     }
+    // Its files are in the project. A collection that failed said so above and
+    // is not tried again.
+    await markCollecting(args.runId, collectKey, false);
     // What the step built of its runtime, kept for the next sandbox — out of
     // the still-held pod, like the files above.
     if (!oom && runtimeState && args.tenant && !args.stopRequested?.() && !abandoned()) {

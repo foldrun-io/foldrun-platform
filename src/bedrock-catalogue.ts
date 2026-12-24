@@ -179,6 +179,16 @@ export function bedrockOffer(provider: string, model: string) {
   return offers().find(o => o.provider === provider && o.model === model);
 }
 
+/** What Bedrock bills for a model, before the margin. An approval with no long
+ *  prompt card takes the price list's where the list has one: a long prompt is
+ *  never priced as a short one. */
+export function bedrockCost(provider: string, model: string): Omit<ModelPrice, "version" | "maxOutputTokens"> | null {
+  const a = bedrockOffer(provider, model)?.approval;
+  if (!a) return null;
+  const over = a.over ? { ...a.over.cost, overPromptTokens: a.over.overPromptTokens } : billing().modelPrice?.(provider, model)?.over;
+  return { ...a.cost, ...(over ? { over } : {}) };
+}
+
 /** The platform keeps a pool of Claude logins (billing().loginPool): a run's
  *  Claude calls go on it, metered to the wallet, where there is no Anthropic
  *  API key (dev and prod hold none; owner, 16 Dec 2026) — only through
@@ -201,9 +211,9 @@ export function claudePoolFirst(tenant: string, provider: string) {
  * no Bedrock fallback. Admission quotes the request separately. */
 /** `api`: where the organization's route order (models.claude_route) names
  *  the platform's Anthropic API key and the key is set — "first" when the
- *  order puts it before the pool, "after" when after it. */
-export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean, api?: "first" | "after") {
-  const poolFirst = claudePoolFirst(tenant, provider);
+ *  order puts it before the pool, "after" when after it. `poolFirst`: the
+ *  operator's switch, which one wallet ends. */
+export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean, api?: "first" | "after", poolFirst = claudePoolFirst(tenant, provider)) {
   if (offer) return poolFirst ? "login-pool-then-bedrock" : "bedrock";
   if (api === "first" && hasClaudePrice()) return "api";
   if (poolFirst && claudePoolReady() && hasClaudePrice()) return "login-pool";

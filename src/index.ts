@@ -12,6 +12,7 @@
 // boot, before anything runs a step or reads a secret. A process that does
 // not is a local install, which is the safe failure.
 
+import { markCollecting } from "./collect-mark.ts";
 import { pgReuseStore } from "./step-reuse-pg.ts";
 import { localReuseStore } from "../../foldrun-core/src/step-reuse.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -21,7 +22,8 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { materialiseGallery } from "./gallery.ts";
 import { edition } from "./ledger.ts";
-import { bedrockOffer } from "./bedrock-catalogue.ts";
+import { bedrockCost } from "./bedrock-catalogue.ts";
+import { servedRouteOf } from "./model-usage.ts";
 import { billing } from "./billing.ts";
 import { registerPlatform, hostUrlProblem } from "../../foldrun-core/src/platform.ts";
 import { teamMailFace } from "./team-brand.ts";
@@ -66,7 +68,7 @@ import { connectPublic as connectTcpPublic, fetchPublic, refuseInternalUrl } fro
 import { connectPublic } from "./ws-connect.ts";
 import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
-import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
+import { platformKeyAllowedFor, setting, settingText, walletBedrockEnabled } from "./settings.ts";
 import { modelSupplyFor, ownModelKeysOn, supplyTiers } from "./model-choice.ts";
 import { supplyFamilyModels } from "../../foldrun-core/src/model-supply.ts";
 import { confinesBrowsing, holdsRunHosts, wallsRestrictedSteps } from "./browse-confine.ts";
@@ -242,8 +244,12 @@ export function installPlatform(): void {
     // it the runner guessed from the model's name, and priced a model the
     // guess did not know at a fallback rate (FOL-460). Per token; the list is
     // per million.
-    modelPrice: (provider, model) => {
-      const p = bedrockOffer(provider, model)?.price ?? billing().modelPrice?.(provider, model);
+    modelPrice: (provider, model, route) => {
+      // Before the margin: what is charged from it adds the margin once. An offer's
+      // `price` is its selling rate, so its cost. Claude's where Bedrock served it or,
+      // not known, while the door would use it: Anthropic's own API costs the list price.
+      const onBedrock = provider !== "anthropic" || (route ? route === "bedrock" : walletBedrockEnabled());
+      const p = (onBedrock ? bedrockCost(provider, model) : null) ?? billing().modelPrice?.(provider, model);
       if (!p) return null;
       return {
         input: p.inputPerMTok / 1e6,
@@ -259,6 +265,7 @@ export function installPlatform(): void {
           : {}),
       };
     },
+    servedRoute: (tenant, runId, meter) => servedRouteOf(tenant, runId, meter),
     // idempotency:, throttle:, debounce:, disable_after: — all four need
     // state that outlives one delivery, which is a platform thing to hold.
     admitTrigger: (tenant, workspace, flow, opts) => admitTrigger(tenant, workspace, flow, opts),
@@ -307,6 +314,7 @@ export function installPlatform(): void {
     // A k8s step pod keeps its log and files until a driver acks: a driver
     // that inherits the run re-attaches instead of running the step again.
     sandboxResumable: (kind) => kind === "k8s",
+    savingFiles: (runId, what, on) => markCollecting(runId, what, on),
     // FOL-110 phase 3: a browsing step held to its list where the k8s tier
     // walls its pod and FOLDRUN_BROWSE_ENFORCE=1 (browse-confine.ts).
     confinesBrowsing,

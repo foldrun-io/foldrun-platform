@@ -195,6 +195,12 @@ export const queue = pgTable(
      *  landing as the run parked. Releasing the claim then puts the job
      *  back instead of deleting it. */
     resumeRequested: boolean("resume_requested").notNull().default(false),
+    /** What this claim's worker is collecting right now: a key for each step
+     *  whose files are coming out of its sandbox, "storage" for the run's save. */
+    collecting: jsonb("collecting").notNull().default(sql`'[]'::jsonb`),
+    /** key → workers that died in a row while collecting it, until it is safe.
+     *  One at COLLECT_DEATHS_MAX fails the run instead of taking down another. */
+    collectDeaths: jsonb("collect_deaths").notNull().default(sql`'{}'::jsonb`),
   },
   (t) => [
     unique("queue_run_id_key").on(t.runId),
@@ -1412,6 +1418,9 @@ export const modelUsage = pgTable(
      *  then (records spliced in later move it). NULL: not a run step's call,
      *  or a row from before. */
     meter: text("meter"),
+    /** Who served it (one wallet, slice 5): "login", "api" or "bedrock", for a
+     *  Claude call the door sent. NULL: nothing came back, or not told. */
+    route: text("route"),
     // A batch releases all its round and tool holds once its result is durable.
     batchAttempt: text("batch_attempt"),
     batchBillable: boolean("batch_billable"),
