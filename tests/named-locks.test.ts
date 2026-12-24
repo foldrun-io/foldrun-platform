@@ -125,9 +125,41 @@ test("a holder's query runs on the lock's own connection, and is refused once th
   await db.withNamedLock("fol478-q", async (lock) => {
     const r = await lock.query("SELECT current_setting('application_name') AS app");
     assert.equal(r.rows[0].app, `foldrun-locks:${process.pid}`);
-    await db.dropLockConnectionForTest();
+    assert.equal(lock.live(), true);
+    // Cut by the database, as a restart or a failover does.
+    await watch.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [`foldrun-locks:${process.pid}`]);
+    await sleep(100);
+    assert.equal(lock.live(), false);
     await assert.rejects(lock.query("SELECT 1"), /lost with its connection/);
   });
+});
+
+test("a name held for long is left to another process that waits for it, and only then; the caller has its answer meanwhile", { skip }, async () => {
+  const hold = () => db.withNamedLock("fair-turns", () => sleep(30), 10_000);
+  const alone = Date.now();
+  for (let i = 0; i < 10; i++) await hold();
+  assert.ok(Date.now() - alone < 700, `ten holds of 30 ms, nobody waiting: ${Date.now() - alone} ms`);
+  // Another process, whose callers follow one another as ours do.
+  const { spawn } = await import("node:child_process");
+  const other = spawn(process.execPath, ["--input-type=module", "-e", `
+    const db = await import(${JSON.stringify(new URL("../src/db.ts", import.meta.url).href)});
+    const took = [];
+    for (let i = 0; i < 10; i++) { const t = Date.now(); await db.withNamedLock("fair-turns", () => new Promise((r) => setTimeout(r, 30)), 10_000); took.push(Date.now() - t - 30); }
+    console.log(JSON.stringify(took)); process.exit(0);`], { stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  other.stdout.on("data", (d) => (out += d));
+  let done = false;
+  const closed = new Promise<void>((r) => other.on("close", () => { done = true; r(); }));
+  let slowest = 0;
+  // Two callers here, so that one always waits as the other lets go.
+  await Promise.all([0, 1].map(async () => {
+    while (!done) { const t = Date.now(); await hold(); slowest = Math.max(slowest, Date.now() - t); }
+  }));
+  await closed;
+  const took = JSON.parse(out) as number[];
+  assert.equal(took.length, 10);
+  assert.ok(Math.max(...took) < 600, `the other process waited ${took.join(", ")} ms`);
+  assert.ok(slowest < 2_000, `ours waited ${slowest} ms`);
 });
 
 test("lock.query is refused once the lock is let go, and a statement that waits on a row fails alone (5 s), keeping the connection", { skip }, async () => {

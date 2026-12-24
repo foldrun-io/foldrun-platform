@@ -512,7 +512,7 @@ function heldMoves(r: HeldRow, final: number, move: (scope: string, delta: numbe
 async function moveHeld(t: Db, r: HeldRow, final: number): Promise<void> {
   const moves: [string, number][] = [];
   heldMoves(r, final, (scope, d) => moves.push([scope, d]));
-  for (const [scope, d] of moves) await moveCounter(t, r.tenant, scope, d);
+  await addToCounters(t, r.tenant, moves.map(([scope, add]) => ({ scope, add, cap: null })));
 }
 
 /** Say this transaction moves the counters itself, so the guard on
@@ -528,6 +528,23 @@ async function moveHeld(t: Db, r: HeldRow, final: number): Promise<void> {
 async function counting(t: Db, tenant?: string): Promise<void> {
   if (tenant === undefined) await t.execute(sql`SELECT set_config('foldrun.spend_counted', 'on', true)`);
   else await t.execute(sql`SELECT set_config('foldrun.spend_counted', 'on', true), pg_advisory_xact_lock_shared(hashtext(${"model-supply:" + tenant}))`);
+}
+
+/** Add to several of an account's counters in one statement, each where its
+ *  `cap` (null: none) has room; how many were moved. Every call of a key moves
+ *  the same rows, so a round trip fewer with them locked is room for more
+ *  calls (25 Dec 2026). The rows are locked in the order given, the counters'
+ *  one order, so two calls never wait on each other in a circle. */
+async function addToCounters(t: Db, tenant: string, moves: { scope: string; add: number; cap: number | null }[]): Promise<number> {
+  if (!moves.length) return 0;
+  const list = (v: (string | number | null)[]) => sql.param(v);
+  return (await t.execute(sql`
+    UPDATE model_spend m SET usd = m.usd + w.add, updated_at = now()
+    FROM (SELECT s.scope, v.add, v.cap FROM model_spend s
+            JOIN unnest(${list(moves.map((x) => x.scope))}::text[], ${list(moves.map((x) => x.add))}::numeric[], ${list(moves.map((x) => x.cap))}::numeric[])
+              WITH ORDINALITY AS v(scope, add, cap, n) ON v.scope = s.scope
+          WHERE s.tenant = ${tenant} ORDER BY v.n FOR UPDATE OF s) w
+    WHERE m.tenant = ${tenant} AND m.scope = w.scope AND (w.cap IS NULL OR m.usd + w.add <= w.cap)`)).rowCount ?? 0;
 }
 
 /** Hold `add` on a counter if it stays within `cap` (null: no cap): "ok",
@@ -552,6 +569,8 @@ async function holdCall(
   tenant: string,
   scopes: { scope: string; add: number; cap: number | null; full: (spent: number, cap: number) => Reserved }[],
   insert: (t: Db, batchAttempt: string | undefined) => Promise<unknown>,
+  /** One counter at a time: which of them had no room, or is not made yet. */
+  singly = false,
 ): Promise<"ok" | "missing" | Reserved> {
   try {
     return await tx(async (t) => {
@@ -560,7 +579,8 @@ async function holdCall(
       const batchAttempt = batchMeterAttempt.getStore();
       if (batchAttempt && !await lockLiveBatchAttempt(t, tenant, batchAttempt)) throw new Error("the batch attempt has ended");
       await counting(t, tenant);
-      for (const sc of scopes) {
+      if (!singly && (await addToCounters(t, tenant, scopes)) !== scopes.length) throw new Rollback("singly");
+      for (const sc of singly ? scopes : []) {
         const got = await holdOn(t, tenant, sc.scope, sc.add, sc.cap);
         if (got === "missing") throw new Rollback("missing");
         if (got !== "ok") throw new Rollback(sc.full(got.spent, sc.cap ?? 0));
@@ -569,15 +589,15 @@ async function holdCall(
       return "ok" as const;
     });
   } catch (err) {
-    if (err instanceof Rollback) return err.result;
-    throw err;
+    if (!(err instanceof Rollback)) throw err;
+    return err.result === "singly" ? holdCall(tenant, scopes, insert, true) : err.result;
   }
 }
 
 /** Thrown out of a transaction to roll it back with an answer. */
 class Rollback extends Error {
-  readonly result: "missing" | Reserved;
-  constructor(result: "missing" | Reserved) {
+  readonly result: "missing" | "singly" | Reserved;
+  constructor(result: "missing" | "singly" | Reserved) {
     super("rollback");
     this.result = result;
   }
