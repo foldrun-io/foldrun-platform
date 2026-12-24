@@ -248,17 +248,23 @@ export async function listSessionThread(tenant: string, workspace: string, conte
  * `taken` are the messages now the turn's, in the order sent; `refused` the
  * ids it could not take — not this conversation's, gone, or already in
  * another turn.
+ *
+ * `forRun` is a start made again under the run id its request row names, the
+ * first attempt having died before it wrote the run's record (FOL-467). The
+ * messages that attempt bound to that id are still this same turn's, so it
+ * takes them again; no other turn ever does. Only for a run with no record.
  */
-export async function claimSessionMessages(tenant: string, workspace: string, context: string, ids: readonly string[], token: string): Promise<{ taken: SessionMessageRow[]; refused: string[] }> {
+export async function claimSessionMessages(tenant: string, workspace: string, context: string, ids: readonly string[], token: string, forRun?: string): Promise<{ taken: SessionMessageRow[]; refused: string[] }> {
   const want = [...new Set(ids)];
   if (!want.length) return { taken: [], refused: [] };
   return withClient(async (c) => {
     const rows = (
       await c.query<Row>(
-        `UPDATE session_messages SET claim_token=$5, claimed_at=now()
-         WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[]) AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')
+        `UPDATE session_messages SET claim_token=$5, claimed_at=now(), claimed_run=NULL
+         WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[])
+           AND ((claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')) OR claimed_run = $6::text)
          RETURNING *`,
-        [tenant, workspace, contextKey(context), want, token],
+        [tenant, workspace, contextKey(context), want, token, forRun ?? null],
       )
     ).rows;
     const taken = rows.map(rowOf).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : 1));
@@ -275,7 +281,7 @@ export async function claimSessionMessages(tenant: string, workspace: string, co
  * otherwise freed (`freeSessionMessages`). A hold neither used nor freed
  * lapses after 10 minutes and they wait again.
  */
-export const holdSessionMessages = claimSessionMessages;
+export const holdSessionMessages = (tenant: string, workspace: string, context: string, ids: readonly string[], token: string) => claimSessionMessages(tenant, workspace, context, ids, token);
 
 /** The held messages were in a turn on a computer that reached the model: used, never offered again. Only this project's and conversation's (Codex). Returns how many. */
 export async function spendHeldSessionMessages(tenant: string, workspace: string, context: string, token: string): Promise<number> {
