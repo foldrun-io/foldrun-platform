@@ -10,7 +10,7 @@
 //
 // With a database, names are reused: its rows are removed in one transaction under the people lock, and
 // nothing here applies. What billing keeps on purpose (the ledger, the wallet) stays under the name, so one
-// with a balance, a debt or a saved card is not given out (billing().nameKeepsMoney).
+// that has any of it is not given out: its next owner would read it (billing().nameKeepsRecords).
 
 import fs from "node:fs";
 import path from "node:path";

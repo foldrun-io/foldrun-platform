@@ -923,11 +923,11 @@ export interface Billing {
   /** The account is being deleted: erase what billing keeps that names a
    *  person. The ledger stays (tenant-delete.ts says why). */
   accountDeleted(tenant: string): Promise<void>;
-  /** Whether a deleted account's name still has money under it, which its next
-   *  owner would inherit: a balance or a debt, usage not charged yet, the
-   *  saved card's customer. Such a name is not given out. On `on`: the
-   *  sign-up's transaction. Absent: no name does. */
-  nameKeepsMoney?(tenant: string, on?: Db): Promise<boolean>;
+  /** Whether billing keeps records under a deleted account's name that its next
+   *  owner would read or inherit: ledger lines, metered calls, a plan, the
+   *  wallet's card, invoice details or mail address. Such a name is not given
+   *  out. On `on`: the sign-up's transaction. Absent: no name does. */
+  nameKeepsRecords?(tenant: string, on?: Db): Promise<boolean>;
 }
 
 /** An install without foldrun's billing: nothing charged, nothing held. */
