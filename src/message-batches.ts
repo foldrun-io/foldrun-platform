@@ -539,6 +539,8 @@ function watchStops() {
   });
 }
 export function activeBatchCalls() { return active.size; }
+/** Whether a settling pass is still going: a tick waits one second for it and moves on. */
+export function batchMaintenanceRunning() { return maintaining; }
 // Called by the existing queue tick. It waits for claims, never for a provider.
 export async function tickMessageBatches(staleMs: number, call: Executor, stopped = () => false) {
   if (stopped()) return;

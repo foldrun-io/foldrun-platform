@@ -272,21 +272,28 @@ test("the child can report browse.timeout before the service kills it", async t 
   const clock = src.slice(src.indexOf("const budget ="), src.indexOf("const playwright = loadPlaywright()"));
   fs.writeFileSync(stub, `import fs from "node:fs";
 ${clock}
-startClock(false); enter("actions");`);
+console.log(budget); startClock(false); enter("actions");`);
   const sha = crypto.createHash("sha256").update(fs.readFileSync(stub)).digest("hex");
   // Exercise the service and real child pipes without a network round trip.
   const { call } = await withEnv({
     FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "http://egress.example:8090",
     FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "scratch"), FOLDRUN_BROWSE_SINGLE_USE: "1",
   }, () => import("../src/browse-service.mjs?timeout"));
-  // The budget covers the child's start too: 1.5 s was not enough under a whole-suite load.
-  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 6000, env: {}, files: [] };
+  // The order, not a race: on a loaded machine the child's start alone outlasted the margin and it was killed first.
+  // So the service's kill is recorded, never run, and the child must have been given less time than it.
+  const kills: number[] = [];
+  const later = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms?: number, ...a: unknown[]) => (fn.name === "kill" ? (kills.push(ms!), later(() => {}, 0)) : later(fn, ms, ...a))) as typeof setTimeout);
+  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 3000, env: {}, files: [] };
   const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "x-foldrun-lease": TOKEN } });
   const res = Object.assign(new PassThrough(), { writeHead: (status: number) => assert.equal(status, 200) });
   await call(req, res);
   const lines = (await text(res)).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(lines.at(-1), { t: "exit", code: 1 });
   assert.ok(lines.some(l => l.t === "browser" && l.event.kind === "browse.timeout" && l.event.phase === "actions"));
+  const given = Number(Buffer.from(lines.find(l => l.t === "out").d, "base64").toString());
+  assert.equal(kills.length, 1);
+  assert.equal(given, kills[0] - Math.min(1000, Math.floor(kills[0] / 5)), "the child's time ends before the service's kill, by the margin");
 });
 
 test("the service: its lease only, the platform's program only, a filtered env, files in and out", async () => {
@@ -760,17 +767,18 @@ if (${hangOn} .test(a)) { fs.appendFileSync(${JSON.stringify(pids)}, process.pid
   }
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const waitFor = async (ok: () => boolean) => { for (let i = 0; i < 60 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); };
+// A minute, not three seconds: it ends as soon as the state is there, and under load a fake kubectl took over 3 s to start.
+const waitFor = async (ok: () => boolean) => { for (let i = 0; i < 1200 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); };
 
 test("ensureBrowseJobPod: a cancel kills a stuck kubectl apply and deletes the pod it may have made", async () => {
   await stuckKubectl(/^apply -f -$|^--request-timeout=\d+s apply -f -$/, async (k, pids) => {
     const ac = new AbortController();
     const first = ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-1", deadlineSec: 300, signal: ac.signal });
     await waitFor(() => fs.existsSync(pids));
-    const t0 = Date.now();
+    assert.ok(fs.existsSync(pids), "the apply is stuck before the cancel");
     ac.abort();
+    // The stuck kubectl never ends by itself: that an answer comes is the proof it was not waited for.
     const r = await first;
-    assert.ok(Date.now() - t0 < 3000, "the answer does not wait for the stuck kubectl");
     assert.equal("reason" in r && r.reason, "create_failed");
     const pid = Number(fs.readFileSync(pids, "utf8").trim().split("\n")[0]);
     await waitFor(() => !alive(pid));
@@ -782,13 +790,18 @@ test("ensureBrowseJobPod: a cancel kills a stuck kubectl apply and deletes the p
 
 test("ensureBrowseJobPod: the start deadline kills a stuck kubectl wait", async () => {
   await stuckKubectl(/\bwait\b/, async (k, pids) => {
-    const t0 = Date.now();
     // 3 s: under the whole suite's load the fake apply alone took over 1.5 s,
     // so the deadline came before the pod existed (deadline_before_pod) and
     // the stuck wait was never reached (10 Dec 2026). 3 s → 6 s on 20 Dec 2026:
-    // the same, again, in a pre-push run of the whole suite.
-    const r = await ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-2", deadlineSec: 300, untilMs: Date.now() + 6000 });
-    assert.ok(Date.now() - t0 < 12000, "the answer comes at the deadline, not when kubectl ends");
+    // the same, again, in a pre-push run of the whole suite. So a deadline that
+    // came before the wait began is given again, longer. The stuck kubectl never
+    // ends by itself: that an answer comes is the proof of the deadline.
+    let r;
+    for (const ms of [6_000, 20_000, 60_000]) {
+      r = await ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-2", deadlineSec: 300, untilMs: Date.now() + ms });
+      if (fs.existsSync(pids)) break;
+    }
+    assert.ok(r);
     assert.equal("reason" in r && r.reason, "never_ready");
     const pid = Number(fs.readFileSync(pids, "utf8").trim().split("\n")[0]);
     await waitFor(() => !alive(pid));

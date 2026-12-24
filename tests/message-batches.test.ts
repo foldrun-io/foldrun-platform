@@ -192,7 +192,16 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(r.status, 200, JSON.stringify(b));
     return b;
   };
-  const tick = () => batches.tickMessageBatches(60000, door.runBatchMessage);
+  const poll = () => batches.tickMessageBatches(60000, door.runBatchMessage);
+  // A poll that has also finished its settling pass. The poll itself waits one second for it and moves on, so on a slow
+  // machine a charge or receipt landed after the assertion, or in the next test. An earlier pass still going would
+  // make this poll skip its own, so that one ends first.
+  const tick = async () => {
+    const settled = () => until(async () => batches.batchMaintenanceRunning(), running => !running);
+    await settled();
+    await poll();
+    await settled();
+  };
   const get = (id: string, keyIndex = 0) => request("GET", "/" + id, undefined, keyIndex).then(r => r.json());
   async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, timeout = 15000) {
     const end = Date.now() + timeout;
@@ -203,7 +212,14 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await delay(15);
     }
   }
-  const ended = (id: string, keyIndex = 0) => until(() => get(id, keyIndex), b => b.processing_status === "ended");
+  // Waits on the batch's row, then reads it once through the door. Asking the door every 15 ms spent the key's 300
+  // requests a minute whenever the machine was slow: every later request here was then a 429, however batches behaved.
+  const ended = async (id: string, keyIndex = 0) => {
+    await until(async () => (await orm.execute(sql`SELECT ended_at FROM message_batches WHERE id = ${id}`)).rows[0]?.ended_at ?? null, Boolean);
+    const b = await get(id, keyIndex);
+    assert.equal(b.processing_status, "ended", JSON.stringify(b));
+    return b;
+  };
   const results = async (id: string) => {
     const r = await request("GET", `/${id}/results`);
     assert.equal(r.headers.get("content-type"), "application/binary");
@@ -801,7 +817,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
         const pool = db.db()!;
         const connect = pool.connect;
         t.mock.method(pool, "connect", function (this: typeof pool, ...args: []) {
-          if (!injected && attempt.getStore() && seen.includes(prompt)) {
+          // Only a connect() someone awaits: pool.query() calls connect(callback) and drops what it returns, so a
+          // rejection there reaches nobody and fails the test as an unhandled one.
+          if (!injected && !args.length && attempt.getStore() && seen.includes(prompt)) {
             injected = true;
             return Promise.reject(lost);
           }
@@ -1230,7 +1248,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await tx.execute(sql`SELECT 1 FROM model_usage WHERE id = ${locked} FOR UPDATE`);
       // Keep login maintenance blocked even after the unlocked hold settles.
       await tx.execute(sql`LOCK TABLE message_batch_login_settlements IN ACCESS EXCLUSIVE MODE`);
-      await Promise.race([tick(), delay(5000, undefined, { ref: false }).then(() => assert.fail("maintenance blocked the poll"))]);
+      await Promise.race([poll(), delay(5000, undefined, { ref: false }).then(() => assert.fail("maintenance blocked the poll"))]);
       assert.equal((await ended(b.id)).request_counts.succeeded, 1);
       assert.deepEqual((await tx.execute(sql`SELECT status FROM model_usage WHERE id IN (${locked}, ${available}) ORDER BY id`)).rows,
         [{ status: "open" }, { status: "closed" }]);
