@@ -1,18 +1,17 @@
 // FOL-742: a replica that waits on the migration lock another one holds gives up after FOLDRUN_MIGRATION_LOCK_WAIT_MS
 // with a transient error (boot retries with its backoff and says why), instead of waiting silently with no limit.
-// Needs Postgres (FOLDRUN_TEST_DATABASE_URL).
+// Needs Postgres (FOLDRUN_TEST_DATABASE_URL). In a database of its own: these tests take applied steps back, and in the
+// shared one another file's boot applies them again in between.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import pg from "pg";
-import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
-const url = process.env.FOLDRUN_TEST_DATABASE_URL;
-takeTurnsOnLiveDb(url);
+const shared = process.env.FOLDRUN_TEST_DATABASE_URL;
 
-if (!url) {
+if (!shared) {
   test("a migration lock held elsewhere is waited for a bounded time (set FOLDRUN_TEST_DATABASE_URL to run)", { skip: "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, () => {});
 } else {
   const strip = (s: string) => {
@@ -20,7 +19,19 @@ if (!url) {
     x.password = "";
     return x.toString();
   };
-  before(() => {
+  const name = `foldrun_lockwait_${process.pid}_${Date.now()}`;
+  const url = Object.assign(new URL(shared), { pathname: `/${name}` }).toString();
+  const onShared = async (sql: string) => {
+    const c = new pg.Client({ connectionString: shared });
+    await c.connect();
+    try {
+      await c.query(sql);
+    } finally {
+      await c.end();
+    }
+  };
+  before(async () => {
+    await onShared(`CREATE DATABASE ${name}`);
     process.env.FOLDRUN_DATABASE_URL = strip(url);
     process.env.FOLDRUN_DATABASE_DIRECT_URL = strip(url);
     process.env.FOLDRUN_DATABASE_PASSWORD = new URL(url).password;
@@ -28,6 +39,7 @@ if (!url) {
   after(async () => {
     const { db } = await import("../src/db.ts");
     await db()?.end();
+    await onShared(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   });
 
   test("a migration lock held elsewhere is waited for a bounded time, then a transient error, then it goes through", async () => {
