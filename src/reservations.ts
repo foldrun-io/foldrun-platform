@@ -33,7 +33,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { windowStartMs, windowName, windowTurnsHint, formatBudget, type Budget } from "../../foldrun-core/src/budget.ts";
-import { databaseEnabled, onConnection, txHolding, orm, type Db } from "./db.ts";
+import { databaseEnabled, onConnection, txLocked, orm, type Db } from "./db.ts";
 import { reservations } from "./schema.ts";
 import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
@@ -91,7 +91,7 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   // nothing, and the older estimate (and a workspace budget's room) stands
   // (Codex review).
   const withCovered = claudeOnly ?? billing().planClaudeOnly?.() === true;
-  const covered = (e: { split?: { coveredUsd?: number } }) => (withCovered ? Math.max(0, e.split?.coveredUsd ?? 0) : 0);
+  const covered = (e: { split?: { coveredUsd?: number; subPeriod?: string } }) => (withCovered || e.split?.subPeriod ? Math.max(0, e.split?.coveredUsd ?? 0) : 0);
   const charges = (await readLedger(tenant))
     .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0 || covered(e) > 0))
     .slice(-SAMPLE)
@@ -195,16 +195,14 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
   const row: Reservation = { id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected, createdAt: new Date().toISOString() };
 
   if (databaseEnabled()) {
-    await txHolding(async (t, c) => {
-      // The account's admissions are serialised here: the second worker
-      // waits for the first's hold to be visible before it judges.
-      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
-      // And the lock every model call's plan admission takes (model-gateway
-      // planLock), to this transaction's end: a subscriber's extra usage is
-      // one limit across calls and runs, and a run's hold must be seen by a
-      // call judged after it (23 Nov 2026). Nothing takes this account's
-      // admission lock while holding that one, so the order cannot cross.
-      if (money) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
+    // The account's admissions are serialised here: the second worker
+    // waits for the first's hold to be visible before it judges. And the
+    // lock every model call's plan admission takes (model-gateway planLock),
+    // to this transaction's end: a subscriber's extra usage is one limit
+    // across calls and runs, and a run's hold must be seen by a call judged
+    // after it (23 Nov 2026). Nothing takes this account's admission lock
+    // while holding that one, so the order cannot cross.
+    await txLocked(money ? [tenant, `plan-admit:${tenant}`] : [tenant], async (t, c) => {
       const held = await heldDb(tenant, null, t);
       if (money) {
         const balance = await billing().balanceUsd(tenant, t);
@@ -407,9 +405,7 @@ export async function holdInterval(
   if (databaseEnabled()) {
     let refused: { status: number; code: string; message: string } | null = null;
     let taken = false;
-    await txHolding(async (t, c) => {
-      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
-      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
+    await txLocked([tenant, `plan-admit:${tenant}`], async (t, c) => {
       const [old] = await t.select().from(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
       if (old && opts.ifAbsent) return;
       await t.delete(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);

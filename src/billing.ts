@@ -655,7 +655,7 @@ export interface Billing {
    *  credits first on one wallet, then top-up; `topUpOnlyUsd` of it from
    *  top-up alone. The line as written, null when it is there already.
    *  Absent: the ledger's own append. */
-  appendCharge?(tenant: string, entry: LedgerEntry, opts?: { topUpOnlyUsd?: number }): Promise<LedgerEntry | null>;
+  appendCharge?(tenant: string, entry: LedgerEntry, opts?: { topUpOnlyUsd?: number; worked?: { usd: number; from: string; to?: string }[]; startedAt?: string }): Promise<LedgerEntry | null>;
   /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under

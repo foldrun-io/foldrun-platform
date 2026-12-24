@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listWorkspaces, listRuns, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
-import { readLedger, micro, isRunStepLine } from "./ledger.ts";
+import { readLedger, micro, isRunStepLine, spentUsd } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
@@ -456,20 +456,21 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     // A run settled step by step (FOL-713 B3b-3) may have steps a boundary
     // booked on lines of their own (`run:<id>:exec:…`): their money is the
     // run's too, and its final line counts the run once, a zero included.
-    const stepLine = isRunStepLine(e) && e.usd < 0;
+    const usd = spentUsd(e);
+    const stepLine = isRunStepLine(e) && usd > 0;
     const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
-    if (!stepLine && !potFinal && (e.kind !== "run" || e.usd >= 0)) continue;
+    if (!stepLine && !potFinal && (e.kind !== "run" || !(usd > 0))) continue;
     const runs = e.kind === "run" ? 1 : 0;
     if (scope !== null && (!e.workspace || !scope.includes(e.workspace))) continue;
     const at = new Date(e.t);
     if (at < from || at > to) continue;
     const period = keyFor(e.t);
     periods.add(period);
-    const usd = -e.usd;
     totalUsd += usd;
     if (e.split) {
-      modelUsd += e.split.modelUsd;
-      platformUsd += e.split.computeUsd + e.split.networkUsd;
+      const paid = e.split.covered;
+      modelUsd += e.split.modelUsd + (paid?.modelUsd ?? 0);
+      platformUsd += e.split.computeUsd + e.split.networkUsd + (paid ? paid.computeUsd + paid.networkUsd : 0);
     } else {
       unsplitUsd += usd;
     }

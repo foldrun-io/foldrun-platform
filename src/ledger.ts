@@ -68,6 +68,9 @@ export interface LedgerEntry {
     /** One wallet: the period whose credits paid part of this line, counted
      *  in its sums by the write that made the line. */
     subPeriod?: string;
+    /** The legs those credits paid. The legs above are top-up's, so they
+     *  still sum to the charge; `agents` split both together. */
+    covered?: { modelUsd: number; computeUsd: number; networkUsd: number };
   };
   /** Legacy grant metadata, retained for statement replay and trial extensions. */
   carriedUsd?: number;
@@ -140,9 +143,13 @@ export interface LedgerEntry {
 
 export type LedgerBucket = "plan" | "bought";
 
-/** What a line spent of a `budget:`: its charge, and the part a period's
- *  credits paid. */
-export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => Math.max(0, -e.usd) + (e.split?.subPeriod ? e.split.coveredUsd ?? 0 : 0);
+/** What a period's credits paid of a line (one wallet). */
+export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
+  const c = e.split?.covered;
+  return c ? micro(c.modelUsd + c.computeUsd + c.networkUsd) : 0;
+};
+/** What a line used: its charge, and the part a period's credits paid. */
+export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
 
 /** A run's step booked on its own line before its final one (FOL-713
  *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
@@ -258,7 +265,7 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
  *  one definition of "usage" every report and the admin console count. */
 export function isUsage(e: LedgerEntry): boolean {
   const r = entryReason(e);
-  return e.usd < 0 && (r === "usage" || r === "pod");
+  return spentUsd(e) > 0 && (r === "usage" || r === "pod");
 }
 
 /** What the account burns: usage and the daily fees. Not an expiry (credit
@@ -266,7 +273,7 @@ export function isUsage(e: LedgerEntry): boolean {
  *  went back), not an operator's correction. */
 export function isBurn(e: LedgerEntry): boolean {
   const r = entryReason(e);
-  return e.usd < 0 && (r === "usage" || r === "pod" || r === "fee");
+  return spentUsd(e) > 0 && (r === "usage" || r === "pod" || r === "fee");
 }
 
 /** A line as a statement names it — from its reason, never from guessing
@@ -747,6 +754,8 @@ export async function recordRunCost(
     /** FOL-595: the member who pays (the run record's payer), written on
      *  the line. Absent: unattributed. */
     payer?: string | null;
+    /** When the run began: the period that pays for it, once its hold is gone. */
+    startedAt?: string;
   },
 ): Promise<LedgerEntry | null> {
   const m = asMeter(meter);
@@ -805,9 +814,9 @@ export async function recordRunCost(
         })()
       : {}),
   };
-  // The model leg may be Claude, which this line cannot tell: top-up's.
+  // The whole of it drawn as the run was admitted: on both kinds of credit.
   const write = billing().appendCharge;
-  const landed = write ? await write(tenant, entry, { topUpOnlyUsd: price.modelUsd }) : (await append(tenant, entry)) ? entry : null;
+  const landed = write ? await write(tenant, entry, { startedAt: attribution?.startedAt }) : (await append(tenant, entry)) ? entry : null;
   if (landed && !databaseEnabled()) {
     // Preserve the historical receipt even if an operator later rotates the ledger.
     writeFileWhole(path.join(accountDir(tenant), "billed", runId), runId, true);

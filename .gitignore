@@ -100,6 +100,7 @@ data/
 /tests/one-wallet-room.test.ts
 /tests/one-wallet-claude.test.ts
 /tests/one-wallet-draw.test.ts
+/tests/one-wallet-load.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
 /tests/tracked-customers-hosted.test.ts

@@ -21,11 +21,10 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { deleteAccountResource, ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
+import { deleteAccountResource, ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, endPod, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
 import { engineProgram, hostedBrowserDefault } from "./browser-default.ts";
 import { browserImage } from "./browser-k8s.ts";
-import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { BROWSE_APP, BROWSE_PORT, BROWSE_SUBDOMAIN, browsePodName, leaseHash } from "./browse-door.ts";
 import { GALLERY } from "./gallery.ts";
@@ -349,14 +348,11 @@ async function deleteAndBill(name: string, tenant: string | null, createdAt: str
   // always recorded as 0). A pod that cannot answer is recorded as 0, as the
   // account pods are.
   const net = netOf(tenant && createdAt ? await podNetIO(name) : null);
-  const gone = await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
-  if (!tenant || !createdAt) return;
-  // Not deleted: not charged as ended, its hold kept (Codex r4).
-  if (gone.status !== 0) return;
+  const remove = async () => (await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"])).status === 0;
+  if (!tenant || !createdAt) return void (await remove());
   const secs = Math.max(1, (Date.now() - Date.parse(createdAt)) / 1000);
-  const line = await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).then(() => true).catch(() => null);
-  // On the ledger: its hold goes (FOL-784); a write that failed keeps it for the sweep.
-  if (line) await releaseOneOffPod(tenant, "browse", name);
+  // Not ended: not charged, its hold kept (Codex r4), left to the orphan sweep.
+  await endPod(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }, remove).catch(() => false);
 }
 
 /** The step is over: its browse pod goes, billed for the time it held. */
