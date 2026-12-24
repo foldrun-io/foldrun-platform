@@ -33,7 +33,7 @@ import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
+import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PaidNotice, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { bedrockOffer, claudePoolFirst, managedBedrock, notBelow } from "./bedrock-catalogue.ts";
@@ -1145,6 +1145,8 @@ export class UsageReader {
 /** One admitted call: feed it the reply, then finish it exactly once. */
 export interface MeteredCall {
   paidFromCredits?: true;
+  /** Why, where the subscription was asked first. */
+  paidNotice?: PaidNotice;
   id: string;
   provider: SupplyProviderName;
   model: string;
@@ -1562,6 +1564,9 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
+/** The logins could not take the subscription's call. One id an hour: a client says it once. */
+const busyNotice = (now = Date.now()): PaidNotice => ({ id: `top-up-pays-busy-${Math.floor(now / 3_600_000) * 3_600_000}`, text: "Claude is busy for your plan right now, so your top-up credits pay for this request, at the standard price. Your plan pays again as soon as it is free.", why: "Claude was busy for the plan" });
+
 type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute; /** Held on a period's credits, at the discount. */ credits?: true };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
@@ -1708,6 +1713,7 @@ async function admit(
   // A just-completed top-up may still be absent from standingOf's cache.
   // A paid Claude key, like pooled overage, checks fresh funds under the lock.
   let paidFromCredits = !routing && claudeMessage && who.credentialSource === "paid";
+  let paidNotice: PaidNotice | undefined;
   const cover = !routing && directClaude && who.planCover !== false ? await deps.planCover(who.tenant, provider) : null;
   if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
   const onPlan = cover?.kind === "covered";
@@ -1867,6 +1873,7 @@ async function admit(
         }
         if (onCredits && who.loginsBusy) {
           paidFromCredits = true;
+          paidNotice = busyNotice();
           return onExtra(PAYG_TOPUP_REASON);
         }
         const coverAt = (estimateUsd: number) => deps.planCover(who.tenant, provider, { model: subscription.read.model, estimateUsd, ...(pooledClaude ? { pooled: true } : {}) });
@@ -1894,6 +1901,7 @@ async function admit(
         if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold, again.credits) };
         if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
           paidFromCredits = true;
+          if (again.kind === "wallet") paidNotice = again.notice;
           const limit = again.kind === "wallet" ? again.limit : undefined;
           const got = await onExtra(PAYG_TOPUP_REASON, limit);
           // Out of top-up too: when the subscription's credits come back is said first.
@@ -1956,6 +1964,7 @@ async function admit(
   };
   const call: MeteredCall = {
     ...(paidFromCredits || (fast && !exempt) ? { paidFromCredits: true } : {}),
+    ...(paidNotice ? { paidNotice } : {}),
     id: held.id,
     provider,
     model: read.model,

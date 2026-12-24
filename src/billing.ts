@@ -346,9 +346,12 @@ export interface OperatorWaive {
 /** `credits` on covered: the period's credits pay the call at this margin,
  *  and it is counted in that period. `oneWallet` on wallet: such a period had
  *  no room, so top-up pays the real price (docs/one-wallet-plan.md). */
+/** Why top-up pays a call the subscription was asked for, once by its id:
+ *  `text` to the person, `why` in a run's record. Without figures. */
+export interface PaidNotice { id: string; text: string; why: string }
 /** What Claude is sold on to an organization (claudeTerms). */
 export type ClaudeTerms = "credits" | "top-up" | "old";
-export type PlanCover = { kind: "covered"; credits?: { margin: number; subPeriod: string } } | { kind: "wallet"; creditUsed?: true; limit?: string; oneWallet?: true } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
+export type PlanCover = { kind: "covered"; credits?: { margin: number; subPeriod: string } } | { kind: "wallet"; creditUsed?: true; limit?: string; oneWallet?: true; notice?: PaidNotice } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
 
 /** An account pod's session (search, browser) as it is charged: its life,
  *  its bytes, and the prices stamped on it when it was made. */
@@ -602,12 +605,30 @@ export type CreditError = {
   type: "credits_empty" | "subscription_credit_used";
   message: string;
   needs: { balance: "credits" | "subscription_credit"; name?: string };
-  balances: { credits: number; subscription_credit: number | null };
-  plan_adds: { credits: number; subscription_credit: number } | null;
+  /** On one wallet: without `subscription_credit`, and to who may see the
+   *  organization's money alone. */
+  balances?: { credits: number; subscription_credit?: number | null };
+  /** Not on one wallet. */
+  plan_adds?: { credits: number; subscription_credit: number } | null;
   top_up_url: string;
-  /** One wallet: the same facts as GET /v1/usage's `wallet`. */
+  /** One wallet: the same facts as GET /v1/usage's `wallet`, to who may see
+   *  the organization's money; to any other caller, who pays now and when a
+   *  full limit comes back. */
   wallet?: OneWallet;
+  walletState?: WalletState;
 };
+
+/** One wallet, without figures: for a caller limited to some projects. */
+export interface WalletState {
+  paidFrom: OneWallet["paidFrom"];
+  limitReached: OneWallet["limitReached"];
+  /** When the full limit comes back; null: none is full, or the plan ends. */
+  resetsAt: string | null;
+  /** The weekly limit's next reset, full or not; null without a subscription. */
+  weekResetsAt: string | null;
+  /** Whether a bigger plan is on sale to this organization. */
+  biggerPlan: boolean;
+}
 
 /** `unsaid`: the line did not reach the person, so its day is free again. */
 export interface LowCreditsNotice { text: string; unsaid(): Promise<void> }
@@ -705,7 +726,7 @@ export interface Billing {
   /** One wallet: what the subscription's credits may still pay for anything
    *  but Claude, beside `toppedUpUsd`; 0 for any other organization. `limit`,
    *  with nothing left: which limit is reached and when it resets. */
-  subscriptionLeft?(tenant: string): Promise<{ usd: number; limit?: string }>;
+  subscriptionLeft?(tenant: string): Promise<{ usd: number; limit?: string; comesBack?: boolean }>;
   /** Write a charge that is not a Claude call, paid from the subscription's
    *  credits first on one wallet, then top-up; `topUpOnlyUsd` of it from
    *  top-up alone. The line as written, null when it is there already.

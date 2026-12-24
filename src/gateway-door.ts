@@ -53,6 +53,7 @@ import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest,
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type ClaudeTerms, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
+import { noteMoneyScope, withMoneyScope } from "./money-scope.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit, takeToken } from "./cache.ts";
@@ -447,6 +448,12 @@ export function setGatewayKeyLookupForTests(fn: Parameters<typeof setKeyLookupFo
 export interface GatewayRefusal { status: number; message: string; reason: string; tenant?: string; keyId?: string }
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
+  const got = await authenticateKeys(headers, now);
+  if ("who" in got) noteMoneyScope(got.who.wide === true || got.who.seesBalance === true);
+  return got;
+}
+
+async function authenticateKeys(headers: http.IncomingHttpHeaders, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const keys = presentedKeys(headers);
   if (!keys.length) return { status: 401, message: NO_KEY_SENT, reason: "no_key" };
   // Both headers: the first that opens the door wins; else the refusal of
@@ -631,7 +638,7 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
 /** The account's figures for the status line, kept per account this long:
  *  they read the ledger, and the line needs no fresher number. */
 const ACCOUNT_LINE_MS = 30_000;
-const accountLineCache = new Map<string, { at: number; v: AccountLine | null; notice?: { id: string; text: string } }>();
+const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
 type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage" | "subscriptionCredit" | "topUpUrl" | "wallet">;
 
 /** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
@@ -653,7 +660,6 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
   if (hit && now - hit.at < ACCOUNT_LINE_MS) return hit.v;
   const b = billing();
   let v: AccountLine | null = null;
-  let notice: { id: string; text: string } | undefined;
   // The light read made for this (no ledger; Codex): the database's balance
   // sum, the live plan and its allowance.
   if (b.walletLine && b.enabled()) {
@@ -674,23 +680,14 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           ...(w.topUpUrl ? { topUpUrl: w.topUpUrl } : {}),
           ...(w.wallet ? { wallet: w.wallet } : {}),
         };
-        notice = w.notice;
       }
     } catch (err) {
       opsError("gateway.usage_account_not_read", err);
     }
   }
   if (accountLineCache.size >= 10_000) accountLineCache.clear();
-  accountLineCache.set(tenant, { at: now, v, ...(notice ? { notice } : {}) });
+  accountLineCache.set(tenant, { at: now, v });
   return v;
-}
-
-/** The headers of an answer top-up pays because a limit is full: one sentence
- *  and an id that lasts until the limit resets, so a client says it once. */
-async function topUpPaysHeaders(tenant: string): Promise<Record<string, string>> {
-  await accountLineOf(tenant, Date.now());
-  const n = accountLineCache.get(tenant)?.notice;
-  return n ? { "x-foldrun-notice": encodeURIComponent(n.text), "x-foldrun-notice-id": n.id } : {};
 }
 
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
@@ -2372,7 +2369,7 @@ export interface ModelCallOptions {
    *  separately from the requesting round. */
   secondModel?: boolean;
   /** Told who pays each call sent, for a run's trace. */
-  paidBy?: (payer: "subscription credits" | "top-up credits") => void;
+  paidBy?: (payer: "subscription credits" | "top-up credits" | `top-up credits: ${string}`) => void;
   /** A test run's call made by the door itself (a second model): held to
    *  read-safe hosts, so never sent on a subscription login (FOL-549). */
   testRun?: boolean;
@@ -4510,7 +4507,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (upstream.ok && provider === "anthropic") metered?.servedBy(bedrockCall ? "bedrock" : onApi ? "api" : pooled || credential?.authorization ? "login" : "api");
   if (!upstream.ok) { /* nothing is charged */ }
   else if (onCredits) opts.paidBy?.("subscription credits");
-  else if (admission && "routes" in admission && admission.routes) opts.paidBy?.("top-up credits");
+  else if (admission && "routes" in admission && admission.routes) opts.paidBy?.(metered?.paidNotice ? `top-up credits: ${metered.paidNotice.why}` : "top-up credits");
   const settlement = metered && !upstream.ok
     ? await metered.finish(upstream.status, true).catch((e) => { opsError("gateway.close_failed", e); })
     : undefined;
@@ -4536,7 +4533,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (metered?.paidFromCredits && upstream.ok) {
     out["foldrun-paid-from"] = "credits";
     // The operator's own notice stays; this one is on the next answer again.
-    if (!res.hasHeader?.("x-foldrun-notice")) Object.assign(out, await topUpPaysHeaders(who.tenant).catch(() => ({})));
+    const n = metered.paidNotice;
+    if (n && !res.hasHeader?.("x-foldrun-notice")) Object.assign(out, { "x-foldrun-notice": encodeURIComponent(n.text), "x-foldrun-notice-id": n.id });
   }
   upstream.headers.forEach((v, k) => {
     if (!DROP_BACK.test(k)) out[k] = v;
@@ -6154,7 +6152,7 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       } catch {
         /* no notice on this answer */
       }
-      handle(req, res).catch((err) => {
+      withMoneyScope(() => handle(req, res)).catch((err) => {
         // The database not answering is an outage to wait out, said as one:
         // a 503 with Retry-After, which Claude Code retries, and nothing was
         // sent to the provider (admission comes first). Anything else is ours.
