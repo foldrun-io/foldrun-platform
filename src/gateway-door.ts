@@ -67,8 +67,9 @@ import { addTools } from "./add-tools.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
-import { collectAnthropicMessage, ProviderStreamError } from "./anthropic-stream.ts";
-import { betasFor, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
+import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
+import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
+import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -232,11 +233,6 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
   };
 }
 
-/** What it does not hand back: hop-by-hop, and what names the platform's own
- *  Anthropic organisation and rate state. */
-// x-foldrun-notice*: the operator's notice is the gateway's own (FOL-402); an upstream never sets or replaces it.
-const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|content-length|set-cookie|anthropic-organization-id|anthropic-workspace-id|anthropic-ratelimit-.*|retry-after-ms|foldrun-paid-from|x-foldrun-notice(-id)?)$/i;
-
 const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 423: "permission_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
 
 /** The 503s that are a real wait for Claude. Claude Code answers any
@@ -270,15 +266,21 @@ function noteCaller(res: http.ServerResponse, c: Caller): void {
 /** A refusal's reason, as one word an operator can count. */
 const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized", 402: "payment_required", 403: "forbidden", 404: "not_found", 413: "too_large", 429: "rate_limited", 500: "error", 502: "upstream_error", 503: "unavailable" };
 
-/** The id of a refusal the gateway makes itself (FOL-402): what a successful
- *  call carries as `request-id` (the provider's, passed through), a refusal
- *  carries too, so a person can quote one id for either. `req_fr_` marks it
- *  as foldrun's own, never a provider's. It is in the body (`request_id`,
- *  Anthropic's shape), in the `request-id` header (not on a reply already
- *  committed to 200, whose headers are gone) and in the `gateway.refused`
- *  log line, so an id a caller quotes finds the refusal. */
-function refusalId(): string {
-  return `req_fr_${crypto.randomBytes(12).toString("base64url")}`;
+/** Each request's id (FOL-402, FOL-506): foldrun's own, on every answer —
+ *  a message, a stream, a refusal — in the `request-id` header, in a
+ *  refusal's body (`request_id`, Anthropic's shape) and in the log lines, so
+ *  the one id a caller quotes finds the call. A provider's id stays in the
+ *  operator's log (`upstreamId`). A round of the tool loop answers under its
+ *  caller's id. */
+const requestIds = new WeakMap<object, string>();
+function requestIdOf(res: http.ServerResponse): string {
+  let id = requestIds.get(res);
+  if (!id) {
+    id = newRequestId();
+    requestIds.set(res, id);
+    if (!res.headersSent) res.setHeader?.("request-id", id);
+  }
+  return id;
 }
 
 /** An error in Anthropic's own shape, which every client already parses.
@@ -298,7 +300,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     if (extra["x-should-retry"] === "false" || reason === "not_claude_code") res.batchRetryable = false;
     else if (status === 503 && reason === "supply_busy") res.batchRetryable = true;
   }
-  const requestId = refusalId();
+  const requestId = requestIdOf(res);
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
     // plain identifier the check chose, never the caller's text.
@@ -2175,6 +2177,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   res.on("close", () => {
     if (!res.writableFinished) gone = true;
   });
+  requestIdOf(res);
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = (req.url ?? "/").split("?")[0]!;
   // A request that sends `foldrun-server-tools: none` is told so on every answer, whatever the route or error.
@@ -2213,7 +2216,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // tool a gateway says it runs, so an account without it is never offered a tool that would only refuse (FOL-303).
   const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !/^code_(run|execution)_/.test(t)).join(","));
   if (known) sayTools(false);
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
+  // An Anthropic SDK route foldrun does not serve: what to do instead (FOL-510).
+  const unserved = known ? null : unservedSdkRoute(pathname, true);
+  if (unserved) return fail(res, 404, unserved, { "x-should-retry": "false" }, "route_not_offered");
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`, { "x-should-retry": "false" });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
   const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
@@ -2279,6 +2285,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // and the free routes included — none of those are held by a dollar
   // limit). A real rate limit is a 429 with Retry-After: waiting does help.
   const rate = await rateLimit(`gw:${who.keyId}`, limits().rpm, 60);
+  // The caller's own limit, on every answer from here on (FOL-510): this
+  // key's, or its organization's where that one is nearer. Never the
+  // provider's: those headers do not pass (gateway-boundary.ts).
+  sayRequestLimit(res, limits().rpm, rate.remaining, rate.retryAfter * 1000);
   if (!rate.allowed) return fail(res, 429, `this key has reached its limit of ${limits().rpm} requests a minute`, { "retry-after": String(rate.retryAfter) });
   const slot = await takeSlot(who.keyId, limits().concurrency);
   if (!slot.ok) return fail(res, 429, `this key already has ${limits().concurrency} calls open at once`, { "retry-after": "2" }, "too_many_open");
@@ -2313,19 +2323,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
     if (rpm > 0) {
       const org = await takeToken(who.tenant, rpm);
       if (gone || res.destroyed) return;
-      // The limit headers go on the refusal only: on an answered call the
-      // provider's own rate headers are stripped, and names that look like
-      // them would read as the login's numbers leaking (tests above).
+      if (org.remaining < rate.remaining || !org.allowed) sayRequestLimit(res, rpm, org.remaining, org.resetMs);
       if (!org.allowed) return fail(res, 429, `Your organization has reached its limit of ${rpm} requests a minute. Wait briefly and try again.`, {
         "retry-after": String(org.retryAfter),
-        "anthropic-ratelimit-requests-limit": String(rpm),
-        "anthropic-ratelimit-requests-remaining": String(org.remaining),
-        "anthropic-ratelimit-requests-reset": new Date(Date.now() + org.resetMs).toISOString(),
       }, "org_rpm");
     }
   }
   const q = (req.url ?? "").indexOf("?");
   return serveModelCall(req, res, who, { toolCallExtras, method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
+}
+
+/** The requests-a-minute limit nearest to the caller, in Anthropic's header
+ *  names, which every SDK and dashboard already reads. */
+function sayRequestLimit(res: http.ServerResponse, limit: number, remaining: number, resetMs: number): void {
+  res.setHeader("anthropic-ratelimit-requests-limit", String(limit));
+  res.setHeader("anthropic-ratelimit-requests-remaining", String(remaining));
+  res.setHeader("anthropic-ratelimit-requests-reset", new Date(Date.now() + resetMs).toISOString());
 }
 
 // A batch the account cannot pay for is refused at create, as a direct call
@@ -2703,6 +2716,8 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   const t0 = Date.now();
   const sock = req.socket;
   const out0 = sock?.bytesWritten ?? 0;
+  const requestId = requestIdOf(res);
+  const traceId = traceIdOf(req.headers);
   const declared = /^\d{1,12}$/.test(String(req.headers["content-length"] ?? "")) ? Number(req.headers["content-length"]) : undefined;
   res.once("close", () => {
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: loggedStatus(res), note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
@@ -2714,11 +2729,13 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
       recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? loggedStatus(res) : 0, ms, shape });
       const who2 = clientOf(req.headers["user-agent"]);
       const callId = crypto.randomUUID();
-      recordGatewayCallRow({ id: callId, tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? loggedStatus(res) : 0, ms, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
+      recordGatewayCallRow({ id: callId, tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? loggedStatus(res) : 0, ms, requestId, traceId: traceId ?? null, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
       if (seen.tap) { const st = seen.tap.toolInputs(); if (st.length) void recordTraceSteps(who.tenant, callId, who2.client, st); }
-      opsLog("info", "gateway.call", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? loggedStatus(res) : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
+      opsLog("info", "gateway.call", { requestId, traceId, upstreamId: seen.upstreamId, tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? loggedStatus(res) : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
     }
     opsLog(outcome === "complete" || outcome === "refused" ? "info" : "warn", "gateway.call_end", {
+      requestId,
+      traceId,
       tenant: who.tenant,
       key: who.keyId,
       country: countryOf(req.headers),
@@ -2743,6 +2760,7 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   // `gateway.refused` with no account (21 Dec 2026, supply_busy alarm, the
   // runs could only be found by time). Name it here when the door has not.
   if (!callers.has(res)) noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: opts.fromLease ? "egress" : "gateway" });
+  requestIdOf(res);
   watchCall(req, res, who, opts);
   return serveModelCallRouted(req, res, who, opts);
 }
@@ -2771,6 +2789,8 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
+  const droppedBetas = droppedBetaNames(req.headers);
+  if (droppedBetas.length && !res.headersSent) res.setHeader?.("foldrun-dropped-betas", droppedBetas.join(","));
   let body = kept.body ?? raw;
   const json = body === raw ? parsed : jsonObject(body);
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
@@ -3124,6 +3144,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const cap = new CaptureResponse(!!opts.batch);
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
+    requestIds.set(cap, requestIdOf(res));
     rounds.add(cap);
     cap.on("close", () => rounds.delete(cap));
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, toolCallExtras, body: Buffer.from(JSON.stringify(b)), isGone }, mediaReady).catch((err) => {
@@ -3157,7 +3178,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       // What the door saw of this round is on the capture, not on the caller's response that watchCall reads
       // (FOL-581): the caller's request is the first round's; the last round's reply is what the caller got.
       const seen = observed.get(cap);
-      if (seen) { const o = observe(res); if (o.request === undefined) o.request = seen.request; o.tap = seen.tap; o.provider = seen.provider; o.model = seen.model; }
+      if (seen) { const o = observe(res); if (o.request === undefined) o.request = seen.request; o.tap = seen.tap; o.provider = seen.provider; o.model = seen.model; o.upstreamId = seen.upstreamId; }
     })();
     return { status: head.status, headers: head.headers, chunks, cancel };
   };
@@ -3208,10 +3229,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   };
   const passBack = (h: Record<string, string>) => {
     const out: Record<string, string> = {};
-    if (json.speed === "fast" && h["retry-after"]) out["retry-after"] = h["retry-after"];
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
-    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from", "x-foldrun-notice", "x-foldrun-notice-id"]) if (h[k] && !(k.startsWith("x-foldrun-notice") && res.hasHeader("x-foldrun-notice"))) out[k] = h[k]!;
-    if (opts.batch && h["retry-after"]) out["retry-after"] = h["retry-after"];
+    // How long a refusal says to wait, and whether to: the door's own words (gateway-boundary.ts).
+    for (const k of ["retry-after", "x-should-retry", "foldrun-media-to-text", "foldrun-paid-from", "x-foldrun-notice", "x-foldrun-notice-id"]) if (h[k] && !(k.startsWith("x-foldrun-notice") && res.hasHeader("x-foldrun-notice"))) out[k] = h[k]!;
     return out;
   };
   const log = (ran: Ran, vias: string[], stream: boolean) => {
@@ -4534,7 +4554,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (bedrockCall) return fail(res, 503, "The model is temporarily unavailable.", { "retry-after": "5" }, "unavailable");
       return fail(res, 502, "the model could not be reached. Try again in a moment", free ? { [UNSENT]: "1" } : {}, reason);
     }
-    opsLog("warn", "gateway.upstream_retry", { provider, status: reply ? reply.status : 0, ...(code ? { code } : {}), tenant: who.tenant, key: who.keyId });
+    opsLog("warn", "gateway.upstream_retry", { requestId: requestIdOf(res), upstreamId: reply ? upstreamIdOf(reply.headers) : undefined, provider, status: reply ? reply.status : 0, ...(code ? { code } : {}), tenant: who.tenant, key: who.keyId });
     if (reply) {
       await reply.body?.cancel().catch(() => {});
       if (pooled) {
@@ -4621,6 +4641,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     quiet();
   }
 
+  const upstreamId = upstreamIdOf(upstream.headers);
+  observe(res).upstreamId = upstreamId;
+  // A round of the tool loop is one of several calls under one request id.
+  if (res instanceof CaptureResponse) opsLog("info", "gateway.upstream_round", { requestId: requestIdOf(res), upstreamId, provider, status: upstream.status, tenant: who.tenant });
   // The login that carried it hears what came back (its limits ride on
   // every reply), without holding the reply up.
   if (onLogin) void recordProviderLogin(provider, onLogin.id, upstream);
@@ -4643,22 +4667,19 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
   if (xlate) {
     try {
-      await relayTranslated(res, upstream, xlate, metered, who.tenant, quiet, abort.signal);
+      await relayTranslated(res, upstream, xlate, metered, { provider, model: loggedModel, tenant: who.tenant, key: who.keyId, requestId: requestIdOf(res), upstreamId }, quiet, abort.signal);
     } finally {
       clearTimeout(idle);
     }
     return;
   }
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = answerHeaders(upstream.status, upstream.headers);
   if (metered?.paidFromCredits && upstream.ok) {
     out["foldrun-paid-from"] = "credits";
     // The operator's own notice stays; this one is on the next answer again.
     const n = metered.paidNotice;
     if (n && !res.hasHeader?.("x-foldrun-notice")) Object.assign(out, { "x-foldrun-notice": encodeURIComponent(n.text), "x-foldrun-notice-id": n.id });
   }
-  upstream.headers.forEach((v, k) => {
-    if (!DROP_BACK.test(k)) out[k] = v;
-  });
   // The model list: Anthropic's own, so it named models foldrun has no price
   // for, and a call to one was refused (claude-haiku-4-5, claude-sonnet-4-6
   // on dev, 25 Nov 2026). On foldrun's price list only, the list is what can
@@ -4719,7 +4740,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The format the reply is read as, the same for the client, the meter,
   // the trace and the pool: a collected stream is a stream, labelled or not.
   const replyType = collect && upstreamType === "" ? "text/event-stream" : upstream.headers.get("content-type");
-  if (!collect) res.writeHead(upstream.status, out);
+  if (!collect && upstream.ok) res.writeHead(upstream.status, out);
   metered?.start(replyType);
   const tap = pathname === "/v1/messages" ? new ReplyTap(replyType, traceActive(who.tenant)) : null;
   if (tap) { const o = observe(res); o.tap = tap; o.provider = String(provider); o.model = String(loggedModel ?? ""); }
@@ -4760,7 +4781,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // so the call is settled as failed (free), while the provider's real
     // usage still counts on the login (tell). A caller that hung up
     // mid-collection is charged what it used, as a streaming caller would be.
-    let failure: { status: number; message: string; extra: Record<string, string>; type?: string; provider: boolean } | undefined;
+    let failure: { status: number; message: string; extra: Record<string, string>; type?: string; provider: boolean; upstreamStatus?: number } | undefined;
     // Nothing reaches the caller until the whole message is in, so a long
     // reply is kept alive as every other JSON reply of the door is (FOL-719):
     // past JSON_COMMIT_MS it is answered 200 and fed whitespace, under
@@ -4774,7 +4795,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const keep = jsonKeepAlive(res, {
       captured: res instanceof CaptureResponse,
       afterMs: Math.max(0, commitMs - (Date.now() - callStarted)),
-      headers: Object.fromEntries(Object.entries(out).filter(([k]) => k.startsWith("foldrun-") || k === "request-id")),
+      headers: Object.fromEntries(Object.entries(out).filter(([k]) => k.startsWith("foldrun-"))),
     });
     try {
       if (!upstream.body) throw new Error("empty provider stream");
@@ -4789,11 +4810,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     } catch (err) {
       if (!isGone() && !res.destroyed) {
         if (err instanceof ProviderStreamError) {
-          // The provider's own refusal, in its own type and words, marked as
+          // The provider's own refusal, said as any refusal of its is, marked as
           // the provider's (PROVIDER_SAID) as a translated provider's is, so
           // a caller inside the door (the advisor) reads its overload as one.
-          failure = { status: err.status, message: err.message, type: err.type, provider: true,
-            extra: { [PROVIDER_SAID]: providerReason(err.status, err.type, "", err.message) } };
+          const reason = providerReason(err.status, err.type, "", err.message);
+          const told = publicError({ status: err.status, type: err.type, message: err.message, reason, claude: provider === "anthropic" });
+          logStreamError(reason, { provider, model: loggedModel, tenant: who.tenant, key: who.keyId, requestId: requestIdOf(res), upstreamId });
+          failure = { status: told.status, message: told.message, type: told.type, provider: true, upstreamStatus: err.status,
+            extra: { [PROVIDER_SAID]: reason, ...(told.noRetry ? { "x-should-retry": "false" } : {}) } };
         } else {
           const timeout = providerTimedOut(abort.signal, err);
           failure = { status: timeout ? 504 : 502, message: timeout ? "the model provider timed out" : "the model provider did not return a complete message", provider: false, extra: {} };
@@ -4806,7 +4830,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // record follow, as on the relay below, never holding the answer back.
     if (json !== undefined) keep.reply(upstream.status, { ...out, "content-type": "application/json" }, json);
     else if (!failure) keep.stop();
-    const settled = await metered?.finish(failure?.status ?? upstream.status, complete).catch((e) => (opsError("gateway.close_failed", e), undefined));
+    const settled = await metered?.finish(failure?.upstreamStatus ?? failure?.status ?? upstream.status, complete).catch((e) => (opsError("gateway.close_failed", e), undefined));
     if (failure && !res.destroyed) {
       // UNSENT only once the meter's close at nothing is written: an
       // unmetered call charged nothing; a close still retrying is left unsaid.
@@ -4818,22 +4842,47 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (failure.provider) fail(res, failure.status, failure.message, failure.extra, undefined, undefined, { type: failure.type }, { verbatim: true });
       else fail(res, failure.status, failure.message, failure.extra);
     } else keep.stop();
-    await tell(failure?.provider ? failure.status : upstream.status);
+    await tell(failure?.upstreamStatus ?? upstream.status);
     return;
+  }
+  if (!upstream.ok) {
+    // A provider's refusal is read whole and written again as foldrun's
+    // (FOL-506): the caller's own mistake in the provider's words, anything
+    // about foldrun's account or load in foldrun's.
+    const text = await readCapped(upstream, REFUSAL_MAX).catch((err) => {
+      if (providerTimedOut(abort.signal, err)) noteEnd(res, "timeout");
+      return null;
+    }) ?? "";
+    clearTimeout(idle);
+    await metered?.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
+    logUpstreamRefusal(upstream.status, text, { provider, model: loggedModel, tenant: who.tenant, key: who.keyId, requestId: requestIdOf(res), upstreamId });
+    if (!isGone() && !res.destroyed) {
+      const said = upstreamError(text);
+      const reason = upstreamReason(upstream.status, said.type, said.message);
+      const told = publicError({ status: upstream.status, ...said, reason, claude: provider === "anthropic" });
+      if (told.noRetry) out["x-should-retry"] = "false";
+      delete out["content-type"];
+      res.writeHead(told.status, { ...out, "content-type": "application/json", [PROVIDER_SAID]: reason });
+      res.end(JSON.stringify({ type: "error", error: { type: told.type, message: told.message }, request_id: requestIdOf(res) }));
+    }
+    return void (await tell());
   }
   if (!upstream.body) {
     complete = true;
     await metered?.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
-    if (!ok) logUpstreamRefusal(upstream.status, "", { provider, model: loggedModel, tenant: who.tenant, key: who.keyId });
     await tell();
     clearTimeout(idle);
     return void res.end();
   }
   const beat = (upstream.headers.get("content-type") ?? "").includes("text/event-stream") ? sseKeepAlive(res) : null;
-  // A refusal's body is kept as it goes past (the first REFUSAL_KEEP bytes),
-  // so the log can say WHY Anthropic said no — the client still gets every
-  // byte as it came, as it comes.
-  const refusal = ok ? null : refusalTap();
+  // An error the provider puts inside its stream is said in foldrun's words
+  // too (FOL-506); every other event passes byte for byte.
+  const events = beat ? errorEventFilter((e) => streamError(res, e, { provider, model: loggedModel, tenant: who.tenant, key: who.keyId, upstreamId })) : null;
+  const send = async (bytes: Uint8Array) => {
+    if (!bytes.length) return;
+    if (!res.write(bytes)) await drained(res);
+    beat?.wrote(bytes);
+  };
   try {
     for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
       // Each chunk restarts the idle timer, a direct Anthropic call's too: its
@@ -4844,10 +4893,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       metered?.feed(chunk);
       reader?.feed(chunk);
       tap?.feed(chunk);
-      refusal?.feed(chunk);
-      if (!res.write(chunk)) await drained(res);
-      beat?.wrote(chunk);
+      await send(events ? events.feed(chunk) : chunk);
     }
+    if (events) await send(events.end());
     complete = true;
   } catch (err) {
     // The caller left or the provider cut off: charged what it used so far
@@ -4858,7 +4906,6 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     clearTimeout(idle);
     await metered?.finish(upstream.status, complete).catch((e) => opsError("gateway.close_failed", e));
     res.end();
-    if (refusal) logUpstreamRefusal(upstream.status, refusal.text(), { provider, model: loggedModel, tenant: who.tenant, key: who.keyId });
     await tell();
   }
 }
@@ -4874,24 +4921,27 @@ function sentMaxTokens(body: Buffer | null): number {
   }
 }
 
-/** How much of a refusal's body is kept to read its reason: Anthropic's
- *  error is a few hundred bytes; a proxy's HTML page is cut here. */
-export const REFUSAL_KEEP = 16 * 1024;
+/** The most of a refusal's body that is read: Anthropic's error is a few
+ *  hundred bytes. A longer one is answered by its status alone. */
+const REFUSAL_MAX = 256 * 1024;
 
-/** Keeps the first REFUSAL_KEEP bytes of a reply that is passing through,
- *  and nothing past them. */
-export function refusalTap(): { feed: (chunk: Uint8Array) => void; text: () => string } {
-  const kept: Buffer[] = [];
-  let size = 0;
-  return {
-    feed(chunk) {
-      if (size >= REFUSAL_KEEP) return;
-      const part = Buffer.from(chunk.subarray(0, REFUSAL_KEEP - size));
-      kept.push(part);
-      size += part.length;
-    },
-    text: () => Buffer.concat(kept).toString("utf8"),
-  };
+type RefusedCall = { provider: string; model: string | null; tenant: string; key: string; requestId?: string; upstreamId?: string };
+
+/** `gateway.stream_error`: why a provider ended an answer it had begun, as
+ *  one of our words — its own are not sent on, and not logged. */
+function logStreamError(reason: UpstreamReason, who: RefusedCall): void {
+  const key = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(who.key) ? who.key : undefined;
+  opsLog("warn", "gateway.stream_error", { ...who, reason, key });
+}
+
+/** An error event as the caller is told it. */
+function streamError(res: http.ServerResponse, e: { type: string | null; message: string | null }, who: Omit<RefusedCall, "requestId">): { type: string; message: string; request_id: string } {
+  const status = providerErrorStatus(e.type);
+  const reason = upstreamReason(status, e.type, e.message);
+  const request_id = requestIdOf(res);
+  logStreamError(reason, { ...who, requestId: request_id });
+  const told: PublicError = publicError({ status, ...e, reason, claude: who.provider === "anthropic" });
+  return { type: told.type, message: told.message, request_id };
 }
 
 /** The error types Anthropic's API answers with (its errors page), the only
@@ -5003,13 +5053,13 @@ export function upstreamError(text: string): { type: string | null; message: str
 
 /** `gateway.upstream_refused`: the provider's status, its error type (when it
  *  is one of Anthropic's), and our word for why — never the message. */
-function logUpstreamRefusal(status: number, body: string, who: { provider: string; model: string | null; tenant: string; key: string }): void {
+function logUpstreamRefusal(status: number, body: string, who: RefusedCall, said?: UpstreamReason): void {
   const e = upstreamError(body);
   const kind = e.type && UPSTREAM_ERROR_TYPES.has(e.type) ? e.type : e.type ? "other" : undefined;
   // A run's call through the egress proxy has no key of its own (its `who`
   // says `runs:<tenant>`, which is not an id): left out, not counted dropped.
   const key = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(who.key) ? who.key : undefined;
-  opsLog(status >= 500 ? "error" : "warn", "gateway.upstream_refused", { provider: who.provider, status, kind, reason: upstreamReason(status, e.type, e.message), model: who.model, tenant: who.tenant, key });
+  opsLog(status >= 500 ? "error" : "warn", "gateway.upstream_refused", { provider: who.provider, status, kind, reason: said ?? upstreamReason(status, e.type, e.message), model: who.model, tenant: who.tenant, key, requestId: who.requestId, upstreamId: who.upstreamId });
 }
 
 interface Translated {
@@ -5247,7 +5297,15 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
 /** The provider's reply in Anthropic's format: its error as Anthropic's
  *  error, a stream through core's stream translator, a whole reply through
  *  its converter. Metered on the provider's own bytes, before translation. */
-async function relayTranslated(res: http.ServerResponse, upstream: Response, t: Translated, metered: MeteredCall | null, tenant: string, quiet: () => void, signal: AbortSignal): Promise<void> {
+async function relayTranslated(res: http.ServerResponse, upstream: Response, t: Translated, metered: MeteredCall | null, who: RefusedCall, quiet: () => void, signal: AbortSignal): Promise<void> {
+  const { tenant } = who;
+  // A reply that failed after it began: the provider's sentence, read for its reason and said as ours.
+  const broken = (message: string) => {
+    const reason = upstreamReason(400, null, message);
+    logStreamError(reason, who);
+    return brokenAnswerWords(message, reason);
+  };
+  const events = errorEventFilter((e) => ({ type: "api_error", message: broken(e.message ?? ""), request_id: requestIdOf(res) }));
   // A stream that names no content type (a subscription login's address
   // sends none) is still read as the stream that was asked for, or its usage
   // would go unread and the call stand at its estimate.
@@ -5276,11 +5334,15 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
     // budget are freed: FOL-549, Codex).
     // Which failure the provider said it was (its structured code too, as OpenAI's context_length_exceeded): a
     // caller inside the door (the advisor) tells the provider's overload from the door's own refusal by it.
-    const extra: Record<string, string> = { [UNSENT]: "1", [PROVIDER_SAID]: providerReason(upstream.status, saidType, saidCode, message) };
-    const ra = upstream.headers.get("retry-after");
-    if (ra) extra["retry-after"] = ra;
-    // The provider's words, as it said them (never rebranded).
-    return fail(res, upstream.status, message, extra, undefined, undefined, undefined, { verbatim: true });
+    const reason = providerReason(upstream.status, saidType, saidCode, message);
+    const extra: Record<string, string> = { [UNSENT]: "1", [PROVIDER_SAID]: reason };
+    const wait = retryAfterSeconds(upstream.headers.get("retry-after"));
+    if (wait) extra["retry-after"] = wait;
+    logUpstreamRefusal(upstream.status, text, who, reason);
+    const told = publicError({ status: upstream.status, type: null, message, reason, claude: false });
+    if (told.noRetry) extra["x-should-retry"] = "false";
+    // May quote the caller's own request, so it is never rebranded.
+    return fail(res, told.status, told.message, extra, undefined, undefined, undefined, { verbatim: true });
   }
   let complete = false;
   let beat: ReturnType<typeof sseKeepAlive> | null = null;
@@ -5309,7 +5371,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         const got = fromConverseEvents(events, t.model);
         if ("error" in got) {
           if (got.cut) complete = false;
-          return fail(res, 502, got.error, {}, undefined, undefined, undefined, { verbatim: true });
+          return fail(res, 502, broken(got.error), {}, undefined, undefined, undefined, { verbatim: true });
         }
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
         return void res.end(JSON.stringify(got.message));
@@ -5318,7 +5380,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         const got = collectResponse(Buffer.concat(chunks).toString("utf8"));
         if ("error" in got) {
           if (got.cut) complete = false;
-          return fail(res, 502, got.error, {}, undefined, undefined, undefined, { verbatim: true });
+          return fail(res, 502, broken(got.error), {}, undefined, undefined, undefined, { verbatim: true });
         }
         parsed = got.response;
       } else parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
@@ -5329,7 +5391,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         // The provider did not finish the reply in a way Anthropic's format
         // can say (FOL-211): its own reason, as an error, never a 200. The
         // tokens it did produce are charged as for any reply.
-        if (err instanceof UnfinishedReply) return fail(res, 502, err.message, {}, undefined, undefined, undefined, { verbatim: true });
+        if (err instanceof UnfinishedReply) return fail(res, 502, broken(err.message), {}, undefined, undefined, undefined, { verbatim: true });
         throw err;
       }
       await saveExtras(tenant, t.extras.entries());
@@ -5366,21 +5428,23 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
             continue;
           }
           if (upstreamEnded(t.wire, ev)) ended = true;
-          for (const e of machine.feed(ev)) {
-            if (!res.write(e)) await drained(res);
+          for (const said of machine.feed(ev)) {
+            const e = events.feed(Buffer.from(said));
+            if (e.length && !res.write(e)) await drained(res);
             beat?.wrote(e);
           }
         }
       }
       if (!ended) {
         // Charged at the estimate, as any reply cut off on the way.
-        res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply broke off before it ended — retry" } })}\n\n`);
+        res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply broke off before it ended" }, request_id: requestIdOf(res) })}\n\n`);
         noteEnd(res, "upstream_cut");
         return void res.end();
       }
       complete = true;
       await saveExtras(tenant, t.extras.entries());
-      for (const e of machine.finishStream()) res.write(e);
+      for (const e of machine.finishStream()) res.write(events.feed(Buffer.from(e)));
+      res.write(events.end());
       res.end();
     }
   } catch (err) {

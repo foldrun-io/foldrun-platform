@@ -414,7 +414,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await ended(b.id);
     const lines = await results(b.id);
     assert.equal(lines.retry.type, "succeeded");
-    assert.equal(lines.final.error.error.message, "busy");
+    assert.equal(lines.final.error.error.message, "Claude is busy right now. Please try again.");
     await configure("retries", null);
   });
 

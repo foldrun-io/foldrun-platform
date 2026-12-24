@@ -2611,6 +2611,10 @@ export const gatewayCalls = pgTable(
     stopReason: text("stop_reason"),
     /** Tool calls by family, e.g. {"browser":3}: closed words only. */
     families: jsonb("families"),
+    /** The answer's `request-id`, and the caller's own trace id (its W3C
+     *  `traceparent`), so either finds the call (FOL-510). */
+    requestId: text("request_id"),
+    traceId: text("trace_id"),
   },
   (t) => [index("gateway_calls_tenant_at_idx").on(t.tenant, t.at), index("gateway_calls_at_idx").on(t.at)],
 );

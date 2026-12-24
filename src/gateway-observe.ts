@@ -187,7 +187,7 @@ export class ReplyTap {
 }
 
 /** The request's body and the reply's tap, per response, until the call ends. */
-export const observed = new WeakMap<object, { request?: unknown; tap?: ReplyTap; provider?: string; model?: string }>();
-export function observe(res: object): { request?: unknown; tap?: ReplyTap; provider?: string; model?: string } {
+export const observed = new WeakMap<object, { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string }>();
+export function observe(res: object): { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string } {
   let o = observed.get(res); if (!o) { o = {}; observed.set(res, o); } return o;
 }

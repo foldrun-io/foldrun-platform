@@ -84,6 +84,89 @@ export const ALLOWED_BETAS: ReadonlySet<string> = new Set([
 /** Only a metered fast call may send the preview beta. */
 const FAST_BETA = "fast-mode-2026-02-01";
 
+/** Every other beta the Anthropic SDKs name (FOL-509), and what becomes of it
+ * here. With ALLOWED_BETAS ("passed") this is the whole list: a beta in an SDK
+ * release and in neither fails tests/gateway-betas.test.ts, so it is looked at
+ * once instead of being dropped unseen.
+ *
+ * - `served`: foldrun does this itself, on every model, so nothing is lost
+ *   when the header stays here (fast mode goes upstream on a fast call alone,
+ *   betasFor).
+ * - `refused`: not turned on. Named back to the caller in
+ *   `foldrun-dropped-betas`. The call still runs, because Claude Code and the
+ *   SDK helpers send betas they do not use; a request that does use one has a
+ *   field or a tool that is refused by name.
+ *
+ * Read from `@anthropic-ai/sdk` 1.23.0 (TypeScript) and `anthropic` 2.25.0
+ * (Python), 24 Dec 2026. `node scripts/sdk-betas.mjs <package folder>` lists
+ * what a newer release adds. */
+export const OTHER_BETAS: Readonly<Record<string, "served" | "refused">> = {
+  // foldrun's own server tools, files and batches.
+  "advisor-tool-2026-03-01": "served",
+  "code-execution-2025-05-22": "served",
+  "files-api-2025-04-14": "served",
+  "mcp-client-2025-11-20": "served",
+  "mcp-client-2026-09-15": "served",
+  "mcp-client-2026-11-21": "served",
+  "message-batches-2024-09-24": "served",
+  [FAST_BETA]: "served",
+  // The login's own header: the platform adds it when it uses a login.
+  "oauth-2025-04-20": "served",
+  // Changes an answer; not opened (each needs its price and its meter first).
+  "compact-2026-01-12": "refused",
+  "compact-2026-09-04": "refused",
+  "computer-use-2024-10-22": "refused",
+  "dev-full-thinking-2025-05-14": "refused",
+  "mcp-client-2025-04-04": "refused",
+  "message-threads-2026-08-12": "refused",
+  "mid-conversation-output-config-2026-07-01": "refused",
+  "model-context-window-exceeded-2025-08-26": "refused",
+  "output-128k-2025-02-19": "refused",
+  "output-300k-2026-03-24": "refused",
+  "resumption-2026-10-08": "refused",
+  "structured-outputs-2025-11-13": "refused",
+  "thinking-display-titles-2026-12-01": "refused",
+  // Spends or keeps state on the provider's account.
+  "fallback-credit-2026-06-01": "refused",
+  "fallback-credit-2026-07-01": "refused",
+  "server-side-fallback-2026-06-01": "refused",
+  "server-side-fallback-2026-07-01": "refused",
+  // Managed Agents and what belongs to them.
+  "agent-memory-2026-07-22": "refused",
+  "dreaming-2026-04-21": "refused",
+  "skills-2025-10-02": "refused", // container.skills; the Skills API needs no beta here
+  "managed-agents-2026-04-01": "refused",
+  "mcp-tunnels-2026-06-22": "refused",
+  // Anthropic's own organisation: admin, billing, identity, the Claude apps.
+  "admin-ip-allowlist-2026-10-22": "refused",
+  "admin-user-sign-out-2026-10-08": "refused",
+  "analytics-usage-cost-2026-08-24": "refused",
+  "ce-claude-code-managed-settings-2026-10-06": "refused",
+  "ce-connectors-2026-09-16": "refused",
+  "ce-plugins-2026-09-01": "refused",
+  "ce-project-tags-2026-10-09": "refused",
+  "efs-2026-10-01": "refused",
+  "experimental-claude-tag-2026-10-21": "refused",
+  "google-managed-data-controls-2026-09-01": "refused",
+  "oidc-federation-2026-04-01": "refused",
+  "platform-efs-attestation-2026-11-05": "refused",
+  "spend-limit-reads-2026-09-26": "refused",
+  "telemetry-destinations-2026-08-11": "refused",
+  "user-profiles-2026-03-24": "refused",
+  "user-profiles-2026-08-18": "refused",
+  "user-profiles-2026-09-04": "refused",
+  "user-profiles-billing-2026-10-01": "refused",
+  "webhooks-2026-10-07": "refused",
+};
+
+/** The betas a caller asked for that are not turned on here, for its
+ * `foldrun-dropped-betas` header: names from the list above only, so nothing a
+ * caller wrote comes back to it. A name in neither list is counted in the log
+ * (logDroppedBetas). */
+export function droppedBetaNames(incoming: IncomingHttpHeaders): string[] {
+  return betasFor(incoming).dropped.filter((b) => Object.hasOwn(OTHER_BETAS, b) && OTHER_BETAS[b] === "refused").sort();
+}
+
 const one = (v: string | string[] | undefined): string => (Array.isArray(v) ? v.join(",") : v ?? "");
 
 /** A caller's beta list read against ALLOWED_BETAS: what goes upstream, and
