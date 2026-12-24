@@ -108,6 +108,7 @@ export const BILLING_TESTS = new Set([
   "schema-hosted.test.ts",
   "admission-burst-billing.test.ts",
   "admission-load.test.ts",
+  "admission-load.test.ts",
   "plan-caps.test.ts",
   "plan-claude-only.test.ts",
   "wallet-only-models.test.ts",
