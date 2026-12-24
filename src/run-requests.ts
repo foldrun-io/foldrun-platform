@@ -22,9 +22,11 @@
 // connection) has its run's first write refused once a recovery took over: two
 // makers of one run id cannot both write it.
 //
-// Known limits. Session messages bound to the run id by a start that crashed
-// before its record cannot be claimed by its recovery (claimed_run is set): the
-// recovery is refused 409 and nothing is made, as before FOL-482. A workspace
+// Session messages bound to the run id by a start that crashed before its record
+// are taken again by its recovery, which names that run id (claimSessionMessages
+// forRun, FOL-467); no other turn gets them while the row is open.
+//
+// Known limits. A workspace
 // whose records are still files (its import pending) writes them unfenced.
 // File mode (no database) reads the run records and the note of deleted
 // ones (30 days); past that a deleted run's id is unused again there.

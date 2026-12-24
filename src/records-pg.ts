@@ -595,6 +595,9 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
             ? { text: "DELETE FROM run_requests WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND NOT made", values: [tenant, workspace, id] }
             : { text: "UPDATE run_requests SET made = true WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND NOT made", values: [tenant, workspace, id] },
           { text: "DELETE FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", values: [tenant, workspace, id] },
+          // The session messages it carried stay used (FOL-467): without this the hourly upkeep, finding no record, would
+          // take them for a start that never made its run. An undone run never carried them: they are freed.
+          ...(opts?.undone ? [] : [{ text: "UPDATE session_messages SET claim_token = NULL WHERE tenant = $1 AND workspace = $2 AND claimed_run = $3 AND claim_token IS NOT NULL", values: [tenant, workspace, id] }]),
         ],
         { fence: held.getStore() },
       );

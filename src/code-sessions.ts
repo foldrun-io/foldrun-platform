@@ -6,6 +6,7 @@
 //   mayUseSession   — may this person speak as, run under, or read the inbox of this session? Only its owner. A legacy id
 //                     is not usable by a new client.
 //   recipientOf     — may a message to this id be read by anyone here, and by whom? A sender is told the truth (FOL-611).
+//   noteInboxRead   — a client reads this id's inbox, so a message to it can arrive, registered or not (FOL-611).
 //   listRegistered  — the project's registered sessions, so an agent finds one without asking the person (FOL-437).
 //   grantTrust / revokeTrust / trusted — the grants, by the owner of the session that holds them.
 //   mayDeliverUnasked — design 4's rule: inbound grant, outbound grant, the message not `outside`, a receiver that enforces.
@@ -17,7 +18,7 @@ import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { listRunSummaries } from "../../foldrun-core/src/store.ts";
 import { db } from "./db.ts";
-import { projectLockName, SessionMessagesUnavailable } from "./session-messages.ts";
+import { KEEP_DAYS, projectLockName, SessionMessagesUnavailable } from "./session-messages.ts";
 
 const pool = () => {
   const p = db();
@@ -70,7 +71,8 @@ export class NoRecipient extends Error {
 /**
  * Who would read a message to `context` in this project: its registered owner, or null for a conversation nobody
  * registered (whoever continues it). Known without an owner: a run of the project belongs to it, it has sent a message
- * here (an outside agent's return address), or it has read one. Anything else throws NoRecipient, with one answer for
+ * here (an outside agent's return address), it was given one, or its inbox was read in the last 30 days by a caller who
+ * may start runs here (a client whose registration failed, or an older one that has none). Anything else throws NoRecipient, with one answer for
  * an id that does not exist and one that lives elsewhere, so nobody learns of a session outside the project.
  */
 export async function recipientOf(tenant: string, workspace: string, context: string): Promise<{ owner: string | null }> {
@@ -86,19 +88,43 @@ export async function recipientOf(tenant: string, workspace: string, context: st
   const seen = await pool().query(
     `SELECT 1 WHERE EXISTS (SELECT 1 FROM run_records WHERE tenant=$1 AND workspace=$2 AND (summary -> 'context' ->> 'key') = $3)
         OR EXISTS (SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND from_context=$4)
-        OR EXISTS (SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND claimed_run IS NOT NULL)`,
-    [tenant, workspace, key, context],
+        OR EXISTS (SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND claimed_run IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM platform_marks WHERE tenant=$1 AND kind='session-read' AND key=$5 AND updated_at > now() - make_interval(days => $6))`,
+    [tenant, workspace, key, context, readKey(workspace, context), KEEP_DAYS],
   );
   // A project whose runs are still files has them in no row above.
   if (seen.rows.length || (records(tenant, workspace) === null && listRunSummaries(tenant, workspace).some((r) => r.context?.key === key))) return { owner: null };
   throw new NoRecipient("session_unknown", context);
 }
 
-/** The project's registered sessions, the most recently opened first. */
+const readKey = (workspace: string, context: string) => `${workspace}/${contextKey(context)}`;
+
+/** A caller who may start runs here read the inbox of an id nobody registered. A poll writes at most once a day. */
+export async function noteInboxRead(tenant: string, workspace: string, context: string): Promise<void> {
+  await pool().query(
+    `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ($1, 'session-read', $2, '{}')
+     ON CONFLICT (tenant, kind, key) DO UPDATE SET updated_at = now() WHERE platform_marks.updated_at < now() - interval '1 day'`,
+    [tenant, readKey(workspace, context)],
+  );
+}
+
+/** The hourly upkeep's: an inbox nobody read for as long as a message is kept is forgotten. */
+export async function pruneInboxReads(): Promise<void> {
+  await db()?.query(`DELETE FROM platform_marks WHERE kind='session-read' AND updated_at < now() - make_interval(days => $1)`, [KEEP_DAYS]);
+}
+
+/** The project's registered sessions a message can reach, the most recently opened first: not one whose owner has left or
+ *  may no longer start runs here (recipientOf refuses it). */
 export async function listRegistered(tenant: string, workspace: string, limit = 50): Promise<{ context: string; owner: string; lastSeenAt: string }[]> {
+  const most = Math.max(1, Math.min(200, Math.floor(limit)));
+  const owners = (await pool().query<{ owner: string }>(`SELECT DISTINCT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND NOT archived`, [tenant, workspace])).rows.map((x) => x.owner);
+  if (!owners.length) return [];
+  const { sharedMember } = await import("./shared-agent.ts");
+  const here: string[] = [];
+  for (const owner of owners) if ((await sharedMember(tenant, workspace, owner))?.editor) here.push(owner);
   const r = await pool().query<{ context_id: string; owner: string; last_seen_at: Date }>(
-    `SELECT context_id, owner, last_seen_at FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND NOT archived ORDER BY last_seen_at DESC, context_id LIMIT $3`,
-    [tenant, workspace, Math.max(1, Math.min(200, Math.floor(limit)))],
+    `SELECT context_id, owner, last_seen_at FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND NOT archived AND owner = ANY($4::text[]) ORDER BY last_seen_at DESC, context_id LIMIT $3`,
+    [tenant, workspace, most, here],
   );
   return r.rows.map((x) => ({ context: x.context_id, owner: x.owner, lastSeenAt: new Date(x.last_seen_at).toISOString() }));
 }
