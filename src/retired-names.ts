@@ -9,7 +9,8 @@
 // request authorized before it has drained, so the name is not offered back (Codex).
 //
 // With a database, names are reused: its rows are removed in one transaction under the people lock, and
-// nothing here applies. Except a name billing still keeps money under (billing().nameKeepsMoney).
+// nothing here applies. What billing keeps on purpose (the ledger, the wallet) stays under the name, so one
+// with a balance, a debt or a saved card is not given out (billing().nameKeepsMoney).
 
 import fs from "node:fs";
 import path from "node:path";
