@@ -170,6 +170,25 @@ export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
 /** What a line used: its charge, and the part a period's credits paid. */
 export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
 
+/** What a renewed period paid back of each charge written before it began: the
+ *  give-back line's amount over the charges that wait on it, in the book's
+ *  order, as it was worked out (foldrun-admin subscription-draw.ts). */
+export function renewalPaid(book: LedgerEntry[]): Map<LedgerEntry, number> {
+  const out = new Map<LedgerEntry, number>();
+  for (const line of book) {
+    if (!(line.usd > 0) || !line.key?.startsWith(RENEWAL_PAID)) continue;
+    let left = line.usd;
+    for (const e of book) {
+      if (!(left > 0)) break;
+      if (!e.split?.awaits || e.split.awaits.closes !== line.receipt?.closes) continue;
+      const got = Math.min(left, e.split.awaits.usd);
+      left = micro(left - got);
+      out.set(e, got);
+    }
+  }
+  return out;
+}
+
 /** A run's step booked on its own line before its final one (FOL-713
  *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
  *  the run's money as much as its `kind: "run"` line. */
@@ -298,6 +317,7 @@ export function isBurn(e: LedgerEntry): boolean {
 /** A line as a statement names it — from its reason, never from guessing
  *  at the note. */
 export function ledgerLabel(e: LedgerEntry): string {
+  if (e.key?.startsWith(RENEWAL_PAID)) return "Given back: the renewed plan paid";
   const r = entryReason(e);
   switch (r) {
     case "usage":

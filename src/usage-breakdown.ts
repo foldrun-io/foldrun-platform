@@ -20,7 +20,7 @@
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { historicalMoveUsage } from "./project-move-usage.ts";
 import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { readLedger, entryReason, micro, spentUsd } from "./ledger.ts";
+import { readLedger, entryReason, micro, periodPaidUsd, spentUsd } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { callsInDays } from "./model-usage.ts";
 import { codeSecondsInDays } from "./code-jobs.ts";
@@ -320,7 +320,10 @@ export async function usageBreakdowns(
     };
   };
   const storageCredits = ledger.filter((e) => (e.note ?? "").startsWith("storage") && entryReason(e) === "fee").reduce((n, e) => n + spentUsd(e), 0) / creditUsd;
-  const billedUsd = ledger.filter((e) => e.kind !== "expire" && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e), 0);
+  // A plan sold in credits: its price bought the credits its use is counted in,
+  // so the two are never added.
+  const inCredits = credits?.wallet !== undefined || ledger.some((e) => periodPaidUsd(e) > 0);
+  const billedUsd = ledger.filter((e) => e.kind !== "expire" && !(inCredits && (e.key ?? "").startsWith("codingplan:")) && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e), 0);
 
   const meters: MeterLine[] = [
     { meter: "vcpu", quantity: r3(hours(comp.coreSecs)), unit: "vCPU-hour", rateCreditsPerUnit: rateCredits(rates, rates?.vcpuUsdPerHour), credits: 0 },
