@@ -67,7 +67,7 @@ export function runStateById(): (runId: string) => "live" | "over" | "unknown" {
 const isLive = (r: { status: string; stopRequested?: boolean }) =>
   (r.status === "running" || r.status === "queued" || r.status === "awaiting-approval") && !r.stopRequested;
 import { reapIdleSearchPods, fundSearchPods } from "./search-k8s.ts";
-import { busyAccountSegments, segmentIndex } from "./account-pod.ts";
+import { busyAccountSegments, segmentIndex, settleOwedPods } from "./account-pod.ts";
 import { withHousekeeping } from "./housekeeping.ts";
 import { reapIdleBrowserPods, fundBrowserPods } from "./browser-k8s.ts";
 import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
@@ -1658,6 +1658,9 @@ export async function housekeepingPass(now: number): Promise<void> {
   await sweepOrphanBrowsePods(tenantOfSeg)
     .then((n) => n && opsLog("info", "scheduler.browse_pods_swept", { count: n }))
     .catch((err) => opsError("scheduler.browse_pod_sweep_failed", err));
+  await settleOwedPods()
+    .then((n) => n && opsLog("info", "scheduler.owed_pods_charged", { count: n }))
+    .catch((err) => opsError("scheduler.owed_pods_failed", err));
   // Browse jobs (FOL-313) past their deadline — a worker lost them — and the
   // job pods of jobs that are over. Never billed: the call is priced per call.
   await sweepMediaReads()

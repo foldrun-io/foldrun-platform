@@ -19,7 +19,7 @@ import { processState } from "../../foldrun-core/src/process-state.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, listedPrice, offeredProviders, priceProblem } from "./model-gateway.ts";
@@ -28,7 +28,7 @@ import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
-import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { cloudPayerMark, dailyLimitUsd, isClaude, knownFunded, knownLimit, knownUnfunded, spendableUsd, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 import { offers, claudePoolReady, claudePoolFirst, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
@@ -424,7 +424,7 @@ async function readFunds(tenant: string): Promise<Funds> {
   const b = billing();
   if (!b.enabled()) return { usd: null, plan: null };
   const name = String(setting("models.supply.default_provider.plan") ?? "").trim();
-  const [usd, plan, cover] = await Promise.all([b.boughtBalanceUsd ? b.boughtBalanceUsd(tenant) : b.balanceUsd(tenant), b.livePlan?.(tenant) ?? null, (name && b.planCover?.(tenant, name)) || null]);
+  const [usd, plan, cover] = await Promise.all([name !== "anthropic" && b.subscriptionLeft ? spendableUsd(tenant) : b.boughtBalanceUsd ? b.boughtBalanceUsd(tenant) : b.balanceUsd(tenant), b.livePlan?.(tenant) ?? null, (name && b.planCover?.(tenant, name)) || null]);
   return { usd, plan, covered: cover?.kind === "covered" };
 }
 
@@ -670,7 +670,7 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model: strin
   // gateway decides its first call.
   // Operator-backed steps on named supply need the gateway's structured
   // 402, even when this process already saw an empty wallet.
-  if (checkCachedFunds && walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
+  if (checkCachedFunds && walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason(knownLimit(tenant))}` };
   // No refusal here for a cloud run with no top-up: a worker resolving a
   // live sandbox's supply again must reach its old lease, which keeps its
   // payer; a new call is refused at the door (cloudTopUpRefusal; Codex).
@@ -796,7 +796,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // the platform-key lever's organizations too (cloudRule false, so not
   // "managed"): its calls were served while GET /v1/models listed no Claude
   // (dev, 22 Dec 2026).
-  const poolFirst = hosted && claudePoolFirst(tenant, "anthropic");
+  // One wallet: subscription credits pay Claude in the cloud too, on the
+  // logins; top-up pays it on the paid routes alone. Unread: as before, and
+  // the door decides the call.
+  const claudeTerms = hosted && billing().enabled() ? await (billing().claudeTerms?.(tenant) ?? Promise.resolve("old" as const)).catch(() => "old" as const) : "old";
+  const paidRoutes = claudeTerms === "old" ? null : paidClaudeRoutes(tenant);
+  const poolFirst = hosted && !paidRoutes && claudePoolFirst(tenant, "anthropic");
   const apiReady = new Set(hosted ? offeredProviders().filter((p) => (managed || (poolFirst && p === "anthropic") ? supplyCredentialSet(p) : nonPoolCredentialSet(p))) : []);
   const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
   const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";
@@ -820,24 +825,29 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const anyWalletOnly = hosted && (cloudRule || platformCatalogue || (poolFirst && !managed) || prices.some((p) => walletOnlyProvider(p.provider)));
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
-  const unfunded = !(typeof topped === "number" && topped > 0);
-  const whyNot = topped === undefined ? "this organization's credits could not be read just now — try again in a moment" : walletOnlyReason();
+  // Claude at the real price is paid from top-ups alone; anything else from a
+  // subscription's credits too, where they are one wallet.
+  const claudeTopped = anyWalletOnly ? await walletOnlyFunds(tenant, true).then((v) => v, () => undefined) : null;
+  const short = (v: number | null | undefined) => !(typeof v === "number" && v > 0);
+  const whyNotOf = (v: number | null | undefined) => (v === undefined ? "this organization's credits could not be read just now — try again in a moment" : walletOnlyReason());
   // The cloud's own reading is the money alone: an account with no standing
   // or a billing hold is refused at the door for that, never told to top up
   // when it has paid (Codex).
   // An account the operator charges nothing is funded, as admitCall says (Codex).
   const exempt = cloudRule ? await walletOnlyFunds(tenant).then((v) => v === Number.POSITIVE_INFINITY, () => false) : false;
-  const cloudTopped = !cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await toppedUpUsd(tenant).then((v) => v, () => undefined);
-  const cloudUnfunded = cloudRule && cloudTopped !== null && !(typeof cloudTopped === "number" && cloudTopped > 0);
-  const cloudWhyNot = cloudTopped === undefined ? "this organization's credits could not be read just now — try again in a moment" : "runs, agents and flows are paid from credits — top up to use it";
+  const cloudReads = async (read: (t: string) => Promise<number | null>) => (!cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await read(tenant).then((v) => v, () => undefined));
+  const cloudFunds = { claude: await cloudReads(claudeTerms === "credits" ? spendableUsd : toppedUpUsd), other: await cloudReads(spendableUsd) };
+  const cloudOf = (provider: string) => {
+    const funds = isClaude(provider) ? cloudFunds.claude : cloudFunds.other;
+    return { unfunded: cloudRule && funds !== null && short(funds), whyNot: funds === undefined ? "this organization's credits could not be read just now — try again in a moment" : "runs, agents and flows are paid from credits — top up to use it" };
+  };
   // The provider picker says the same (Codex review).
   if (anyWalletOnly || providers.some((p) => walletOnlyProvider(p.name))) {
     const t = anyWalletOnly ? topped : await walletOnlyFunds(tenant).then((v) => v, () => undefined);
-    const short = !(typeof t === "number" && t > 0);
-    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this organization's credits could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
+    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short(t)) Object.assign(p, { available: false, reason: whyNotOf(t), tiers: {} });
   }
   // The picker says what the cloud's rows say (Codex review).
-  if (cloudUnfunded) for (const p of providers) if (p.available) Object.assign(p, { available: false, reason: cloudWhyNot, tiers: {} });
+  for (const p of providers) if (p.available && cloudOf(p.name).unfunded) Object.assign(p, { available: false, reason: cloudOf(p.name).whyNot, tiers: {} });
   const aliasesById = new Map<string, string[]>();
   for (const [family, provider] of MODEL_FAMILY_PROVIDERS) {
     const model = resolveCatalogueFamily(provider, family, prices);
@@ -854,16 +864,22 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   }
   // The platform's Anthropic API key in this organization's route order
   // (models.claude_route): what the door admits a wallet Claude call on.
-  const routeOrder = hosted && walletBedrockEnabled() && nonPoolCredentialSet("anthropic") ? claudeRouteOrder(tenant) : null;
+  const routeOrder = hosted && walletBedrockEnabled() && nonPoolCredentialSet("anthropic") ? paidRoutes ?? claudeRouteOrder(tenant) : null;
   const apiRoute = !routeOrder?.includes("api") ? undefined
     : !routeOrder.includes("pool") || routeOrder.indexOf("api") < routeOrder.indexOf("pool") ? "first" as const : "after" as const;
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
-    const offer = bedrockOffer(p.provider, p.model);
+    const offer = p.provider === "anthropic" && paidRoutes && !paidRoutes.includes("bedrock") ? undefined : bedrockOffer(p.provider, p.model);
+    const has = isClaude(p.provider, p.model) ? claudeTopped : topped;
+    const [unfunded, whyNot] = [short(has), whyNotOf(has)];
+    const { unfunded: cloudUnfunded, whyNot: cloudWhyNot } = cloudOf(isClaude(p.provider, p.model) ? "anthropic" : p.provider);
     const supply = walletSupplyFor(tenant, p.provider, offer, () => {
       const price = listedPrice("anthropic", p.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS.anthropic, price) === null;
-    }, p.provider === "anthropic" ? apiRoute : undefined);
+    }, p.provider === "anthropic" ? apiRoute : undefined, p.provider === "anthropic" && poolFirst);
+    // A step the subscription's credits may pay goes on a login, whatever
+    // top-up could reach.
+    const onCredits = claudeTerms === "credits" && p.provider === "anthropic" && apiCovers[i] === true;
     const walletReady = !managed || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
@@ -872,7 +888,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     // lists it with the top-up reason, never as callable (independent review).
     const apiBlocked = blocked || (poolFirst && !managed && p.provider === "anthropic" && !apiCovers[i] && unfunded && walletReady);
     const operatorPaid = platformCatalogue && p.provider !== "anthropic";
-    const stepTopUps = wo || cloudRule || operatorPaid;
+    const stepTopUps = (wo || cloudRule || operatorPaid) && !onCredits;
     const stepBlocked = ((wo || operatorPaid) && unfunded) || cloudUnfunded;
     const id = `${p.provider}/${p.model}`;
     const aliases = aliasesById.get(id);
@@ -891,17 +907,18 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: walletReady && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
-      covered: stepTopUps ? false : (covers[i] ?? false),
+      available: (walletReady || (onCredits && claudePoolReady())) && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
+      covered: onCredits || (stepTopUps ? false : (covers[i] ?? false)),
       ...(stepTopUps ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER }
         : platformCatalogue && p.provider === "anthropic" ? { payer: "credits" } : {}),
       // A cloud-only refusal is said apart (cloudReason): the top-level reason
       // also reads as the model's for the person's own /v1/messages calls,
       // which the plan may still pay (koder's /model list; Codex).
-      ...(walletReady && stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
+      ...(walletReady && stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(has !== undefined ? { topUp: true as const } : {}) } : {}),
       api: { available: (apiPlan && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !apiBlocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(apiBlocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
+  const dailyUsd = standing.ok ? await dailyLimitUsd(tenant, standing) : 0;
   const codeTiers: FoldrunModelsView["codeTiers"] = {};
   if (hosted) {
     for (const tier of ["fast", "default", "max"] as const) {
@@ -917,7 +934,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     catalog,
     ...(platformCatalogue ? { platformCatalogue: true as const } : {}),
     codeTiers,
-    dailyCapUsd: standing.ok && standing.dailyUsd > 0 ? charge(standing.dailyUsd) : null,
+    dailyCapUsd: dailyUsd > 0 ? charge(dailyUsd) : null,
     spentTodayUsd: charge(spent),
   };
 }
@@ -973,7 +990,7 @@ export function choiceRefused(tenant: string, provider: string): string | null {
   const gone = providerUnavailable(provider);
   if (gone) return gone;
   // Known to have no top-ups: choosing it would only fail every step (Codex review).
-  if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}`;
+  if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason(knownLimit(tenant))}`;
   return null;
 }
 

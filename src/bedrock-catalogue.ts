@@ -185,8 +185,18 @@ export function bedrockOffer(provider: string, model: string) {
 export function bedrockCost(provider: string, model: string): Omit<ModelPrice, "version" | "maxOutputTokens"> | null {
   const a = bedrockOffer(provider, model)?.approval;
   if (!a) return null;
-  const over = a.over ? { ...a.over.cost, overPromptTokens: a.over.overPromptTokens } : billing().modelPrice?.(provider, model)?.over;
+  const listed = billing().modelPrice?.(provider, model)?.over;
+  const over = a.over ? { ...a.over.cost, overPromptTokens: a.over.overPromptTokens } : listed && notBelow(listed, a.cost);
   return { ...a.cost, ...(over ? { over } : {}) };
+}
+
+type Card = Pick<ModelPrice, "inputPerMTok" | "outputPerMTok" | "cacheReadPerMTok" | "cacheWritePerMTok">;
+/** A long prompt card taken from another list, no rate of it below the model's
+ *  own short one: a long prompt never costs less than a short one. */
+export function notBelow<T extends Card>(over: T, short: Card): T {
+  const max = (a: number | null, b: number | null) => (a === null ? b : b === null ? a : Math.max(a, b));
+  return { ...over, inputPerMTok: Math.max(over.inputPerMTok, short.inputPerMTok), outputPerMTok: Math.max(over.outputPerMTok, short.outputPerMTok),
+    cacheReadPerMTok: max(over.cacheReadPerMTok, short.cacheReadPerMTok), cacheWritePerMTok: max(over.cacheWritePerMTok, short.cacheWritePerMTok) };
 }
 
 /** The platform keeps a pool of Claude logins (billing().loginPool): a run's
@@ -211,9 +221,9 @@ export function claudePoolFirst(tenant: string, provider: string) {
  * no Bedrock fallback. Admission quotes the request separately. */
 /** `api`: where the organization's route order (models.claude_route) names
  *  the platform's Anthropic API key and the key is set — "first" when the
- *  order puts it before the pool, "after" when after it. */
-export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean, api?: "first" | "after") {
-  const poolFirst = claudePoolFirst(tenant, provider);
+ *  order puts it before the pool, "after" when after it. `poolFirst`: the
+ *  operator's switch, which one wallet ends. */
+export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean, api?: "first" | "after", poolFirst = claudePoolFirst(tenant, provider)) {
   if (offer) return poolFirst ? "login-pool-then-bedrock" : "bedrock";
   if (api === "first" && hasClaudePrice()) return "api";
   if (poolFirst && claudePoolReady() && hasClaudePrice()) return "login-pool";

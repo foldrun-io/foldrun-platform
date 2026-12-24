@@ -19,7 +19,7 @@
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, gte, sql } from "drizzle-orm";
 import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
@@ -150,7 +150,7 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
   return rows.length > 0;
 }
 
-export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry[]> {
+export async function readLedgerDb(tenant: string, on?: Db, since?: Date): Promise<LedgerEntry[]> {
   const q = on ?? orm();
   if (!q) return [];
   const rows = await q
@@ -160,7 +160,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
       draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt, runTotalUsd: ledger.runTotalUsd, executions: ledger.executions,
     })
     .from(ledger)
-    .where(eq(ledger.tenant, tenant))
+    .where(since ? and(eq(ledger.tenant, tenant), gte(ledger.at, since)) : eq(ledger.tenant, tenant))
     .orderBy(asc(ledger.at), asc(ledger.id));
   return rows.map(toEntry);
 }
@@ -195,12 +195,13 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
   const q = on ?? orm();
   if (!q) return 0;
   const [row] = await q
-    .select({ sum: sql<string>`COALESCE(SUM(-${ledger.usd}), 0)::text` })
+    // With what a period's credits paid of it (ledger.ts spentUsd).
+    .select({ sum: sql<string>`COALESCE(SUM(-${ledger.usd} + COALESCE((${ledger.split}#>>'{covered,modelUsd}')::numeric + (${ledger.split}#>>'{covered,computeUsd}')::numeric + (${ledger.split}#>>'{covered,networkUsd}')::numeric, 0)), 0)::text` })
     .from(ledger)
     .where(
       workspace === null
-        ? sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} < 0 AND ${ledger.workspace} IS NOT NULL AND ${ledger.at} >= ${since}`
-        : sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} < 0 AND ${ledger.workspace} = ${workspace} AND ${ledger.at} >= ${since}`,
+        ? sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} <= 0 AND ${ledger.workspace} IS NOT NULL AND ${ledger.at} >= ${since}`
+        : sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} <= 0 AND ${ledger.workspace} = ${workspace} AND ${ledger.at} >= ${since}`,
     );
   return Number(row?.sum ?? 0);
 }

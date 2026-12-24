@@ -31,19 +31,20 @@
 import { StringDecoder } from "node:string_decoder";
 import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
-import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
+import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PaidNotice, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
+import { bedrockOffer, claudePoolFirst, managedBedrock, notBelow } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { cloudPayerMark, cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
+import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
  *  USD per million tokens. A cache price left null is one this model's
@@ -78,6 +79,22 @@ export function priceForPrompt(price: ModelPrice, promptTokens: number): ModelPr
   const { over, ...flat } = price;
   if (!over || !(promptTokens > over.overPromptTokens)) return flat;
   return { ...flat, inputPerMTok: over.inputPerMTok, outputPerMTok: over.outputPerMTok, cacheReadPerMTok: over.cacheReadPerMTok, cacheWritePerMTok: over.cacheWritePerMTok };
+}
+
+/** A price list card as top-up pays it: the console's margin on every rate. */
+function soldAt(price: ModelPrice, margin: number): ModelPrice {
+  const up = <T extends Pick<PromptTier, "inputPerMTok" | "outputPerMTok" | "cacheReadPerMTok" | "cacheWritePerMTok">>(r: T): T => ({ ...r, inputPerMTok: r.inputPerMTok * margin, outputPerMTok: r.outputPerMTok * margin,
+    cacheReadPerMTok: r.cacheReadPerMTok === null ? null : r.cacheReadPerMTok * margin, cacheWritePerMTok: r.cacheWritePerMTok === null ? null : r.cacheWritePerMTok * margin });
+  return { ...up(price), ...(price.over ? { over: up(price.over) } : {}) };
+}
+
+/** The dearer of two cards at every rate and prompt length, for a hold that
+ *  either route may settle. */
+function dearer(a: ModelPrice, b: ModelPrice): ModelPrice {
+  const max = (x: PromptTier | ModelPrice, y: PromptTier | ModelPrice) => ({ inputPerMTok: Math.max(x.inputPerMTok, y.inputPerMTok), outputPerMTok: Math.max(x.outputPerMTok, y.outputPerMTok),
+    cacheReadPerMTok: Math.max(x.cacheReadPerMTok ?? x.inputPerMTok, y.cacheReadPerMTok ?? y.inputPerMTok), cacheWritePerMTok: Math.max(x.cacheWritePerMTok ?? x.inputPerMTok, y.cacheWritePerMTok ?? y.inputPerMTok) });
+  const lines = [a.over, b.over].flatMap((o) => (o ? [o.overPromptTokens] : []));
+  return { ...a, ...max(a, b), ...(lines.length ? { over: { ...max(max(a, b) as PromptTier, max(a.over ?? a, b.over ?? b) as PromptTier), overPromptTokens: Math.min(...lines) } } : {}) };
 }
 
 /** The rate card to HOLD a call at before it is sent, from an upper bound
@@ -120,6 +137,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** Subscription cover for direct Claude messages (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
+  /** billing().claudeTerms. */
+  claudeTerms(tenant: string): Promise<ClaudeTerms>;
   /** Prompt tokens this key's recent covered calls left in the provider's cache (0: none, cold, or one still open). */
   warmPrompt(tenant: string, job: string, provider: string, model: string): Promise<number>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
@@ -127,15 +146,17 @@ export interface GatewayDeps {
    *  the call held in one step (Codex review, 20 Nov 2026). */
   planLock<T>(tenant: string, fn: () => Promise<T>): Promise<T>;
   /** Whether the account may start new paid work. */
-  entitlement(tenant: string, door?: "model"): Promise<Entitlement>;
+  entitlement(tenant: string, door?: "model", fresh?: boolean): Promise<Entitlement>;
   /** The account's extra usage this period (limit, spent and held), or null. */
   extraUsage(tenant: string): Promise<ExtraUsage | null>;
   /** What the account's wallet top-ups hold (wallet-only.ts), null where
    *  nothing is billed: what pays a wallet-only model, never plan credit. */
   toppedUp(tenant: string): Promise<number | null>;
+  /** What pays for anything but Claude (wallet-only.ts spendableUsd). */
+  spendable(tenant: string): Promise<number | null>;
   /** Whether a wallet-only call's charge fits the top-ups beside what is
    *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
-  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<Refusal | null>;
+  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude"): Promise<Refusal | null>;
   /** Whether the wallet and the monthly limit cover another `usd` beside holds. */
   /** `usage`: the account's extra usage as this admission already read it
    *  under the same lock — judged on that, not read a second time. */
@@ -214,11 +235,13 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
+  claudeTerms: async (tenant) => (await billing().claudeTerms?.(tenant)) ?? "old",
   warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
-  entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
+  entitlement: (tenant, door, fresh) => entitlementOf(tenant, { ...(door ? { door } : {}), ...(fresh ? { fresh } : {}), renew: true }),
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
+  spendable: (tenant) => spendableUsd(tenant),
   // A billing that cannot check the money is a wait, never a yes (Codex review).
   walletOnlyRoom: async (tenant, usd, what) => {
     const b = billing();
@@ -288,7 +311,7 @@ export function messageSpeed(provider: SupplyProviderName, model: string, speed:
 export function setGatewayDepsForTests(d: Partial<GatewayDeps> | null): void {
   // A test that gives a balance and no top-ups reads its balance as top-ups:
   // an install with one pot, as billing().toppedUpUsd absent is.
-  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance, walletOnlyRoom: async () => null } : {}), ...d } : realDeps;
+  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance, walletOnlyRoom: async () => null } : {}), ...((d.toppedUp ?? d.balance) ? { spendable: (d.toppedUp ?? d.balance)! } : {}), ...d } : realDeps;
   balances.clear();
 }
 
@@ -335,7 +358,7 @@ export function supplyHostOf(provider: SupplyProviderName): string {
 /** A refusal: the HTTP status, the sentence, and (since 23 Nov 2026) a
  *  code a program and the ops log can branch on — subscription_required,
  *  model_not_in_plan, extra_usage_cap, billing_unreadable. */
-export type Refusal = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string };
+export type Refusal = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string; /** The subscription limit the call is past, said before why top-up did not pay. */ limit?: string };
 
 /** A body refusal's cause, for gateway.refused (FOL-603): which check, and the
  *  field or tool type it was about — a name only when it is a plain
@@ -1122,10 +1145,14 @@ export class UsageReader {
 /** One admitted call: feed it the reply, then finish it exactly once. */
 export interface MeteredCall {
   paidFromCredits?: true;
+  /** Why, where the subscription was asked first. */
+  paidNotice?: PaidNotice;
   id: string;
   provider: SupplyProviderName;
   model: string;
   fastMode?: true;
+  /** Who answered, said before `finish`: what top-up pays goes by it. */
+  servedBy(route: ServedRoute): void;
   /** The reply's headers are in: its content type decides how it is read. */
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
@@ -1175,6 +1202,9 @@ export interface CallWho {
    *  cloud pays from cloud"; the subscription is the /v1/messages door).
    *  Fast Messages calls and their tools also draw on top-ups alone. */
   topUpsOnly?: true;
+  /** The logins could not take the subscription's call: hold it on top-up, at
+   *  the real price, without asking the subscription again. */
+  loginsBusy?: true;
   /** A call moved to the platform key gets no run finishing allowance. */
   noWalletGrace?: true;
 }
@@ -1247,7 +1277,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly" | "customer"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1263,10 +1293,14 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
   // them (Codex review).
+  // The cloud's Claude on the subscription's credits, as admitCall decides it.
+  const credits = ent.kind === "active" && ent.source === "subscription" && provider === "anthropic" && !who?.customer &&
+    who?.topUpsOnly === true && who.kind !== "coding" && (await deps.claudeTerms(tenant).catch(() => "old")) === "credits";
+  if (credits) return null;
   if (who?.topUpsOnly === true || walletOnlyProvider(provider)) {
     let topped: number | null;
     try {
-      topped = await deps.toppedUp(tenant);
+      topped = await (isClaude(provider) ? deps.toppedUp : deps.spendable)(tenant);
     } catch {
       return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
     }
@@ -1314,7 +1348,7 @@ export async function toolCreditRefusal(who: CallWho, tool: string): Promise<Ref
     if (ent.kind === "exempt" && ent.reason === "operator") return null;
     const refused = await subscriptionRefusal(tenant, payerRunId(who), ent);
     if (refused) return refused;
-    const usd = await deps.toppedUp(tenant);
+    const usd = await deps.spendable(tenant);
     return usd !== null && usd > 0 ? null : toolTopUpRefusal(tool);
   } catch {
     return { status: 503, message: `foldrun's tools: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
@@ -1530,12 +1564,23 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute };
+/** The logins could not take the subscription's call. One id an hour: a client says it once. */
+const busyNotice = (now = Date.now()): PaidNotice => ({ id: `top-up-pays-busy-${Math.floor(now / 3_600_000) * 3_600_000}`, text: "Claude is busy for your plan right now, so your top-up credits pay for this request, at the standard price. Your plan pays again as soon as it is free.", why: "Claude was busy for the plan" });
+
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute; /** Held on a period's credits, at the discount. */ credits?: true };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
-export async function admitCall(...args: Parameters<typeof admit>): Promise<Admission> {
-  const result = await admit(...args);
+export async function admitCall(...args: AdmitArgs): Promise<Admission> {
+  const judgedOn: { ent?: Entitlement } = {};
+  let result = await admit(judgedOn, ...args);
+  // A plan bought or renewed by another process is up to ten seconds from
+  // this one's kept copy: a refusal for want of money, or of the plan, is
+  // looked at once more before it is said.
+  if ("refuse" in result && judgedOn.ent && (needsCredits(result.refuse.code) || result.refuse.code === BILLING_UNREADABLE)) {
+    const now = await entitlementNow(args[0].tenant).catch(() => null);
+    if (now && now.kind !== "unreadable" && !sameEntitlement(now, judgedOn.ent)) result = await admit(judgedOn, ...args);
+  }
   if (!("refuse" in result)) return result;
   if (result.refuse.status === 402 && needsCredits(result.refuse.code)) {
     const [who, , , , body, fixed] = args;
@@ -1543,7 +1588,7 @@ export async function admitCall(...args: Parameters<typeof admit>): Promise<Admi
       // Only admission knows whether this call could spend subscription
       // credit. A customer's Claude call spends credits (owner, 16 Dec 2026).
       const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), result.directClaude);
-      if (error) result.refuse.creditError = error;
+      if (error) result.refuse.creditError = result.refuse.limit && !error.message.includes(result.refuse.limit) ? { ...error, message: `${result.refuse.limit} ${error.message}` } : error;
     } catch {
       return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
     }
@@ -1551,7 +1596,27 @@ export async function admitCall(...args: Parameters<typeof admit>): Promise<Admi
   return { refuse: result.refuse };
 }
 
+/** Read past the kept copy, for a refusal: once a second for one
+ *  organization, however many calls it is refused. */
+const RECHECK_MS = 1_000;
+const rechecks = new Map<string, { at: number; ent: Promise<Entitlement> }>();
+function entitlementNow(tenant: string): Promise<Entitlement> {
+  const hit = rechecks.get(tenant);
+  if (hit && Math.abs(Date.now() - hit.at) < RECHECK_MS) return hit.ent;
+  const ent = deps.entitlement(tenant, "model", true);
+  if (rechecks.size > 10_000) rechecks.clear();
+  rechecks.set(tenant, { at: Date.now(), ent });
+  return ent;
+}
+const sameEntitlement = (a: Entitlement, b: Entitlement): boolean => {
+  const of = (e: Entitlement) => (e.kind === "active" ? `${e.source} ${e.plan} ${e.paidThrough}` : e.kind);
+  return of(a) === of(b);
+};
+
+type AdmitArgs = Parameters<typeof admit> extends [unknown, ...infer A] ? A : never;
 async function admit(
+  /** Out: the entitlement this admission was decided on. */
+  judgedOn: { ent?: Entitlement },
   who: CallWho,
   provider: SupplyProviderName,
   method: string,
@@ -1583,21 +1648,51 @@ async function admit(
   // A subscription before anything else (23 Nov 2026): a balance alone no
   // longer pays for a new call. Before the free routes too — a token count
   // reaches the provider as well.
-  const ent = await deps.entitlement(who.tenant, "model");
+  let ent = (judgedOn.ent = await deps.entitlement(who.tenant, "model"));
   const unsubscribed = await subscriptionRefusal(who.tenant, inRun, ent);
   if (unsubscribed) return { refuse: unsubscribed };
-  const subscribed = ent.kind === "active" && ent.source === "subscription";
+  let subscribed = ent.kind === "active" && ent.source === "subscription";
+  // Who may pay for Claude, and so where it may go, is decided here: once one
+  // wallet applies, a call that does not say who pays is refused.
+  const claude = !fixed && provider === "anthropic";
+  let terms: ClaudeTerms = "old";
+  if (claude && ent.kind !== "exempt") {
+    try {
+      terms = await deps.claudeTerms(who.tenant);
+    } catch {
+      return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    }
+    // The terms were read now, the entitlement perhaps ten seconds ago. Where
+    // they disagree it is asked again: the read of the terms renewed its copy.
+    if (terms !== "old" && ent.kind === "active" && subscribed !== (terms === "credits")) {
+      ent = judgedOn.ent = await deps.entitlement(who.tenant, "model");
+      const gone = await subscriptionRefusal(who.tenant, inRun, ent);
+      if (gone) return { refuse: gone };
+      subscribed = ent.kind === "active" && ent.source === "subscription";
+    }
+    if (terms !== "old" && rule === "metered" && who.funding !== "direct" && who.funding !== "wallet") {
+      opsLog("error", "gateway.claude_payer_unknown", { tenant: who.tenant, kind: who.kind });
+      return { refuse: { status: 503, message: "foldrun's models: this call could not be started. Nothing was charged; try again in a moment", code: "unavailable" } };
+    }
+  }
+  // On the subscription's credits, from a computer or in the cloud alike.
+  // Fast mode, batches and an end customer's calls are top-up's.
+  const onCredits = terms === "credits" && subscribed && !fast && !who.customer && !batchMeterAttempt.getStore();
+  if (rule === "free" && onCredits) return { free: true };
   // Token counts and model lists are free even when the provider would
   // charge for a message. Keep the standing and provider checks above.
   if (rule === "free" && subscribed && who.kind === "coding" && !who.topUpsOnly && provider === "anthropic") return { free: true };
   const toolTopUp = !!fixed && toolUsesTopUps(who);
-  const cloudCall = who.topUpsOnly === true;
+  const cloudCall = who.topUpsOnly === true && !onCredits;
   const walletOnlyCall = !!fast || cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
+  // Claude at the real price is top-up's alone; the rest may draw on a
+  // subscription's credits too.
+  const claudeCall = !fixed && isClaude(provider, readModelName(body));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
   let toppedUp: number | null = null;
   if (walletOnlyCall && !exemptAccount) {
     try {
-      toppedUp = await deps.toppedUp(who.tenant);
+      toppedUp = await (claudeCall ? deps.toppedUp : deps.spendable)(who.tenant);
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
@@ -1610,14 +1705,15 @@ async function admit(
   // Credits always pay past subscription credit, subject to the monthly limit (owner, 16 Dec 2026).
   const walletOnly = ent.kind === "active" && ent.source === "wallet";
   const claudeMessage = subscribed && !fixed && !walletOnlyCall && provider === "anthropic" &&
-    pathname === "/v1/messages" && who.kind === "coding" && !who.customer;
+    pathname === "/v1/messages" && (who.kind === "coding" || onCredits) && !who.customer;
   const routing = !fixed && rule === "metered" && who.funding !== undefined;
-  const directClaude = claudeMessage && (routing ? who.funding === "direct" : who.credentialSource === "login-pool");
+  const directClaude = claudeMessage && (routing ? who.funding === "direct" || onCredits : who.credentialSource === "login-pool");
   const jobLimits = routing && subscribed && who.subscriptionLimits ? who.subscriptionLimits : who.jobLimits;
   const pooledClaude = directClaude && (routing || who.pooledCreditUsed === true);
   // A just-completed top-up may still be absent from standingOf's cache.
   // A paid Claude key, like pooled overage, checks fresh funds under the lock.
   let paidFromCredits = !routing && claudeMessage && who.credentialSource === "paid";
+  let paidNotice: PaidNotice | undefined;
   const cover = !routing && directClaude && who.planCover !== false ? await deps.planCover(who.tenant, provider) : null;
   if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
   const onPlan = cover?.kind === "covered";
@@ -1647,17 +1743,27 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const named = readModelName(body) ?? "";
-  const offer = managed ? bedrockOffer(provider, named) : undefined;
+  const paidRoutes = claude && terms !== "old" ? paidClaudeRoutes(who.tenant) : null;
+  // Priced by Bedrock only where a call may go there.
+  const offer = managed && (!paidRoutes || paidRoutes.includes("bedrock")) ? bedrockOffer(provider, named) : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
-  const poolFirst = claudePoolFirst(who.tenant, provider);
+  // The operator's switch to the logins ends where one wallet applies.
+  const poolFirst = !paidRoutes && claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
-  const apiRoute = routing && provider === "anthropic" && (claudeRouteOrder(who.tenant)?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
+  const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
   const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
-  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
+  // One wallet: top-up pays the route that serves the call, so each has its
+  // own card and the hold is at the dearer. An approval with no long prompt
+  // card takes the list's: a long prompt is never sold as a short one.
+  const listed = offer && paidRoutes ? deps.price(provider, offer.model) : null;
+  const onList = listed ? soldAt(listed, chargeMargin()) : null;
+  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: notBelow(onList.over, offer.price) }, api: (apiRoute && onList) || null } : null;
+  const priced = offer && cards ? { ...offer, price: cards.api ? dearer(cards.bedrock, cards.api) : cards.bedrock } : offer;
+  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, priced)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
   if (offer && offer.model !== quote.read.model) return { refuse: unavailable };
@@ -1690,27 +1796,31 @@ async function admit(
     if (refused) return { refuse: refused, directClaude };
   }
   const customerDailyUsd = who.customer ? (await customerLimits(who.tenant)).dailyModelUsd : null;
+  const dailyUsd = await dailyLimitUsd(who.tenant, standing);
   const paygTopUp = subscribed && billing().planClaudeOnly?.() === true;
   const reasonOf = (covered: boolean, again: PlanCover | null): string =>
     walletOnlyCall ? WALLET_TOPUP_REASON : covered ? "plan" : paygTopUp ? PAYG_TOPUP_REASON : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
   // A call a plan stands behind is held at the price list (margin 1): the
   // allowance weighs list prices (FOL-578) and the wallet pays nothing for
   // it, so the key's usage line and its limits read what the plan counts.
-  // Only what the wallet pays carries the console's margin (FOL-590).
+  // Only what the wallet pays carries the console's margin (FOL-590). One
+  // wallet: subscription credits pay the list price over the plan's discount.
   const walletMargin = () => offer ? 1 : fast?.margin ?? chargeMargin();
-  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound, planHold = subscription?.estimate ?? estimate) => {
+  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound, planHold = subscription?.estimate ?? estimate, credits?: { margin: number; subPeriod: string }) => {
     if (covered && subscription) ({ read, price, standardEstimate, requestedEstimate } = subscription);
     const result = await reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? planHold : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? planHold : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: covered && credits ? credits.margin : fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(fast ? { speed: "fast" } : {}),
-        ...(covered ? { covered: true } : {}),
+        ...(covered ? { covered: true, ...(credits ? { subPeriod: credits.subPeriod } : {}) } : {}),
         ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
+        ...(standing.ownDaily ? { ownDaily: true } : {}),
       },
-      standing.dailyUsd,
+      // A period sold in credits has its own limits, and no other.
+      covered && credits ? 0 : dailyUsd,
     );
     return { ...result, covered };
   };
@@ -1761,6 +1871,11 @@ async function admit(
           paidFromCredits = true;
           return onExtra(PAYG_TOPUP_REASON);
         }
+        if (onCredits && who.loginsBusy) {
+          paidFromCredits = true;
+          paidNotice = busyNotice();
+          return onExtra(PAYG_TOPUP_REASON);
+        }
         const coverAt = (estimateUsd: number) => deps.planCover(who.tenant, provider, { model: subscription.read.model, estimateUsd, ...(pooledClaude ? { pooled: true } : {}) });
         let planHold = subscription.estimate;
         let again = await coverAt(planHold);
@@ -1783,10 +1898,15 @@ async function admit(
           }
         }
         if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
-        if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold) };
+        if (again?.kind === "covered") return { held: await reserve(true, "plan", walletBound, planHold, again.credits) };
         if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
           paidFromCredits = true;
-          return onExtra(PAYG_TOPUP_REASON, again.kind === "wallet" ? again.limit : undefined);
+          if (again.kind === "wallet") paidNotice = again.notice;
+          const limit = again.kind === "wallet" ? again.limit : undefined;
+          const got = await onExtra(PAYG_TOPUP_REASON, limit);
+          // Out of top-up too: when the subscription's credits come back is said first.
+          if ("refuse" in got && limit && again.kind === "wallet" && again.oneWallet) got.refuse.limit = limit;
+          return got;
         }
         if (routing && again?.kind === "refused" && again.final) return { refuse: { status: 503, code: "plan_share_unset", message: again.message } };
         if (again?.kind === "refused") {
@@ -1809,7 +1929,7 @@ async function admit(
             const bound = fastHold?.bound ?? Math.max(walletBound, trueBound);
             let over: Refusal | null;
             try {
-              over = await deps.walletOnlyRoom(who.tenant, fastHold?.charge ?? chargeOf(bound), toolTopUp ? "tool" : undefined);
+              over = await deps.walletOnlyRoom(who.tenant, fastHold?.charge ?? chargeOf(bound), toolTopUp ? "tool" : claudeCall ? "claude" : undefined);
             } catch {
               // A read that failed: a wait, nothing sent or held (Codex review).
               return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
@@ -1820,7 +1940,7 @@ async function admit(
         : { held: await reserve(walletOnlyCall ? false : onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse, directClaude };
   const held = outcome.held;
-  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: "key_limit" }, directClaude };
+  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: held.organization ? "organization_daily_limit" : "key_limit" }, directClaude };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any
@@ -1829,6 +1949,7 @@ async function admit(
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
   let result: { costUsd: number; estimated: boolean; landed?: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
+  let route: ServedRoute | undefined;
   // A sign of life at most once a minute while the reply comes in: the
   // sweep leaves a call that shows one alone, however long it streams
   // (FOL-592). A failed touch costs nothing: the next chunk tries again.
@@ -1843,10 +1964,19 @@ async function admit(
   };
   const call: MeteredCall = {
     ...(paidFromCredits || (fast && !exempt) ? { paidFromCredits: true } : {}),
+    ...(paidNotice ? { paidNotice } : {}),
     id: held.id,
     provider,
     model: read.model,
     ...(fast ? { fastMode: true } : {}),
+    servedBy(by) {
+      route = by;
+      const card = held.covered ? null : by === "api" ? cards?.api : by === "bedrock" ? cards?.bedrock : null;
+      if (!card || !offer) return;
+      price = card;
+      const own = quoteCall(provider, body, undefined, undefined, { ...offer, price: card });
+      if (!("status" in own)) ({ standardEstimate, requestedEstimate } = own);
+    },
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
       beat();
@@ -1891,11 +2021,11 @@ async function admit(
       }
       // A failed write is retried until it lands (closeUntilLanded): the row
       // left open would be charged at its estimate, a refused call included.
-      const closed = await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
+      const closed = await closeUntilLanded(held.id, { ...decided, ...(fast && reader?.fast === false ? { speed: "standard" as const } : {}), ...(route ? { route } : {}) });
       saved = true;
       result = { ...result, landed: closed.landed };
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute) } : {}) };
+  return { metered: true, body: read.body, call, ...(held.covered && terms === "credits" ? { credits: true as const } : {}), ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute, paidRoutes?.filter((r) => r === "api" ? apiRoute : !managed || !!offer)) } : {}) };
 }

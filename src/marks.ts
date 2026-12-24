@@ -19,6 +19,7 @@
 //                  older release shows none, and one deleted since comes back
 //                  if an old file is still there.
 //   pause-notice   a pause already told is told again, once.
+//   pod-charge     the same as unsettled, for a pod that is gone.
 //   accrued, runtime-status, audit-pruned, assistant-end
 //                  harmless: the daily lines are idempotent per day, and the
 //                  rest is rebuilt or redone.
@@ -32,7 +33,7 @@
 import { databaseEnabled } from "./db.ts";
 import { pgSyncOne } from "./pg-sync.ts";
 
-export type MarkKind = "accrued" | "unsettled" | "pause-notice" | "runtime-status" | "audit-pruned" | "avatar" | "assistant-end" | "file-expiry" | "project-move-setup" | "project-lifecycle" | "flow-proven" | "flow-first" | "flow-failing" | "flow-off" | "flow-secrets";
+export type MarkKind = "accrued" | "unsettled" | "pause-notice" | "runtime-status" | "audit-pruned" | "avatar" | "assistant-end" | "file-expiry" | "project-move-setup" | "project-lifecycle" | "flow-proven" | "flow-first" | "flow-failing" | "flow-off" | "flow-secrets" | "pod-charge";
 
 /** Rows to use: true with a database. */
 export const marksInDatabase = (): boolean => databaseEnabled();

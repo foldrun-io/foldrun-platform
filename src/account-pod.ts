@@ -53,8 +53,9 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { safeTenantSegment } from "../../foldrun-core/src/runtime.ts";
 import { recordAccountPodSession } from "./ledger.ts";
-import { billing } from "./billing.ts";
-import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { billing, type PodSession } from "./billing.ts";
+import { markDelete, markList, markPut, marksInDatabase } from "./marks.ts";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { sizeOf, type PodSize, type ServicePodKind } from "./pod-sizes.ts";
 
@@ -546,7 +547,7 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
   // not show, whose own hold is not ours to replace or let go (Codex r3).
   const took = new Set<string>();
   const unhold = async (exists: Set<string> = new Set()) => {
-    if (funded) for (const m of took) if (!exists.has(m)) await releasePodHold(k, tenant!, m);
+    if (funded) for (const m of took) if (!exists.has(m)) await releaseOneOffPod(tenant!, k.kind, m);
   };
   if (funded) {
     try {
@@ -732,20 +733,16 @@ export async function reapIdleAccountPods(
   for (const p of idleAccountPods(pods, busy, Date.now(), k.idleMs())) {
     const net = netOf(await podNetIO(p.name));
     const secs = Math.max(1, (Date.now() - Date.parse(p.createdAt)) / 1000);
-    const deleted = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
-    // Not deleted: not charged as ended, its hold kept, reaped on a later
-    // pass (Codex review: the session key would bar the rest of its life).
-    if (deleted.status !== 0) continue;
+    const remove = async () => (await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"])).status === 0;
     const tenant = tenantOf(p.seg);
     // Every pod of the pool is its own ledger line: the account had that
     // many processes for that long, and the note says which. Keyed by the
     // pod and its start, so the same pass run twice — a lease handover, a
     // second pod's reaper — writes it once.
-    if (tenant) {
-      await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
-      // On the ledger: its funded interval goes (FOL-784).
-      await releasePodHold(k, tenant, p.name);
-    }
+    // Not deleted: not charged as ended, its hold kept, reaped on a later
+    // pass (Codex review: the session key would bar the rest of its life).
+    const session = { kind: k.kind, podName: p.name, secs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null };
+    if (!(tenant ? await endPod(tenant, session, remove) : await remove())) continue;
     gone.add(p.name);
     reaped++;
   }
@@ -799,10 +796,106 @@ function schedulerTickMs(): number {
   return Math.max(1_000, Number(process.env.FOLDRUN_SCHEDULER_TICK_MS) || 30_000);
 }
 
-async function releasePodHold(k: AccountPodKind, tenant: string, name: string): Promise<void> {
-  const { releaseInterval } = await import("./reservations.ts");
-  await releaseInterval(tenant, podHoldKey(k, name)).catch(() => {});
+// --------------------------------------------------------- a pod's charge
+
+const sessionKey = (s: PodSession) => `${s.kind}:${s.podName}:${s.from}`;
+
+/**
+ * Delete a pod and charge for its session. The session is written down
+ * first: once the pod is gone nothing else says what is owed, so a charge
+ * that fails, or a process that dies, is made by settleOwedPods. False: the
+ * pod is still there (or the session could not be written down), nothing is
+ * charged and its hold stays.
+ */
+export async function endPod(tenant: string, session: PodSession, remove: () => Promise<boolean>): Promise<boolean> {
+  const kept = marksInDatabase() && billing().enabled();
+  if (kept) {
+    try {
+      markPut(tenant, "pod-charge", sessionKey(session), { ...session, at: new Date().toISOString() });
+    } catch (err) {
+      opsError("account_pod.session_not_kept", err, { tenant, kind: session.kind });
+      return false;
+    }
+  }
+  if (!(await remove())) {
+    if (kept) dropOwed(tenant, session);
+    return false;
+  }
+  try {
+    await settlePod(tenant, session);
+  } catch (err) {
+    if (!kept) throw err;
+    opsError("account_pod.charge_failed", err, { tenant, kind: session.kind });
+  }
+  return true;
 }
+
+async function settlePod(tenant: string, session: PodSession): Promise<void> {
+  await recordAccountPodSession(tenant, session);
+  // On the ledger: its hold goes (FOL-784).
+  await releaseOneOffPod(tenant, session.kind, session.podName);
+  if (marksInDatabase()) dropOwed(tenant, session);
+}
+
+function dropOwed(tenant: string, session: PodSession): void {
+  try {
+    markDelete(tenant, "pod-charge", sessionKey(session));
+  } catch (err) {
+    // Charged again by the next pass, which its key refuses.
+    opsError("account_pod.mark_not_dropped", err, { tenant, kind: session.kind });
+  }
+}
+
+/** Pods made for one step or build: nothing else will end one. The others
+ *  (search, browser) are shared, and their reaper ends them. */
+const ONE_OFF_KINDS = new Set(["browse", "warm"]);
+
+/** A session's own pod as the cluster has it: when it stopped by itself (0:
+ *  it runs), or null when it is gone or going. Not one made later under the
+ *  same name, as a pool's are. Throws when the cluster does not answer. */
+async function podOfSession(session: PodSession): Promise<{ stoppedAt: number } | null> {
+  const r = await kc(["--request-timeout=20s", "get", "pod", session.podName, "-n", namespace(), "--ignore-not-found", "-o", `jsonpath={.metadata.creationTimestamp}{"\\t"}{.metadata.deletionTimestamp}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}`], undefined, { timeoutMs: 25_000 });
+  if (r.status !== 0) throw new Error(`the cluster did not say whether ${session.podName} is gone: ${r.err.trim().slice(0, 200)}`);
+  const [createdAt, deleting, phase, finishedAt] = r.out.trim().split("\t");
+  if (!createdAt || deleting || Date.parse(createdAt) > Date.parse(session.from)) return null;
+  const over = phase === "Succeeded" || phase === "Failed";
+  return { stoppedAt: over ? Date.parse(finishedAt ?? "") || Date.parse(session.from) + session.secs * 1000 : 0 };
+}
+
+/**
+ * The sessions whose charge has not landed, once the process that ended the
+ * pod has had its time. Housekeeping for the scheduler tick. That process
+ * may have died before it deleted the pod, so a pod still there is not
+ * charged as ended (the session's key would bar the rest of its life): a
+ * one-off is deleted now and charged for what it held; a shared one may be
+ * in use again, so it stays, written down as held until now, and is charged
+ * when its reaper ends it or it is found gone.
+ */
+export async function settleOwedPods(now = Date.now(), graceMs = 2 * 60_000): Promise<number> {
+  if (!marksInDatabase()) return 0;
+  let settled = 0;
+  for (const m of markList<PodSession & { at: string }>(null, "pod-charge")) {
+    const { at, ...session } = m.data;
+    if (now - Date.parse(at) < graceMs) continue;
+    try {
+      const pod = await podOfSession(session);
+      if (pod) {
+        session.secs = Math.max(session.secs, ((pod.stoppedAt || now) - Date.parse(session.from)) / 1000);
+        markPut(m.tenant, "pod-charge", m.key, { ...session, at });
+        if (!ONE_OFF_KINDS.has(session.kind)) continue;
+        const gone = await deletePod(session.podName);
+        if (gone.status !== 0) throw new Error(`could not delete ${session.podName}: ${gone.err.trim().slice(0, 200)}`);
+      }
+      await settlePod(m.tenant, session);
+      settled++;
+    } catch (err) {
+      opsError("account_pod.charge_failed", err, { tenant: m.tenant, kind: session.kind });
+    }
+  }
+  return settled;
+}
+
+const deletePod = (name: string) => kc(["--request-timeout=20s", "delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"], undefined, { timeoutMs: 25_000 });
 
 /**
  * Every live pod of this kind made under the rule that plan credit pays
@@ -836,15 +929,15 @@ export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string)
     }
     if (!no) continue;
     const net = netOf(await podNetIO(p.name));
-    const gone = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+    const session = { kind: k.kind, podName: p.name, secs: ageSecs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null };
     // Not deleted: not charged as ended (its session key would bar the rest
     // of its life), its hold kept, and tried again on the next pass (Codex review).
-    if (gone.status !== 0) {
-      opsLog("warn", "account_pod.unfunded_stop_failed", { kind: k.kind, pod: p.name, error: (gone.err || gone.out).trim().split("\n").pop() ?? "" });
-      continue;
-    }
-    await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs: ageSecs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
-    await releasePodHold(k, tenant, p.name);
+    const ended = await endPod(tenant, session, async () => {
+      const gone = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+      if (gone.status !== 0) opsLog("warn", "account_pod.unfunded_stop_failed", { kind: k.kind, pod: p.name, error: (gone.err || gone.out).trim().split("\n").pop() ?? "" });
+      return gone.status === 0;
+    });
+    if (!ended) continue;
     stoppedNames.add(p.name);
     stopped++;
   }

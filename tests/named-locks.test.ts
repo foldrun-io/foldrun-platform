@@ -199,3 +199,20 @@ test("the lock connection dropped: the next lock opens a new one and works; the 
   assert.equal(await db.withNamedLock("fol478-drop", async () => 3, 5_000), 3);
   assert.equal(db.namedLocksForTest().open, true);
 });
+
+test("a lock another session lets go is had at once by a waiter, whichever way it waits: a late one loses its turn to the next holder", { skip }, async () => {
+  const { sql } = await import("drizzle-orm");
+  for (const take of [
+    (done: () => void) => db.txLocked(["fair-lock"], async (t) => { await t.execute(sql`SELECT 1`); done(); }),
+    (done: () => void) => db.withNamedLock("fair-lock", async () => done()),
+  ]) {
+    await watch.query("SELECT pg_advisory_lock(hashtext('fair-lock'))");
+    let had = 0;
+    const waiter = take(() => { had = Date.now(); });
+    await sleep(700);
+    const free = Date.now();
+    await watch.query("SELECT pg_advisory_unlock(hashtext('fair-lock'))");
+    await waiter;
+    assert.ok(had - free < 200, `had it ${had - free} ms after it was free`);
+  }
+});

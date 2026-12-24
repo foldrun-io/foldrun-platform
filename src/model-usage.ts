@@ -17,6 +17,7 @@
 // Without a database (tests, a self-host) the rows live in one file under
 // the data root, serialised in this process.
 
+import { billing } from "./billing.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -24,6 +25,7 @@ import path from "node:path";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { modelUsage } from "./schema.ts";
 
@@ -45,6 +47,8 @@ export interface UsageTokens {
 }
 
 export interface ModelUsageRow {
+  /** Who served it (schema.ts route). */
+  route?: ServedRoute;
   id: string;
   tenant: string;
   day: string;
@@ -84,6 +88,8 @@ export interface ModelUsageRow {
   payer?: string | null;
   /** FOL-660: the run step that made it (its meterId, schema.ts meter). */
   meter?: string | null;
+  /** The subscription period whose credits pay for it (schema.ts subPeriod). */
+  subPeriod?: string;
 }
 
 export interface OpenCall {
@@ -128,9 +134,14 @@ export interface OpenCall {
   /** FOL-660: the run step's meter id, from its lease (schema.ts meter):
    *  which step made the call. Recorded only; nothing is held by it. */
   meter?: string | null;
+  /** The subscription period whose credits pay (schema.ts subPeriod); with
+   *  `covered` only. */
+  subPeriod?: string;
+  /** The day's cap is one the operator set for this organization. */
+  ownDaily?: boolean;
 }
 
-export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
+export type Reserved = { ok: true; id: string } | { ok: false; /** The organization's own daily amount, not the key's. */ organization?: true; reason: string; spentUsd: number; capUsd: number };
 
 export const dayOf = (at: Date) => at.toISOString().slice(0, 10);
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -167,6 +178,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ...(billingEstimate !== null ? { estimateUsd: billingEstimate } : {}),
     ...(call.payer ? { payer: call.payer } : {}),
     ...(call.meter ? { meter: call.meter } : {}),
+    ...(call.subPeriod ? { subPeriod: call.subPeriod } : {}),
   };
   // What this call is held at, charged.
   const heldCharge = row.costUsd * (call.margin ?? 1);
@@ -174,7 +186,8 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ok: false,
     spentUsd: round6(spent),
     capUsd,
-    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
+    organization: true,
+    reason: `${call.ownDaily ? "the daily limit on foldrun's models that foldrun set for this organization" : "this organization's daily limit on foldrun's models"} is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
   });
   const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit is too low for this call. Raise it on the API keys page" });
   const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room left for this call. It resets at 00:00 UTC; you can raise it on the API keys page" });
@@ -188,6 +201,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
   // An account key's wallet budget (FOL-208): only for a call the wallet
   // pays — what the plan covers never counts against it.
   const walletCap = call.jobLimits?.walletUsd !== undefined && !call.covered ? call.jobLimits.walletUsd : null;
+  const oneWallet = walletCap === 0 && ((await billing().oneWallet?.(call.tenant).catch(() => false)) ?? false);
   const keyWalletFull = (spent: number, cap: number): Reserved => ({
     ok: false,
     spentUsd: round6(spent),
@@ -195,6 +209,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     reason:
       cap > 0
         ? `this key's credit limit has no room for this call (${usdText(spent)} of ${usdText(cap)} used). Raise it on the API keys page`
+        : oneWallet ? "this key may spend only your subscription's credits, and they do not cover this call. Allow top-ups for this key on the API keys page"
         : "this key may not spend credits, and your subscription credit does not cover this call. Allow credits for this key on the API keys page",
   });
   // 0: the plan alone pays — a call it does not cover is refused whatever
@@ -262,6 +277,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
           ...(call.payer ? { payer: call.payer } : {}),
           ...(call.meter ? { meter: call.meter } : {}),
+          ...(call.subPeriod ? { subPeriod: new Date(call.subPeriod) } : {}),
         });
       });
       if (got === "ok") return { ok: true as const, id };
@@ -314,7 +330,7 @@ export async function touchCall(id: string, now = new Date()): Promise<void> {
 
 // A fast hold keeps its speed even if abandoned. Only an explicit standard
 // reply changes the rate on close, in the same write as the cost.
-type Outcome = ({ tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }) & { speed?: "standard" };
+type Outcome = ({ tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }) & { speed?: "standard"; route?: ServedRoute };
 const closing = new Set<string>();
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 /** Close a call, and if the write fails keep trying until it lands. A
@@ -382,6 +398,7 @@ export async function closeCall(id: string, outcome: Outcome, now = new Date(), 
     if (!r) return;
     r.closedAt = now.toISOString();
     if (outcome.speed === "standard") delete r.speed;
+    if (outcome.route) r.route = outcome.route;
     if ("estimated" in outcome) {
       r.status = "estimated";
       if (outcome.costUsd !== undefined && outcome.costUsd < r.costUsd) r.costUsd = round6(outcome.costUsd);
@@ -435,7 +452,7 @@ async function closeCallDb(id: string, outcome: Outcome, now: Date, opts: CloseO
       // at, as markSettled bills it.
       const asked = outcome.costUsd ?? (opts.atEstimate && r.estimate !== null ? Number(r.estimate) : undefined);
       final = asked !== undefined ? Math.min(round6(asked), Number(r.cost)) : Number(r.cost);
-      await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6), ...(outcome.speed === "standard" ? { speed: null } : {}) }).where(eq(modelUsage.id, id));
+      await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6), ...(outcome.speed === "standard" ? { speed: null } : {}), ...(outcome.route ? { route: outcome.route } : {}) }).where(eq(modelUsage.id, id));
     } else {
       final = round6(outcome.costUsd);
       await t
@@ -444,6 +461,7 @@ async function closeCallDb(id: string, outcome: Outcome, now: Date, opts: CloseO
           status: "closed",
           closedAt: at,
           ...(outcome.speed === "standard" ? { speed: null } : {}),
+          ...(outcome.route ? { route: outcome.route } : {}),
           inputTokens: outcome.tokens.input,
           outputTokens: outcome.tokens.output,
           cacheReadTokens: outcome.tokens.cacheRead,
@@ -869,6 +887,18 @@ export async function runCallRows(tenant: string, runIds: readonly string[]): Pr
   return readFileStrict().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
 }
 
+/** Who served the calls a run's step made (its meterId): the one that wrote
+ *  the most, when more than one did. */
+export async function servedRouteOf(tenant: string, runId: string, meter: string): Promise<ServedRoute | null> {
+  const n = new Map<ServedRoute, number>();
+  const add = (route: string | null | undefined, output: number) => void (route && n.set(route as ServedRoute, (n.get(route as ServedRoute) ?? 0) + output));
+  if (databaseEnabled()) {
+    const rows = await ormRequired().select({ route: modelUsage.route, output: modelUsage.outputTokens }).from(modelUsage).where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.runId, runId), eq(modelUsage.meter, meter)));
+    for (const r of rows) add(r.route, r.output);
+  } else for (const x of readFile()) if (x.tenant === tenant && x.runId === runId && x.meter === meter) add(x.route, x.tokens.output);
+  return [...n].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
 /** Every call an account made on the platform's keys on the UTC days
  *  `fromDay` to `toDay` inclusive (YYYY-MM-DD): the Usage page's tokens. */
 export async function callsInDays(tenant: string, fromDay: string, toDay: string): Promise<ModelUsageRow[]> {
@@ -936,7 +966,8 @@ export async function runsWithUnsettledCalls(tenant: string): Promise<Set<string
  *  settlement has added it to the sums (covered_counted_at), so it counts
  *  once; a sum that failed leaves it here, weighing, for a day. An open
  *  call, or one closed at its estimate, holds the estimate in costUsd and no
- *  tokens (`estimated`). */
+ *  tokens (`estimated`). Calls paid in credits (sub_period) are not here:
+ *  they weigh their charge, in the period they were held in. */
 export interface PendingCovered {
   provider: string;
   model: string;
@@ -969,7 +1000,7 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
         SELECT provider, model, (status IN ('open', 'estimated')) AS estimated, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
           ${prompt} AS prompt, ${band} AS band
         FROM model_usage
-        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
+        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL AND sub_period IS NULL
           AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
       ) u
       GROUP BY provider, model, estimated, band`);
@@ -985,7 +1016,7 @@ export async function pendingCovered(tenant: string, lines: readonly number[] = 
   const dayAgo = Date.now() - 86_400_000;
   const out = new Map<string, PendingCovered>();
   for (const x of readFile()) {
-    if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt) continue;
+    if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt || x.subPeriod) continue;
     if (x.settledKey !== null && Date.parse(x.settledAt ?? x.createdAt) <= dayAgo) continue;
     const estimated = x.status === "open" || x.status === "estimated";
     const band = cut.filter((l) => promptOf(x.tokens) > l).length;
@@ -1210,6 +1241,8 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.meter ? { meter: r.meter } : {}),
+    ...(r.route ? { route: r.route as ServedRoute } : {}),
+    ...(r.subPeriod ? { subPeriod: r.subPeriod.toISOString() } : {}),
   };
 }
 

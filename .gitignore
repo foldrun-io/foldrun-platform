@@ -34,6 +34,8 @@ data/
 /src/support-views.ts
 /src/top-up.ts
 /src/wallet-db.ts
+/src/wallet-facts.ts
+/src/wallet-mail.ts
 /src/wallet.ts
 /src/schema-console.ts
 /src/schema-billing.ts
@@ -50,6 +52,7 @@ data/
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
+/src/subscription-draw.ts
 /src/plan-limits-hosted.ts
 /src/settings-login-pool.ts
 /src/extra-usage.ts
@@ -92,7 +95,17 @@ data/
 /tests/login-pool.test.ts
 /tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
+/tests/dated-topups-file.test.ts
+/tests/dated-topups-suite.ts
+/tests/dated-topups.test.ts
 /tests/ultra-plan.test.ts
+/tests/one-wallet-terms.test.ts
+/tests/one-wallet-room.test.ts
+/tests/one-wallet-claude.test.ts
+/tests/one-wallet-supply.test.ts
+/tests/one-wallet-draw.test.ts
+/tests/one-wallet-facts.test.ts
+/tests/one-wallet-load.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
 /tests/tracked-customers-hosted.test.ts

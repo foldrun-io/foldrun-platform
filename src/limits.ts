@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { accountDir, workspaceDir, listWorkspaces, listRunSummaries, liveRuns, readRun, type RoomLevel, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readCompute } from "../../foldrun-core/src/resources.ts";
-import { readLedger } from "./ledger.ts";
+import { readLedger, spentUsd } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { parseBudget, windowStartMs, windowName, windowTurnsHint, formatBudget, type Budget, type BudgetPeriod } from "../../foldrun-core/src/budget.ts";
 import { resolveTimezone } from "../../foldrun-core/src/runner.ts";
@@ -568,8 +568,8 @@ export async function workspaceWindowSpendUsd(tenant: string, workspace: string,
   const since = windowStartMs(period, budgetCalendar(tenant, workspace)) ?? 0;
   let spend = 0;
   for (const e of await readLedger(tenant)) {
-    if (e.usd >= 0 || e.workspace !== workspace) continue;
-    if (new Date(e.t).getTime() >= since) spend += -e.usd;
+    if (e.usd > 0 || e.workspace !== workspace) continue;
+    if (new Date(e.t).getTime() >= since) spend += spentUsd(e);
   }
   // Six places, as the ledger keeps them: four refused a sub-cent run that
   // still fitted (Codex, 3 Dec 2026).
@@ -587,8 +587,8 @@ export async function accountWindowSpendUsd(tenant: string, period: BudgetPeriod
     // carry no workspace and are not spend the customer can stop by
     // running less — a $99 base fee against a $100 budget would refuse
     // every run from the second day.
-    if (e.usd >= 0 || !e.workspace) continue;
-    if (new Date(e.t).getTime() >= since) spend += -e.usd;
+    if (e.usd > 0 || !e.workspace) continue;
+    if (new Date(e.t).getTime() >= since) spend += spentUsd(e);
   }
   // Six places, as the ledger keeps them: four refused a sub-cent run that
   // still fitted (Codex, 3 Dec 2026).

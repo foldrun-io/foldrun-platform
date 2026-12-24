@@ -48,13 +48,13 @@ import { openPlain } from "../../../foldrun-core/src/safe-open.ts";
 import { getFile, isReservedPath, listStorage, openRecord, recordSize } from "../../../foldrun-core/src/storage.ts";
 import { libraryDir, LIBRARY_KINDS as SHELVES } from "../../../foldrun-core/src/library.ts";
 import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.ts";
-import { recordRunCost } from "../ledger.ts";
+import { recordRunCost, spentUsd } from "../ledger.ts";
 import { billing } from "../billing.ts";
 import { listSecrets, SECRET_NAME } from "../../../foldrun-core/src/secrets.ts";
 import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { modelWordProblem } from "../../../foldrun-core/src/model-names.ts";
-import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
+import { assertMeteredSupply, draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
 
 /** Ceilings, so a reply is a bounded call whatever is typed. */
@@ -844,6 +844,7 @@ export function unreachableModelHost(env: Record<string, string | undefined>, ho
 const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, model, onText, brand = "foldrun" }) => {
   const m = draftModelEnv(tenant, workspace, model);
   const { env, supply, translator } = m;
+  await assertMeteredSupply(tenant, supply);
   // The assistant's tool loop does not run through a translator; such a
   // provider is refused here, as before FOL-16 let drafts and judges use it.
   if (translator) {
@@ -1066,7 +1067,7 @@ export async function askAssistant(
     const runId = opts.chargeId ?? `assistant-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     try {
       const entry = await recordRunCost(tenant, workspace, runId, { tokenCostUsd: out.costUsd, steps: 0, computeSecs: 0 }, { flow: "ai-assistant", pricing });
-      chargedUsd = entry ? Math.max(0, -entry.usd) : 0;
+      chargedUsd = entry ? spentUsd(entry) : 0;
     } catch (err) {
       // A ledger that blinks must not turn a finished reply into an error.
       opsError("assistant.cost_not_recorded", err, { tenant, usd: out.costUsd });
