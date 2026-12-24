@@ -141,6 +141,17 @@ export interface LedgerEntry {
   landedAt?: string;
 }
 
+/** How long after its work a charge may land and still be dated by it. A
+ *  top-up that ended meanwhile is kept open as long (foldrun-admin credits.ts). */
+export const CHARGE_LATE_MS = 6 * 3_600_000;
+
+/** A charge's date: when its work ended, where the writer knows, but never
+ *  longer ago than CHARGE_LATE_MS, so a past day or month is soon settled. */
+export function workedAt(ended: string | number | null | undefined, now = Date.now()): string {
+  const at = typeof ended === "number" ? ended : Date.parse(ended ?? "");
+  return new Date(Number.isFinite(at) ? Math.min(now, Math.max(at, now - CHARGE_LATE_MS)) : now).toISOString();
+}
+
 export type LedgerBucket = "plan" | "bought";
 
 /** What a period's credits paid of a line (one wallet). */
@@ -754,6 +765,8 @@ export async function recordRunCost(
     /** FOL-595: the member who pays (the run record's payer), written on
      *  the line. Absent: unattributed. */
     payer?: string | null;
+    /** When the run finished, the line's date (workedAt). Absent: now. */
+    endedAt?: string | null;
     /** When the run began: the period that pays for it, once its hold is gone. */
     startedAt?: string;
   },
@@ -789,7 +802,7 @@ export async function recordRunCost(
   const netInBytes = Math.round(m.netInBytes ?? 0);
   const netOutBytes = Math.round(m.netOutBytes ?? 0);
   const entry: LedgerEntry = {
-    t: new Date().toISOString(),
+    t: workedAt(attribution?.endedAt),
     kind: "run",
     usd: -charge,
     cost: m.tokenCostUsd > 0 ? micro(m.tokenCostUsd) : 0,
