@@ -1612,6 +1612,10 @@ export async function rerunFrom(
       // FOL-669: a budget gate's answer was the source run's; the new run's
       // budget is read afresh (tries and sideCostUsd are cleared below).
       budgetGate: undefined,
+      // FOL-793/794: and so was the opening a person answered, and their yes
+      // to its agent.before hooks: the new run's start is asked about again.
+      gate: undefined,
+      startApprovals: undefined,
       item: undefined,
       // A fresh loop budget, not none: the runner reads an unset
       // loopRemaining as zero, so `undefined` here exhausted every critic
