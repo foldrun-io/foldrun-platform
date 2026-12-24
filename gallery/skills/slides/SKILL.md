@@ -62,7 +62,7 @@ JSON: a change is an edit of it and a new file, never a deck written again.
 | `image` | image, title, caption | a photo or a screenshot that speaks for itself |
 | `closing` | title, body | what you ask for, how to reach you |
 
-Any slide takes `notes`: what the speaker says, and where a figure comes from.
+Text is shown as written: `**bold**` prints its stars. Any slide takes `notes`: what the speaker says, and where a figure comes from.
 `image` is the name of a .png or .jpg beside the file, or `{"path": "…",
 "alt": "what it shows"}`. Shrink photos to about 1600 pixels wide first: all
 of them together must stay under 3 MB. `dir` is worked out from the words;
