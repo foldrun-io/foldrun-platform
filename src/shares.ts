@@ -46,7 +46,7 @@ import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { fileStoreEnabled, getFile, isExpiredApiFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
+import { fileStoreEnabled, getFile, isExpiredApiFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize, saveCopyDir, type FileBody } from "../../foldrun-core/src/storage.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired } from "./retired-names.ts";
 
@@ -731,6 +731,76 @@ function readWhole(tenant: string, workspace: string, abs: string): Buffer {
   }
 }
 
+/** From this size a file is checked and kept a piece at a time. */
+const PIECEWISE_BYTES = 8 * 1024 * 1024;
+
+type Candidate = { sha: string; body: Buffer | FileBody; done: () => void };
+
+/** The bytes of a file as they are now, to be checked and kept, with their
+ *  hash: whole when small (or when the caller can only check whole bytes),
+ *  else a copy of our own, made from the one descriptor `readWhole` would
+ *  read, so memory does not grow with the file. `done` drops the copy. */
+async function takeCandidate(tenant: string, workspace: string, abs: string, inPieces: boolean): Promise<Candidate> {
+  const whole = (): Candidate => {
+    const bytes = readWhole(tenant, workspace, abs);
+    return { sha: crypto.createHash("sha256").update(bytes).digest("hex"), body: bytes, done: () => {} };
+  };
+  if (!inPieces) return whole();
+  // A file that cannot be opened is refused here, as readWhole refuses it.
+  const { fd, st } = openPlain(abs, { root: workspaceDir(tenant, workspace) });
+  try {
+    if (st.size > publishMax()) throw new Error("too large");
+    if (st.size < PIECEWISE_BYTES) return whole();
+    // No room for a copy says nothing of the file: its links must not go for
+    // that. It is read whole then, as is one that never holds still.
+    return (await copyCandidate(fd).catch(() => null)) ?? whole();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** A steady private copy of an open file, hashed on its way; null when it
+ *  changed under every try. */
+async function copyCandidate(fd: number): Promise<Candidate | null> {
+  const dir = saveCopyDir();
+  const drop = () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* swept later (saveCopyDir): one file's leftover never stops the pass */ }
+  };
+  const read = (buf: Buffer, at: number) => new Promise<number>((resolve, reject) => fs.read(fd, buf, 0, buf.length, at, (err, got) => (err ? reject(err) : resolve(got))));
+  try {
+    const file = path.join(dir, "body"), buf = Buffer.allocUnsafe(1024 * 1024);
+    for (let tries = 0; tries < 3; tries++) {
+      const before = fs.fstatSync(fd);
+      if (before.size > publishMax()) throw new Error("too large");
+      const hash = crypto.createHash("sha256");
+      const out = await fs.promises.open(file, "w", 0o600);
+      let at = 0;
+      try {
+        for (;;) {
+          const n = await read(buf, at);
+          if (n <= 0 || at + n > publishMax()) break;
+          hash.update(buf.subarray(0, n));
+          await out.writeFile(buf.subarray(0, n));
+          at += n;
+        }
+      } finally {
+        await out.close();
+      }
+      const after = fs.fstatSync(fd);
+      if (at !== after.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) continue;
+      const sha = hash.digest("hex");
+      return { sha, body: { file, length: at, sha256: sha }, done: drop };
+    }
+  } catch (err) {
+    drop();
+    throw err;
+  }
+  drop();
+  return null;
+}
+
 /** Record the version a storage/public/ link may serve. */
 async function setChecked(token: string, checked: string): Promise<void> {
   if (databaseEnabled()) {
@@ -825,7 +895,11 @@ function withPublishLock<T>(tenant: string, workspace: string, fn: () => Promise
 }
 
 type SyncResult = { added: string[]; urls: Record<string, string>; withheld?: { path: string; why: string; revoked: number }[] };
-type SyncOpts = { withhold?: (rel: string, bytes: Buffer) => Promise<string | null> | string | null };
+type SyncOpts = {
+  withhold?: (rel: string, bytes: Buffer) => Promise<string | null> | string | null;
+  /** The same answer for a large file, from a private copy and its sha256. */
+  withholdFile?: (rel: string, file: string, sha: string) => Promise<string | null>;
+};
 
 const lockTails = new Map<string, Promise<unknown>>();
 async function inProcessLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
@@ -896,82 +970,86 @@ async function syncPublicSharesNow(tenant: string, workspace: string, opts: Sync
   }
 
   for (const rel of files.sort()) {
-    let bytes: Buffer;
+    let taken: Candidate;
     try {
-      bytes = readWhole(tenant, workspace, path.join(root, rel));
+      taken = await takeCandidate(tenant, workspace, path.join(root, rel), !!opts.withholdFile);
     } catch (err) {
       const why = err instanceof Error && err.message === "too large" ? "it is too large to check" : "it could not be read";
       // Unchecked bytes: no link serves them, a person's included.
       withheld.push({ path: rel, why, revoked: await revokePath(rel, false) });
       continue;
     }
-    const sha = crypto.createHash("sha256").update(bytes).digest("hex");
-    let why: string | null = withheldBefore.has(sha) ? "an earlier run found a secret in this exact file" : null;
-    let found = false;
-    if (!why) {
-      try {
-        why = await opts.withhold(rel, bytes);
-        found = !!why;
-      } catch {
-        why = "it could not be checked for secrets"; // withheld now, not remembered
-      }
-    }
-    if (why) {
-      // Remembered first, so a sync running beside this one that reads the
-      // shares after this point cannot mint for these bytes; then every live
-      // link to the path, a person's included, is revoked.
-      if (found) {
-        await recordWithheld(tenant, workspace, rel, sha);
-        withheldBefore.add(sha);
-        // The same bytes under another name: their links go too.
-        for (const x of (await listShares(tenant, workspace)).filter((y) => isLive(y) && y.createdBy === AUTO_BY && y.checked === sha && y.path !== rel)) {
-          if (await revokeShare(tenant, x.token, workspace, { keepCopy: true })) {
-            revokedNow.add(x.token);
-            withheld.push({ path: x.path, why, revoked: 1 });
-          }
+    try {
+      const { sha, body } = taken;
+      let why: string | null = withheldBefore.has(sha) ? "an earlier run found a secret in this exact file" : null;
+      let found = false;
+      if (!why) {
+        try {
+          why = Buffer.isBuffer(body) ? await opts.withhold(rel, body) : await opts.withholdFile!(rel, body.file, sha);
+          found = !!why;
+        } catch {
+          why = "it could not be checked for secrets"; // withheld now, not remembered
         }
-        await releaseIfUnused(sha);
       }
-      withheld.push({ path: rel, why, revoked: await revokePath(rel, false) });
-      continue;
-    }
-    // Passed: keep this version where nothing can change it, then point the
-    // automatic link at it. Kept only when a link serves it (one exists, or
-    // there is an origin to mint one).
-    // A link revoked earlier in this pass (the same bytes under another
-    // name) is not reused.
-    let mine = (byPath.get(rel) ?? []).find((x) => x.createdBy === AUTO_BY && !revokedNow.has(x.token));
-    if (!mine && !origin) continue;
-    if (store) {
-      try {
-        await holdPublicVersion(tenant, workspace, bytes, contentTypeFor(rel));
-      } catch {
-        withheld.push({ path: rel, why: "its checked copy could not be kept", revoked: 0 });
+      if (why) {
+        // Remembered first, so a sync running beside this one that reads the
+        // shares after this point cannot mint for these bytes; then every live
+        // link to the path, a person's included, is revoked.
+        if (found) {
+          await recordWithheld(tenant, workspace, rel, sha);
+          withheldBefore.add(sha);
+          // The same bytes under another name: their links go too.
+          for (const x of (await listShares(tenant, workspace)).filter((y) => isLive(y) && y.createdBy === AUTO_BY && y.checked === sha && y.path !== rel)) {
+            if (await revokeShare(tenant, x.token, workspace, { keepCopy: true })) {
+              revokedNow.add(x.token);
+              withheld.push({ path: x.path, why, revoked: 1 });
+            }
+          }
+          await releaseIfUnused(sha);
+        }
+        withheld.push({ path: rel, why, revoked: await revokePath(rel, false) });
         continue;
       }
-    }
-    if (mine && mine.checked !== sha) {
-      await setChecked(mine.token, sha);
-      await releaseIfUnused(mine.checked);
-      mine = { ...mine, checked: sha };
-    }
-    if (!origin) continue;
-    if (!mine) {
-      // A version another sync found holding a secret since this one listed
-      // the shares is not minted.
-      if ((await listShares(tenant, workspace, { withheld: true })).some((x) => x.createdBy === WITHHELD_BY && x.checked === sha)) {
-        withheld.push({ path: rel, why: "an earlier run found a secret in this exact file", revoked: 0 });
-        continue;
+      // Passed: keep this version where nothing can change it, then point the
+      // automatic link at it. Kept only when a link serves it (one exists, or
+      // there is an origin to mint one).
+      // A link revoked earlier in this pass (the same bytes under another
+      // name) is not reused.
+      let mine = (byPath.get(rel) ?? []).find((x) => x.createdBy === AUTO_BY && !revokedNow.has(x.token));
+      if (!mine && !origin) continue;
+      if (store) {
+        try {
+          await holdPublicVersion(tenant, workspace, body, contentTypeFor(rel));
+        } catch {
+          withheld.push({ path: rel, why: "its checked copy could not be kept", revoked: 0 });
+          continue;
+        }
       }
-      try {
-        mine = await createShare(tenant, workspace, rel, { ttlDays: null, createdBy: AUTO_BY, checked: sha });
-        added.push(rel);
-      } catch {
-        await releaseIfUnused(sha);
-        continue; // a name the path rule refuses is skipped, never fatal
+      if (mine && mine.checked !== sha) {
+        await setChecked(mine.token, sha);
+        await releaseIfUnused(mine.checked);
+        mine = { ...mine, checked: sha };
       }
+      if (!origin) continue;
+      if (!mine) {
+        // A version another sync found holding a secret since this one listed
+        // the shares is not minted.
+        if ((await listShares(tenant, workspace, { withheld: true })).some((x) => x.createdBy === WITHHELD_BY && x.checked === sha)) {
+          withheld.push({ path: rel, why: "an earlier run found a secret in this exact file", revoked: 0 });
+          continue;
+        }
+        try {
+          mine = await createShare(tenant, workspace, rel, { ttlDays: null, createdBy: AUTO_BY, checked: sha });
+          added.push(rel);
+        } catch {
+          await releaseIfUnused(sha);
+          continue; // a name the path rule refuses is skipped, never fatal
+        }
+      }
+      urls[rel] = shareUrl(mine.token);
+    } finally {
+      taken.done();
     }
-    urls[rel] = shareUrl(mine.token);
   }
 
   if (origin) {
