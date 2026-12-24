@@ -3331,8 +3331,8 @@ export function startWorker() {
   // depend on how a run's calls are split (settleCoveredCalls in the billing edition says which).
   if (hostedBilling.settleCoveredCalls) {
     const settleCovered = () =>
-      settleAlone("covered-settle", async () => {
-        const r = await hostedBilling.settleCoveredCalls!();
+      settleAlone("covered-settle", async (held) => {
+        const r = await hostedBilling.settleCoveredCalls!({ held });
         if (r.lines) opsLog("info", "billing.covered_calls_charged", { count: r.calls, tries: r.lines });
       });
     setInterval(() => void settleCovered().catch((err) => opsError("billing.covered_settle_failed", err)), 60 * 1000).unref();
