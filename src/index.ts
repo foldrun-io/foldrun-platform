@@ -67,7 +67,7 @@ import { connectPublic as connectTcpPublic, fetchPublic, refuseInternalUrl } fro
 import { connectPublic } from "./ws-connect.ts";
 import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
-import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
+import { platformKeyAllowedFor, setting, settingText, walletBedrockEnabled } from "./settings.ts";
 import { modelSupplyFor, ownModelKeysOn, supplyTiers } from "./model-choice.ts";
 import { supplyFamilyModels } from "../../foldrun-core/src/model-supply.ts";
 import { confinesBrowsing, holdsRunHosts, wallsRestrictedSteps } from "./browse-confine.ts";
@@ -244,7 +244,12 @@ export function installPlatform(): void {
     // guess did not know at a fallback rate (FOL-460). Per token; the list is
     // per million.
     modelPrice: (provider, model) => {
-      const p = bedrockOffer(provider, model)?.price ?? billing().modelPrice?.(provider, model);
+      // Before the margin: what is charged from it adds the margin once. An offer's
+      // `price` is its selling rate, so its cost; Claude's only while the door uses it.
+      const offer = provider !== "anthropic" || walletBedrockEnabled() ? bedrockOffer(provider, model)?.approval : undefined;
+      const p = offer
+        ? { ...offer.cost, over: offer.over && { ...offer.over.cost, overPromptTokens: offer.over.overPromptTokens } }
+        : billing().modelPrice?.(provider, model);
       if (!p) return null;
       return {
         input: p.inputPerMTok / 1e6,
