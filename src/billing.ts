@@ -163,6 +163,8 @@ export interface WalletFacts {
   plan: { id: string; name: string; renews: boolean; up: string | null } | null;
   /** The plan's period is over and its renewal is being made. */
   renewing: boolean;
+  /** The credits still missing for it, while the wallet cannot pay it; null: it can. */
+  renewalShort: number | null;
   /** Top-ups and gifts that end, soonest first, and what never does (below
    *  zero: owed). */
   ends: { kind: "topup" | "gift"; credits: number; endsAt: string }[];

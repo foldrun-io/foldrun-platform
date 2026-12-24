@@ -918,6 +918,13 @@
       "when": 1798086409554,
       "tag": "0130_model_usage_route",
       "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "7",
+      "when": 1798086469554,
+      "tag": "0131_model_usage_uncovered_idx",
+      "breakpoints": true
     }
   ]
 }

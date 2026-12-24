@@ -5020,28 +5020,6 @@
           "method": "btree",
           "with": {}
         },
-        "model_usage_uncovered_idx": {
-          "name": "model_usage_uncovered_idx",
-          "columns": [
-            {
-              "expression": "tenant",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "settled_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"model_usage\".\"covered\" IS NOT TRUE AND (\"model_usage\".\"settled_key\" IS NULL OR \"model_usage\".\"settled_at\" IS NOT NULL)",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "model_usage_job_idx": {
           "name": "model_usage_job_idx",
           "columns": [

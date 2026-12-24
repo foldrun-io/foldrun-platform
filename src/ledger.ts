@@ -422,9 +422,9 @@ export function edition(): "self-hosted" | "hosted" {
  * the first case is a query — and a balance read from two different places
  * depending on the caller is how a ledger stops agreeing with itself.
  */
-export async function readLedger(tenant: string): Promise<LedgerEntry[]> {
-  const book = databaseEnabled() ? await readLedgerDb(tenant) : readLedgerFile(tenant);
-  return book.filter(e => !(e.receipt && e.usd === 0));
+export async function readLedger(tenant: string, since?: Date): Promise<LedgerEntry[]> {
+  const book = databaseEnabled() ? await readLedgerDb(tenant, undefined, since) : readLedgerFile(tenant);
+  return book.filter(e => !(e.receipt && e.usd === 0) && !(since && Date.parse(e.t) < since.getTime()));
 }
 
 /** The file, which stays the fallback and the thing backups already carry. */
