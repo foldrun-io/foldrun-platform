@@ -113,18 +113,47 @@ test("a run's save to storage/ is noted while it runs, under the claim that driv
   const collecting = async () => (await orm()!.execute("SELECT collecting FROM queue WHERE run_id = 'r'")).rows[0].collecting;
   await q.enqueueDb(job("r"));
   await q.claimNextDb(owner(1));
-  await m.markCollecting("r", m.STORAGE_KEY, true);
+  await m.markCollecting("r", "storage", true);
   assert.deepEqual(await collecting(), [], "this process does not drive it");
   m.drivenUnder("r", owner(1));
   t.after(() => m.notDriven("r", owner(1)));
-  await m.markCollecting("r", m.STORAGE_KEY, true);
+  await m.markCollecting("r", "storage", true);
   await m.markCollecting("r", "step", true);
   assert.deepEqual(await collecting(), ["storage", "step"]);
-  await m.markCollecting("r", m.STORAGE_KEY, false);
+  await m.markCollecting("r", "storage", false);
   assert.deepEqual(await collecting(), ["step"]);
+  // The steps' outputs have a note of their own: a storage save clears nothing of it.
+  await m.markCollecting("r", "outputs", true);
+  await m.markCollecting("r", "storage", true);
+  await m.markCollecting("r", "storage", false);
+  assert.deepEqual(await collecting(), ["step", "outputs"]);
+  await m.markCollecting("r", "outputs", false);
   m.notDriven("r", "another claim");
   await m.markCollecting("r", "step", false);
   assert.deepEqual(await collecting(), []);
+});
+
+test("a database that does not answer holds a finished step up only so long, and its late note does not outlive the clear", opts, async (t) => {
+  const q = await import("../src/queue-db.ts");
+  const m = await import("../src/collect-mark.ts");
+  const { Client } = await import("pg");
+  await q.enqueueDb(job("r"));
+  await q.claimNextDb(owner(1));
+  m.drivenUnder("r", owner(1));
+  const holder = new Client({ connectionString: url });
+  await holder.connect();
+  t.after(async () => { m.notDriven("r", owner(1)); await holder.end(); });
+  await holder.query("BEGIN; SELECT 1 FROM queue WHERE run_id = 'r' FOR UPDATE");
+  const from = Date.now();
+  await m.markCollecting("r", "step", true, 300);
+  await m.markCollecting("r", "step", false, 300);
+  assert.ok(Date.now() - from < 3_000, `it went on after ${Date.now() - from} ms`);
+  await holder.query("COMMIT");
+  await m.markCollecting("r", "other", true); // waits for the row like the two before it
+  const collecting = async () => (await holder.query("SELECT collecting FROM queue WHERE run_id = 'r'")).rows[0].collecting;
+  for (const end = Date.now() + 5_000; (await collecting()).includes("step"); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < end, "cleared once the database answered");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(await collecting(), ["other"]);
 });
 
 // A whole step against a stub kubectl that writes down what the claim says at

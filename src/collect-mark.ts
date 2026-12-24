@@ -19,8 +19,8 @@ export function notDriven(runId: string, claim: string | undefined): void {
   if (claims.get(runId) === claim) claims.delete(runId);
 }
 
-/** The run's own save to storage/. */
-export const STORAGE_KEY = "storage";
+/** The run's own saves, by what they save (core platform.ts savingFiles). */
+export type SaveKey = "storage" | "outputs";
 
 /** A step by what it was asked, so it is the same one after a worker's death,
  *  whether its sandbox was still there or it began again. */
@@ -28,9 +28,23 @@ export function stepKey(input: { agentRel: string; prompt: string; command?: str
   return crypto.createHash("sha256").update(JSON.stringify([input.agentRel, input.prompt, input.command ?? "", input.commandStdin ?? ""])).digest("hex").slice(0, 16);
 }
 
+/** A database that does not answer holds a finished step up no longer. */
+const WAIT_MS = 5_000;
+/** run and key → its last note, still being made: one that comes late must not
+ *  land after the one that clears it. */
+const making = processState("collect-notes", () => new Map<string, Promise<void>>());
+
 /** Never what stops a step: without the note a crash is only not counted. */
-export async function markCollecting(runId: string | undefined, key: string, on: boolean): Promise<void> {
+export async function markCollecting(runId: string | undefined, key: string, on: boolean, waitMs = WAIT_MS): Promise<void> {
   const claim = runId && claims.get(runId);
   if (!claim) return;
-  await markCollectingDb(runId, claim, key, on).catch((err) => opsError("worker.collect_mark_failed", err, { runId }, "warn"));
+  const id = `${runId}\0${key}`;
+  const failed = (err: unknown) => opsError("worker.collect_mark_failed", err, { runId }, "warn");
+  const note = (making.get(id) ?? Promise.resolve()).then(() => markCollectingDb(runId, claim, key, on)).catch(failed);
+  making.set(id, note);
+  void note.then(() => { if (making.get(id) === note) making.delete(id); });
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<true>((done) => { timer = setTimeout(done, waitMs, true); });
+  if (await Promise.race([note, late])) failed(new Error(`the database did not answer in ${waitMs / 1000}s`));
+  clearTimeout(timer);
 }
