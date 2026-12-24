@@ -33,6 +33,7 @@ import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 
@@ -352,28 +353,52 @@ export async function claimedRunOf(tenant: string, token: string): Promise<strin
 
 /**
  * The hourly upkeep's (queue.ts hourlyHousekeeping): messages bound more than an hour ago to a run that has no record,
- * with no request row that could still make it, wait again. Their start died between the bind and the record. A run that
- * was recorded, or was and is deleted (records-pg.ts runDelete, a made request row), keeps its messages used: the mark
- * on the token goes, so nothing looks at them again. Only marked tokens are looked at, never what an older release bound.
+ * with no request row that could still make it, wait again. Their start died between the bind and the record. A request
+ * row never marked made could still make it for a day; then it is given up (run-requests.ts giveUpRequest), under the
+ * lock a late recovery needs. A run that was recorded, or was and is deleted (records-pg.ts runDelete, a made request
+ * row), keeps its messages used: the mark on the token goes, so nothing looks at them again. Only marked tokens are
+ * looked at, never what an older release bound. A run is looked for in the whole organization, not under the project's
+ * name: a rename that stopped half way leaves the two under different ones, and a finished run is no lost one.
  */
 export async function freeStrandedMessages(): Promise<number> {
   if (!db()) return 0;
   const old = `m.claim_token LIKE '${BOUND}%' AND m.claimed_run IS NOT NULL AND m.claimed_at < now() - interval '1 hour'`;
-  const named = (table: string, and = "") => `EXISTS (SELECT 1 FROM ${table} r WHERE r.tenant=m.tenant AND r.workspace=m.workspace AND r.run_id=m.claimed_run${and})`;
-  return withClient(async (c) => {
+  const named = (table: string, and = "") => `EXISTS (SELECT 1 FROM ${table} r WHERE r.tenant=m.tenant AND r.run_id=m.claimed_run${and})`;
+  let n = 0;
+  const open = await withClient(async (c) => {
     await c.query(`UPDATE session_messages m SET claim_token=NULL WHERE ${old} AND (${named("run_records")} OR ${named("run_requests", " AND r.made")})`);
     // A project whose runs are still files has no row to look for: left alone.
     const projects = (await c.query<{ tenant: string; workspace: string }>(`SELECT DISTINCT m.tenant, m.workspace FROM session_messages m WHERE ${old}`)).rows.filter((p) => records(p.tenant, p.workspace) !== null);
-    let n = 0;
+    const open: { tenant: string; workspace: string; request: string; run_id: string }[] = [];
     for (const p of projects) {
       const r = await c.query(
         `UPDATE session_messages m SET claim_token=NULL, claimed_at=NULL, claimed_run=NULL WHERE m.tenant=$1 AND m.workspace=$2 AND ${old} AND NOT ${named("run_records")} AND NOT ${named("run_requests")}`,
         [p.tenant, p.workspace],
       );
       n += r.rowCount ?? 0;
+      open.push(
+        ...(await c.query<(typeof open)[number]>(
+          `SELECT DISTINCT r.tenant, r.workspace, r.request, r.run_id FROM run_requests r JOIN session_messages m ON m.tenant=r.tenant AND m.claimed_run=r.run_id
+            WHERE m.tenant=$1 AND m.workspace=$2 AND ${old} AND m.claimed_at < now() - interval '1 day' AND NOT r.made`,
+          [p.tenant, p.workspace],
+        )).rows,
+      );
     }
-    return n;
+    return open;
   });
+  if (open.length) {
+    const { giveUpRequest } = await import("./run-requests.ts");
+    for (const r of open) {
+      if (records(r.tenant, r.workspace) === null) continue;
+      // One start's lock not to be had (its recovery is under way): the others go on, and it is looked at again next hour.
+      try {
+        n += await giveUpRequest(r.tenant, r.workspace, r.request, r.run_id, `${BOUND}%`);
+      } catch (err) {
+        opsError("session_messages.give_up_failed", err, { tenant: r.tenant, workspace: r.workspace }, "warn");
+      }
+    }
+  }
+  return n;
 }
 
 /**

@@ -104,15 +104,14 @@ if (!url) {
     };
     killedStart(C, dead.id, "run-k3-dead");
     killedStart(C, open.id, "run-k3-open");
-    const who = { flow: "adhoc:coder", contextId: C, test: false, customer: null };
-    await reserveRequest(T, "desk", "req-k3-open", "run-k3-open", who);
+    await reserveRequest(T, "desk", "req-k3-open", "run-k3-open", who(C));
     await start(kept.id, "run-k3-kept");
     await start(deleted.id, "run-k3-deleted");
     assert.ok(deleteRun(T, "desk", "run-k3-deleted"));
     // Its run was made under a request id and is gone in a way that left only the request's row.
     await claimSessionMessages(T, "desk", C, [asked.id], "claim-asked");
     await bindSessionMessages(T, "claim-asked", "run-k3-asked", 1);
-    await reserveRequest(T, "desk", "req-k3-asked", "run-k3-asked", who);
+    await reserveRequest(T, "desk", "req-k3-asked", "run-k3-asked", who(C));
     await markRequestMade(T, "desk", "req-k3-asked", "run-k3-asked");
     // Bound by a release that did not mark what it bound: nothing says whether its run was there once.
     await claimSessionMessages(T, "desk", C, [older.id], "claim-older");
@@ -127,10 +126,93 @@ if (!url) {
     // A run deleted long after it was seen recorded: still used.
     assert.ok(readRun(T, "desk", "run-k3-kept"));
     assert.ok(deleteRun(T, "desk", "run-k3-kept"));
-    // The open request was given up: nothing can make its run any more.
-    await db()!.query(`DELETE FROM run_requests WHERE tenant=$1 AND request='req-k3-open'`, [T]);
     await hour();
     await freeStrandedMessages();
+    assert.deepEqual(await waiting(), [dead.id], "its request is not a day old: it may yet be made");
+    await aged([open.id], "25 hours");
+    assert.equal(await freeStrandedMessages(), 1);
     assert.deepEqual((await waiting()).sort(), [dead.id, open.id].sort());
+    assert.equal((await db()!.query(`SELECT 1 FROM run_requests WHERE tenant=$1 AND request='req-k3-open'`, [T])).rowCount, 0, "and its request with it");
+  });
+
+  const aged = async (ids: string[], by: string) => {
+    const { db } = await import("../src/db.ts");
+    await db()!.query(`UPDATE session_messages SET claimed_at = now() - $2::interval WHERE id = ANY($1)`, [ids, by]);
+  };
+  const who = (contextId: string) => ({ flow: "adhoc:coder", contextId, test: false, customer: null });
+  /** The start as the run route makes it: the messages taken for the run id its request names, then the run. */
+  const make = async (context: string, message: string, id: string, request?: string) => {
+    const { claimSessionMessages, freeSessionMessages, asRunMessage } = await sm();
+    const { enqueueFlowRun } = await import("../src/queue.ts");
+    const { runContext } = await import("../../foldrun-core/src/conversation.ts");
+    const token = `claim-made-${id}`;
+    const got = await claimSessionMessages(T, "desk", context, [message], token, id);
+    if (got.refused.length) {
+      await freeSessionMessages(T, token);
+      throw new Error("no longer waiting");
+    }
+    return enqueueFlowRun(T, "desk", [{ agent: "coder", instruction: "go", group: 1, optional: false }], "adhoc:coder", undefined, [], null, {
+      id, ...(request ? { request } : {}), conversation: { context: runContext(context), input: { text: "go" } }, sessionMessages: { claim: token, messages: got.taken.map(asRunMessage) } });
+  };
+
+  test("a start a day old is given up while its recovery comes: the recovery first, it keeps its message and no other turn gets it", async () => {
+    const { claimSessionMessages, freeStrandedMessages, listSessionMessages } = await sm();
+    const { reserveRequest, startOnce } = await import("../src/run-requests.ts");
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const m = await send("code-k4");
+    killedStart("code-k4", m.id, "run-k4-dead");
+    await reserveRequest(T, "desk", "req-k4-late", "run-k4-dead", who("code-k4"));
+    await aged([m.id], "25 hours");
+    const [entered, go] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const recovery = startOnce(T, "desk", "req-k4-late", who("code-k4"), async (id) => {
+      entered.resolve();
+      await go.promise;
+      return make("code-k4", m.id, id, "req-k4-late");
+    });
+    await entered.promise;
+    const upkeep = freeStrandedMessages();
+    await new Promise((r) => setTimeout(r, 400));
+    const other = await claimSessionMessages(T, "desk", "code-k4", [m.id], "t-between");
+    go.resolve();
+    assert.deepEqual(other.refused, [m.id], "the upkeep waits for the recovery, and gives nothing away meanwhile");
+    const got = await recovery;
+    assert.ok("made" in got && got.made.id === "run-k4-dead");
+    assert.equal(await upkeep, 0);
+    assert.deepEqual(readRun(T, "desk", "run-k4-dead")!.sessionMessages!.map((x) => x.id), [m.id]);
+    assert.deepEqual((await listSessionMessages(T, "desk", "code-k4")).map((x) => x.run), ["run-k4-dead"]);
+    await aged([m.id], "25 hours");
+    assert.equal(await freeStrandedMessages(), 0);
+  });
+
+  test("a start a day old is given up and its recovery comes after: another turn has the message, so the recovery starts nothing", async () => {
+    const { freeStrandedMessages, listSessionMessages } = await sm();
+    const { reserveRequest, requestRow, startOnce } = await import("../src/run-requests.ts");
+    const { readRun, listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+    const m = await send("code-k5");
+    killedStart("code-k5", m.id, "run-k5-dead");
+    await reserveRequest(T, "desk", "req-k5-late", "run-k5-dead", who("code-k5"));
+    await aged([m.id], "25 hours");
+    assert.equal(await freeStrandedMessages(), 1);
+    const next = await make("code-k5", m.id, "run-k5-next");
+    const runs = listRunSummaries(T, "desk").length;
+    await assert.rejects(startOnce(T, "desk", "req-k5-late", who("code-k5"), (id) => make("code-k5", m.id, id, "req-k5-late")), /no longer waiting/);
+    assert.equal(readRun(T, "desk", "run-k5-dead"), null);
+    assert.equal(listRunSummaries(T, "desk").length, runs);
+    assert.equal(await requestRow(T, "desk", "req-k5-late"), null, "and holds no request id");
+    assert.deepEqual((await listSessionMessages(T, "desk", "code-k5")).map((x) => x.run), [next.id]);
+  });
+
+  test("a rename that stopped half way: a run found under the project's other name keeps its message, there or deleted since", async () => {
+    const { freeStrandedMessages, listSessionMessages } = await sm();
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    const { db } = await import("../src/db.ts");
+    const [a, b] = [await send("code-k6"), await send("code-k6")];
+    await make("code-k6", a.id, "run-k6-done");
+    await make("code-k6", b.id, "run-k6-gone");
+    await db()!.query(`UPDATE session_messages SET workspace='desk-renamed' WHERE id = ANY($1)`, [[a.id, b.id]]);
+    assert.ok(deleteRun(T, "desk", "run-k6-gone"));
+    await aged([a.id, b.id], "25 hours");
+    assert.equal(await freeStrandedMessages(), 0);
+    assert.deepEqual(await listSessionMessages(T, "desk-renamed", "code-k6", { waiting: true }), []);
   });
 }

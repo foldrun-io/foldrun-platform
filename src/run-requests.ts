@@ -24,7 +24,8 @@
 //
 // Session messages bound to the run id by a start that crashed before its record
 // are taken again by its recovery, which names that run id (claimSessionMessages
-// forRun, FOL-467); no other turn gets them while the row is open.
+// forRun, FOL-467); no other turn gets them while the row is open. A row still
+// not made a day later is given up with them (giveUpRequest).
 //
 // Known limits. A workspace
 // whose records are still files (its import pending) writes them unfenced.
@@ -191,6 +192,25 @@ export async function markRequestMade(tenant: string, workspace: string, request
  *  row in the same delete: deleteRun {undone}.) */
 export async function releaseRequest(tenant: string, workspace: string, request: string, runId: string): Promise<void> {
   await fencedWrite(`DELETE FROM run_requests WHERE tenant=$1 AND workspace=$2 AND request=$3 AND run_id=$4 AND made=false`, [tenant, workspace, request, runId]);
+}
+
+/**
+ * A start that stopped before its run's record and was not made again (freeStrandedMessages): its unmade row and its
+ * hold on the session messages it had bound go in one statement, under the start's own lock. A recovery of it either
+ * came first, and its run is there: nothing changes; or comes after, finds no row, and is a start like any other, which
+ * takes only messages still waiting. Answers how many messages wait again.
+ */
+export async function giveUpRequest(tenant: string, workspace: string, request: string, runId: string, boundTokens: string): Promise<number> {
+  return withRequestLock(tenant, workspace, request, () =>
+    fencedWrite(
+      `WITH gone AS (
+         DELETE FROM run_requests r WHERE r.tenant=$1 AND r.workspace=$2 AND r.request=$3 AND r.run_id=$4 AND NOT r.made
+           AND NOT EXISTS (SELECT 1 FROM run_records x WHERE x.tenant=$1 AND x.run_id=$4) RETURNING r.run_id)
+       UPDATE session_messages m SET claim_token=NULL, claimed_at=NULL, claimed_run=NULL FROM gone
+        WHERE m.tenant=$1 AND m.claimed_run=gone.run_id AND m.claim_token LIKE $5 AND m.claimed_at < now() - interval '1 day'`,
+      [tenant, workspace, request, runId, boundTokens],
+    ),
+  );
 }
 
 /** Why a retry under this row is not the same start, or null when it is. */
