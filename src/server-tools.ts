@@ -27,7 +27,7 @@
 
 import { MCP_BETAS, publicCompaction, mcpName, mcpResultPart, type McpCall, type McpSession } from "./messages-mcp.ts";
 import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
-import { GENERATE_HELP } from "../../foldrun-core/src/generate-input.ts";
+import { GENERATE_HELP, GENERATE_TEMPLATES } from "../../foldrun-core/src/generate-input.ts";
 import crypto from "node:crypto";
 import os from "node:os";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -308,7 +308,7 @@ export interface ToolRunners {
   /** file_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
-  generate?(input: Json, ctx: { signal?: AbortSignal; outputProject?: string; payer?: import("./generate.ts").GeneratePayer | null }): Promise<{file_id:string; name:string; usd:number} | {error:string; message:string}>;
+  generate?(input: Json, ctx: { signal?: AbortSignal; outputProject?: string; payer?: import("./generate.ts").GeneratePayer | null; /** The file itself comes back and no project keeps it (POST /v1/generate). */ inline?: boolean }): Promise<{file_id:string; name:string; usd:number; bytes?: Buffer} | {error:string; message:string; refusal?: import("./generate.ts").GenerateError["refusal"]}>;
   extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal>;
   /** docs_read (FOL-303): a library's docs from Context7, the text at most
    *  `maxChars`. Absent: refused as unavailable. */
@@ -713,7 +713,7 @@ function clientToolFor(c: ServerToolConfig): Json {
   if (c.kind === "generate") {
     return {name:c.name, description:GENERATE_HELP, ...cc, input_schema:{
       type:"object", required:["format","name"], properties:{
-        format:{type:"string", enum:GENERATE_FORMATS}, name:{type:"string"}, template:{type:"string",enum:["default"]},
+        format:{type:"string", enum:GENERATE_FORMATS}, name:{type:"string"}, template:{type:"string",enum:GENERATE_TEMPLATES},
         markdown:{type:"string"}, spec:{description:"JSON data for the selected format"},
         files:{type:"array",items:{type:"object",required:["name","base64"],properties:{name:{type:"string"},base64:{type:"string"}}}},
       },

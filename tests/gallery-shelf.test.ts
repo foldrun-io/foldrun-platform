@@ -31,7 +31,7 @@ test("src/gallery.ts carries exactly what gallery/ holds — run scripts/gallery
 /** Every skill the shelf ships, by name (FOL-621 added the first batch of
  *  popular ones). A new skill is a folder under gallery/skills/ AND a line in
  *  scripts/gallery-inject.mjs; this list is the third place, on purpose. */
-const SKILLS = ["cloudhost-deploy", "data-analysis", "docx", "mcp-builder", "modern-website", "motion-video", "pdf", "pptx", "skill-creator", "webapp-testing", "xlsx"];
+const SKILLS = ["cloudhost-deploy", "data-analysis", "design", "docx", "mcp-builder", "modern-website", "motion-video", "pdf", "pptx", "skill-creator", "slides", "webapp-testing", "whiteboard", "xlsx"];
 
 test("the shelf: docs and video beside web, and its skills", () => {
   const names = (kind: string) => GALLERY.filter((t) => t.kind === kind).map((t) => t.name).sort();
