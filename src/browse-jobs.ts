@@ -29,6 +29,7 @@ import { sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { listen } from "./pg-listen.ts";
+import { refusalIn, refusalLine, refusalText, type Refusal } from "./web-refusal.mjs";
 
 export const JOB_CHANNEL = "foldrun_browse_job";
 export const DONE_CHANNEL = "foldrun_browse_done";
@@ -43,6 +44,8 @@ export interface BrowseInput {
   mode?: BrowseMode;
   engine?: "chrome" | "chromium";
   version?: string;
+  /** false: the same browser with a window, as an agent's `web.browse.headless`. */
+  headless?: false;
   /** The tool's domain rule, held by the job's egress lease on every
    *  connection the browser makes (redirects and subresources too). */
   allowedDomains?: string[];
@@ -52,6 +55,8 @@ export interface BrowseInput {
 export interface BrowseResult {
   browser?: BrowserLaunch;
   url: string;
+  /** The page's own HTTP status, when it was an error (400 and up). */
+  status?: number;
   /** The page as markdown or text (mode markdown | text). */
   text?: string;
   /** mode screenshot: the page as a PNG, base64. */
@@ -132,6 +137,7 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   if (engine !== undefined && engine !== "chrome" && engine !== "chromium") return bad("engine is chrome or chromium");
   const version = r.version;
   if (version !== undefined && (typeof version !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(version) || version.includes(".."))) return bad("version is a build label");
+  if (r.headless !== undefined && typeof r.headless !== "boolean") return bad("headless is true or false");
   const mode = r.mode ?? "markdown";
   if (mode !== "markdown" && mode !== "text" && mode !== "screenshot") return bad("mode is markdown, text or screenshot");
   let steps: BrowseStep[] | undefined;
@@ -158,7 +164,7 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   const allowed = domains(r.allowed_domains ?? r.allowedDomains);
   const blocked = domains(r.blocked_domains ?? r.blockedDomains);
   if (allowed === null || blocked === null) return bad("allowed_domains and blocked_domains are lists of host names");
-  return { input: { url, mode, ...(engine ? { engine } : {}), ...(version ? { version } : {}), ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
+  return { input: { url, mode, ...(engine ? { engine } : {}), ...(version ? { version } : {}), ...(r.headless === false ? { headless: false as const } : {}), ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
 }
 
 /** The browse job's egress grant: the open web, or only the allowed
@@ -190,8 +196,11 @@ export function programCall(input: BrowseInput): { argv: string[]; env: Record<s
   if (input.engine) argv.push("--engine", input.engine);
   if (input.steps?.length) argv.push("--actions", JSON.stringify(input.steps));
   // The domain rules are the lease's (leaseGrantOf), never a browser setting.
-  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: "true", ...(input.version ? { FOLDRUN_BROWSER_VERSION: input.version } : {}) } };
+  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: input.headless === false ? "0" : "true", ...(input.version ? { FOLDRUN_BROWSER_VERSION: input.version } : {}) } };
 }
+
+/** The most of the program's last line a failed job keeps. */
+const MESSAGE_MAX = 500;
 
 /** The pod's NDJSON answer read into a result: stdout is the page; a
  *  screenshot comes back as the file browse.mjs wrote. */
@@ -199,6 +208,8 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let started = false;
   let refused = false;
   let timedOut = false;
+  // Whether a step had begun, as the program last said; unsaid is yes.
+  let acted = true;
   let exit: number | null = null;
   const out: Buffer[] = [];
   const err: Buffer[] = [];
@@ -206,7 +217,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let png: Buffer | null = null;
   for (const line of lines) {
     if (!line.trim()) continue;
-    let o: { t?: string; d?: string; path?: string; code?: number; event?: { kind?: string } };
+    let o: { t?: string; d?: string; path?: string; code?: number; event?: { kind?: string; acted?: boolean } };
     try {
       o = JSON.parse(line);
     } catch {
@@ -216,33 +227,39 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
     else if (o.t === "browser" && o.event?.kind === "browser.launch") browser ??= browserLaunch(o.event);
     else if (o.t === "refused") refused = true;
     else if (o.t === "browser" && o.event?.kind === "browse.timeout") timedOut = true;
+    else if (o.t === "browser" && typeof o.event?.acted === "boolean") acted = o.event.acted;
     else if (o.t === "out" && o.d) out.push(Buffer.from(o.d, "base64"));
     else if (o.t === "err" && o.d) err.push(Buffer.from(o.d, "base64"));
     else if (o.t === "file" && o.d && typeof o.path === "string" && o.path.endsWith("outputs/page.png")) png = Buffer.from(o.d, "base64");
     else if (o.t === "exit") exit = typeof o.code === "number" ? o.code : 1;
   }
+  const said = [...Buffer.concat(err).toString("utf8").matchAll(/^status: HTTP ([45]\d\d)$/gm)].pop();
+  const status = said ? { status: Number(said[1]) } : {};
   // Only a pod's own refusal (or no connection at all) is known not to have
   // run; a call whose answer was lost before its start may have (Codex).
   if (!started) return refused ? { error: "unavailable", message: "the browser call did not start" } : { error: "outcome_unknown", message: "the browser call's answer was lost; what it did is not known" };
   // Cut off after it started: it may have acted (a form sent), so it is
   // never sent again and never called a success.
   if (exit === null) return { error: "outcome_unknown", message: "the browser call was cut off; what it did is not known" };
-  const lastErr = Buffer.concat(err).toString("utf8").trim().split("\n").filter(Boolean).pop() ?? "";
+  const errLines = Buffer.concat(err).toString("utf8").trim().split("\n").filter(Boolean);
+  // The program's own line about a refused page (web-refusal.mjs) wins: a crash prints its stack after it.
+  const refusedLine = errLines.findLast((l) => refusalIn(l));
+  const lastErr = refusedLine ?? (timedOut ? refusalLine({ reason: "timeout" }) : errLines.pop() ?? "");
   // A failure after steps ran may follow one that acted (a click that sent a
   // form): never an ordinary failure a caller would retry (Codex).
-  if (exit !== 0 && input.steps?.length) return { error: "outcome_unknown", message: `${lastErr.slice(0, 300) || "a step failed"} — earlier steps may have acted` };
-  if (exit !== 0 && timedOut) return { error: "timeout", message: lastErr.slice(0, 300) || "the browser call timed out" };
-  if (exit !== 0) return { error: "url_not_accessible", message: lastErr.slice(0, 300) || "the page could not be read" };
+  if (exit !== 0 && input.steps?.length && (acted || !refusedLine)) return { error: "outcome_unknown", message: `${lastErr.slice(0, MESSAGE_MAX) || "a step failed"} — earlier steps may have acted` };
+  if (exit !== 0 && timedOut) return { error: "timeout", message: lastErr.slice(0, MESSAGE_MAX) || "the browser call timed out" };
+  if (exit !== 0) return { error: "url_not_accessible", message: lastErr.slice(0, MESSAGE_MAX) || "the page could not be read" };
   // After steps ran, any failure may follow an action: unknown, the detail kept.
   const after = (e: BrowseErrorCode, message: string) => (input.steps?.length ? { error: "outcome_unknown" as const, message: `${message} — the steps before it may have acted` } : { error: e, message });
   if (input.mode === "screenshot") {
     if (!png) return after("url_not_accessible", "no screenshot came back");
     if (png.length > LIMITS.screenshotBytes) return after("screenshot_too_large", `the page's screenshot is ${png.length} bytes, over ${LIMITS.screenshotBytes}`);
-    return { result: { url: input.url, ...(browser ? { browser } : {}), screenshot: { media_type: "image/png", data: png.toString("base64") } } };
+    return { result: { url: input.url, ...status, ...(browser ? { browser } : {}), screenshot: { media_type: "image/png", data: png.toString("base64") } } };
   }
   let text = Buffer.concat(out).toString("utf8");
   if (text.length > LIMITS.textChars) text = text.slice(0, LIMITS.textChars);
-  return { result: { url: input.url, ...(browser ? { browser } : {}), text } };
+  return { result: { url: input.url, ...status, ...(browser ? { browser } : {}), text } };
 }
 
 // ---------------------------------------------------------------- the rows
@@ -270,7 +287,7 @@ export interface BrowseJob {
 
 /** What a finished job answers: its result, or an error code and message. */
 /** interrupted: the wait was cut off by its signal before the job ended (FOL-719): the job's own outcome is not this. */
-export type JobAnswer = { ok: true; result: BrowseResult; replayed?: true } | { ok: false; error: BrowseErrorCode; message: string; interrupted?: true };
+export type JobAnswer = { ok: true; result: BrowseResult; replayed?: true } | { ok: false; error: BrowseErrorCode; message: string; /** Why, when it is known (web-refusal.mjs). */ why?: Refusal; interrupted?: true };
 
 const mem = new Map<string, BrowseJob>();
 const memWaiters = new Set<() => void>();
@@ -315,9 +332,11 @@ export async function findBrowseJob(tenant: string, invocation: string): Promise
 
 export class BrowseRefusal extends Error {
   readonly code: BrowseErrorCode;
-  constructor(code: BrowseErrorCode, message: string) {
+  readonly why?: Refusal;
+  constructor(code: BrowseErrorCode, message: string, why?: Refusal) {
     super(message);
     this.code = code;
+    if (why) this.why = why;
   }
 }
 
@@ -390,6 +409,9 @@ async function claimCap(tenant: string, now: number): Promise<BrowserCap | "unre
  *  them for a browser of the account's own. */
 const accountLiveCap = (cap: BrowserCap) => (cap === null ? LIMITS.liveJobsPerAccount : cap === "unlimited" ? LIMITS.liveJobsTotal : cap + LIMITS.liveJobsPerAccount);
 
+/** How soon a call over a limit is told to come back: a usual browser call's length. */
+const BUSY_RETRY_S = 10;
+
 /** Queue one job, inside the per-key and per-account limits. */
 export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string; startMs?: number }, now = Date.now()): Promise<BrowseJob> {
   // The plan's figure, read before the queue's lock (a plan fact). One that
@@ -398,8 +420,12 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
   const read = await browserCap(o.tenant, now);
   const liveCap = accountLiveCap(read === "unreadable" ? null : read);
   const job: BrowseJob = { id: o.id ?? newJobId(), tenant: o.tenant, keyId: o.keyId, invocation: o.invocation ?? null, input: o.input, state: "queued", cancelRequested: false, worker: null, podName: null, result: null, error: null, deadline: now + Math.max(0, Math.min(o.startMs ?? LIMITS.startMs, LIMITS.startMs)) + LIMITS.deadlineMs, createdAt: now };
-  const tooMany = (account: number, key: number, total: number) =>
-    total >= LIMITS.liveJobsTotal || account >= liveCap || (o.keyId !== null && key >= LIMITS.liveJobsPerKey);
+  const tooMany = (account: number, key: number, total: number): BrowseRefusal | null => {
+    const reason = o.keyId !== null && key >= LIMITS.liveJobsPerKey ? "key_limit" : account >= liveCap ? "organization_limit" : total >= LIMITS.liveJobsTotal ? "platform_busy" : null;
+    if (!reason) return null;
+    const why: Refusal = { reason, retry_after: BUSY_RETRY_S };
+    return new BrowseRefusal("too_many_requests", refusalText(why), why);
+  };
   const dup = () => new BrowseRefusal("duplicate", "this Idempotency-Key already made a browser call");
   if (!databaseEnabled()) {
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
@@ -407,7 +433,8 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
     for (const j of mem.values()) if (j.state === "queued" && sendBy(j) <= now) Object.assign(j, { state: "failed", error: "timeout: its browser was not started in time" });
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state) && j.deadline > now);
     const live = all.filter((j) => j.tenant === o.tenant);
-    if (tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or organization — wait for it");
+    const full = tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length);
+    if (full) throw full;
     mem.set(job.id, { ...job });
     memWake();
     return job;
@@ -436,7 +463,8 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
         count(*) FILTER (WHERE tenant = ${o.tenant} AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM browse_jobs
       WHERE state IN ('queued', 'running', 'sent') AND deadline > now()`);
     const row = (c.rows as { account: number; key: number; total: number }[])[0] ?? { account: 0, key: 0, total: 0 };
-    if (tooMany(row.account, row.key, row.total)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or organization, or the browsers are all busy — wait for it");
+    const full = tooMany(row.account, row.key, row.total);
+    if (full) throw full;
     const ins = await t.execute(sql`
       INSERT INTO browse_jobs (id, tenant, key_id, invocation, input, state, deadline, created_at)
       VALUES (${job.id}, ${job.tenant}, ${job.keyId}, ${job.invocation}, ${JSON.stringify(job.input)}::jsonb, 'queued', ${new Date(job.deadline).toISOString()}, ${new Date(now).toISOString()})
@@ -468,11 +496,12 @@ export async function cancelBrowseJob(id: string): Promise<void> {
 /** A finished job's answer, read once its row is final. */
 export function answerOf(j: BrowseJob): JobAnswer {
   if (j.state === "done" && j.result) return { ok: true, result: j.result };
-  if (j.state === "unknown") return { ok: false, error: "outcome_unknown", message: j.error ?? "the browser call was cut off; what it did is not known" };
+  const why = refusalIn(j.error);
+  if (j.state === "unknown") return { ok: false, error: "outcome_unknown", message: why ? `${refusalText(why)} The steps before it may have acted.` : j.error ?? "the browser call was cut off; what it did is not known", ...(why ? { why } : {}) };
   if (j.state === "cancelled") return { ok: false, error: "unavailable", message: "the call was cancelled" };
   const [code, ...rest] = (j.error ?? "unavailable").split(": ");
   const known: BrowseErrorCode[] = ["invalid_tool_input", "url_not_accessible", "too_many_requests", "unavailable", "timeout", "outcome_unknown", "screenshot_too_large", "duplicate"];
-  return known.includes(code as BrowseErrorCode) ? { ok: false, error: code as BrowseErrorCode, message: rest.join(": ") || code! } : { ok: false, error: "unavailable", message: j.error ?? "the browser call failed" };
+  return known.includes(code as BrowseErrorCode) ? { ok: false, error: code as BrowseErrorCode, message: why ? refusalText(why) : rest.join(": ") || code!, ...(why ? { why } : {}) } : { ok: false, error: "unavailable", message: j.error ?? "the browser call failed" };
 }
 
 /** Wait for a job's answer: woken by the worker's notify, re-read every
@@ -533,7 +562,7 @@ export async function runBrowse(o: { tenant: string; keyId: string | null; input
     job = await queueBrowseJob({ ...o, id });
   } catch (err) {
     if (err instanceof BrowseRefusal && err.code === "duplicate" && o.invocation) return (await replayBrowse(o.tenant, o.invocation, o.input, o.signal)) ?? { ok: false, error: "outcome_unknown", message: "this idempotency key's call could not be found" };
-    if (err instanceof BrowseRefusal) return { ok: false, error: err.code, message: err.message };
+    if (err instanceof BrowseRefusal) return { ok: false, error: err.code, message: err.message, ...(err.why ? { why: err.why } : {}) };
     opsError("browse_job.queue_failed", err, { tenant: o.tenant });
     // A row seen: wait on it. None seen proves nothing — a COMMIT may still
     // land after another connection looked (Codex) — so unknown, never a

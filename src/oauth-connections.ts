@@ -12,6 +12,7 @@
 // platform.noteOAuthRefresh): the last failure, when it was emailed, and when
 // the refresh token runs out if the provider said (LinkedIn does, ~365 days).
 
+import { faNum, faWhen } from "../../foldrun-core/src/mail-layout.ts";
 import path from "node:path";
 import crypto from "node:crypto";
 import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
@@ -25,6 +26,7 @@ import { OAUTH_PRESETS } from "../../foldrun-core/src/oauth-presets.ts";
 import { sendPlainNotification } from "../../foldrun-core/src/notify.ts";
 import { saveOAuthClient, listOAuthClients, getOAuthClient } from "./oauth-clients.ts";
 import type { OAuthProviderConfig } from "./oauth-connect.ts";
+import { mailFaceOf, teamBrand } from "./team-brand.ts";
 
 export interface ConnectionRecord {
   name: string;
@@ -73,11 +75,24 @@ export function providerOf(tokenUrl: string): string | null {
 }
 
 /** Where the one click lands: the settings page, opened on this secret. */
-export function reconnectUrl(name: string, workspace?: string): string {
-  const base = (process.env.FOLDRUN_PUBLIC_URL ?? "").replace(/\/+$/, "");
+export function reconnectUrl(name: string, workspace?: string, origin?: string | null): string {
+  const base = (origin ?? process.env.FOLDRUN_PUBLIC_URL ?? "").replace(/\/+$/, "");
   const q = new URLSearchParams({ reconnect: name, ...(workspace ? { workspace } : {}) });
   return `${base}${workspace ? `/dashboard/${workspace}/settings` : "/dashboard/settings"}?${q}`;
 }
+
+/** The same page on the organization's own brand's dashboard, for a message to its people.
+ *  A brand with no address set, or one that cannot be read: a path alone, never another brand's address. */
+async function reconnectLink(tenant: string, name: string, workspace?: string): Promise<string> {
+  return reconnectUrl(name, workspace, await brandAddress(tenant));
+}
+/** undefined: the install's own address; "": none that is the organization's. */
+async function brandAddress(tenant: string): Promise<string | undefined> {
+  const brand = await teamBrand(tenant).catch(() => null);
+  return brand === "foldrun" ? undefined : (brand && mailFaceOf(brand)?.origin) || "";
+}
+/** The mail's button, when there is an address to open. */
+const reconnectAct = (url: string) => (/^https?:\/\//i.test(url) ? { act: { en: "Reconnect", fa: "اتصال دوباره", url } } : {});
 
 export interface ConnectInput {
   token_url: string;
@@ -317,6 +332,7 @@ export function stateOf(rec: ConnectionRecord, now = Date.now()): ConnectionStat
 export async function connectionStatus(tenant: string, now = Date.now()): Promise<ConnectionStatus[]> {
   await migrateConnections(tenant);
   const all = await store.all(tenant);
+  const address = await brandAddress(tenant);
   // An OAuth consent that returned no refresh token (GitHub) is stored as a
   // plain secret; its record still says which saved app made it, so it is
   // listed too and keeps its Reconnect (Codex review, 22 Oct 2026).
@@ -327,7 +343,7 @@ export async function connectionStatus(tenant: string, now = Date.now()): Promis
     .map((r) => ({ name: r.name, ...(r.workspace ? { workspace: r.workspace } : {}), updatedAt: r.connectedAt ?? "" }));
   return [...oauth2Secrets(tenant), ...statics].map((s) => {
     const rec = all[keyOf(s.name, s.workspace)] ?? { name: s.name, workspace: s.workspace, client: null };
-    return { ...rec, status: stateOf(rec, now), daysLeft: daysLeft(rec, now), reconnectUrl: reconnectUrl(s.name, s.workspace) };
+    return { ...rec, status: stateOf(rec, now), daysLeft: daysLeft(rec, now), reconnectUrl: reconnectUrl(s.name, s.workspace, address) };
   });
 }
 
@@ -391,7 +407,7 @@ export async function noteOAuthRefresh(
 
   knownOk.delete(key);
   const now = new Date().toISOString();
-  const link = reconnectUrl(name, scope);
+  const link = await reconnectLink(ctx.tenant, name, scope);
   const dead = DEAD.test(error);
   // Once per breakage: a dead grant fails every step that uses it, and an
   // email per step would be the thing that gets filtered. Decided under the
@@ -413,6 +429,8 @@ export async function noteOAuthRefresh(
         event: "failed",
         headline: `${name} needs reconnecting`,
         detail: `The provider refused to refresh ${name}: ${rec.lastError}. Every step that uses it fails until it is reconnected. Reconnect in one click (no client id needed): ${link}`,
+        fa: { headline: `${name} باید دوباره وصل شود`, detail: `سرویس‌دهنده، تمدید ${name} را نپذیرفت: ${rec.lastError}\n\nتا دوباره وصل نشود، هر مرحله‌ای که از آن استفاده می‌کند ناموفق می‌ماند.` },
+        ...reconnectAct(link),
       // The connection's owner decides, not the project that used it: an
       // account's connection is account-wide news (Codex review).
       }, { accountWide: !scope }).catch(() => false);
@@ -434,9 +452,12 @@ async function warnIfExpiring(tenant: string, rec: ConnectionRecord, workspace?:
   });
   if (!claimed) return;
   const notifyIn = rec.workspace ?? workspace ?? listWorkspaces(tenant)[0]?.name ?? "";
+  const link = await reconnectLink(tenant, rec.name, rec.workspace);
   await sendPlainNotification(tenant, notifyIn, {
     event: "failed",
     headline: `${rec.name} expires in ${Math.max(0, d)} days`,
-    detail: `Its refresh token runs out on ${rec.refreshExpiresAt?.slice(0, 10)}. Reconnect before then in one click: ${reconnectUrl(rec.name, rec.workspace)}`,
+    detail: `Its refresh token runs out on ${rec.refreshExpiresAt?.slice(0, 10)}. Reconnect before then in one click: ${link}`,
+    fa: { headline: `اتصال ${rec.name} تا ${faNum(Math.max(0, d))} روز دیگر کار می‌کند`, detail: `این اتصال تا ${faWhen(rec.refreshExpiresAt!, false)} کار می‌کند. پیش از آن دوباره وصلش کنید.` },
+    ...reconnectAct(link),
   }, { accountWide: !rec.workspace }).catch(() => false);
 }

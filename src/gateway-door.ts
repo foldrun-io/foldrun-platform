@@ -24,16 +24,20 @@
 //   POST /v1/review                a code review by another provider's model
 //   POST /v1/docs                  a library's current docs, from Context7
 //                                  (docs-read.ts), as the docs_read server tool
+//   POST /v1/generate              one file (a deck, a page, a table…) made
+//                                  and sent back (generate.ts)
 //   POST /v1/code, GET /v1/code/{id}  one bash command in a cloud sandbox of
 //                                  its own (code-jobs.ts), as code_run
 // — Anthropic models only; the key's own limits sit on top of the account's
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
+import { exactNumbers } from "../../foldrun-core/src/generate-input.ts";
 import { cloudPayerMark, toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
+import { GENERATE_MAX, GenerateError, prepareGenerate } from "./generate.ts";
 import { getCodeContainer } from "./code-containers.ts";
 import { startCodeCall } from "./code-run.ts";
 import { mediaToText } from "./gateway-media.ts";
@@ -248,7 +252,7 @@ const BUSY_REASONS = new Set(["supply_busy"]);
 interface Caller {
   tenant?: string;
   key?: string;
-  surface: "gateway" | "egress" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code" | "search" | "fetch" | "debate";
+  surface: "gateway" | "egress" | "transcribe" | "usage" | "browse" | "review" | "docs" | "generate" | "code" | "search" | "fetch" | "debate";
   /** The model the call names, once serveModelCall has read it (19 Nov
    *  2026): a `login_share` refusal said which key, not which model, and a
    *  plan's share is counted per model. An id, or the line drops it. */
@@ -1104,7 +1108,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
     const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal: short ? AbortSignal.any([signal, short]) : signal, ...(keep ? {} : { startMs: BROWSE_LIMITS.quietStartMs }) });
     // A call that may have run stays unknown, never a "try again" (Codex).
     if (!answer.ok && answer.interrupted && answer.error !== "outcome_unknown" && short?.aborted && !signal.aborted) return fail(res, 504, "the browser call did not answer in time — if it had an Idempotency-Key, the same key answers it once it is done", {}, "timeout");
-    if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
+    if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, answer.why?.retry_after ? { "retry-after": String(answer.why.retry_after) } : {}, answer.error);
     // A replay was charged when it first ran.
     ok = !answer.replayed;
     reply(answer);
@@ -1533,6 +1537,121 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   } finally {
     // Refused or cut off before an answer: the key is free again, so a retry reads.
     if (claim && bound) await forgetReview(who.tenant, bound, claim).catch((err) => opsError("gateway.docs_forget_failed", err, { tenant: who.tenant }));
+    await customerHeld?.release();
+  }
+}
+
+/** Files being made or sent back here now, by organization. Each is held whole, three times over in the answer, in the
+ *  pod every model call goes through: a few at once, and none kept waiting by a caller that does not read. */
+const makingFiles = new Map<string, number>();
+const FILES_AT_ONCE = { pod: 6, organization: 3 };
+/** Under the 100 s Cloudflare lets a reply be silent, for a caller that did not ask to be kept alive. */
+const GENERATE_SILENT_MS = 85_000;
+
+/** POST /v1/generate: `{input: {format, name?, template?, markdown | spec | files}, options?: {quote?, max_usd?}}` in,
+ *  one file out as base64 in the tool routes' envelope: the same engine, prices and checks as the file_generate
+ *  server tool, for a caller that wants the file on its own disk (Claude Code's /slides, /design), so no project
+ *  is named and nothing is kept here. `quote` answers the price and makes nothing. Charged only when the file was
+ *  made and the caller was still there. An Idempotency-Key is refused, not ignored: no copy is kept to replay. */
+async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const cancel = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) cancel.abort();
+  });
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) {
+    noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "generate" });
+    return fail(res, auth.status, auth.message, {}, auth.reason);
+  }
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "generate" });
+  const bad = (message: string, status = 400) => fail(res, status, message, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
+  if (req.headers["idempotency-key"] !== undefined) return bad("this route takes no Idempotency-Key: a call whose file did not come back was not charged, so send it again");
+  // Before the body is read: up to 4 MB of it, and the file is made in one place per organization.
+  const rate = await rateLimit(`gwg:${who.keyId}`, 40, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
+  if (!rate.allowed) return fail(res, 429, "this key may ask 40 times a minute, a price and a file each being one — wait a moment", { "retry-after": String(rate.retryAfter > 0 ? rate.retryAfter : 10) }, "too_many_requests");
+  const mine = makingFiles.get(who.tenant) ?? 0;
+  if (mine >= FILES_AT_ONCE.organization) return fail(res, 429, `${FILES_AT_ONCE.organization} files are being made for this organization now — wait a moment`, { "retry-after": "5" }, "too_many_requests");
+  if ([...makingFiles.values()].reduce((a, b) => a + b, 0) >= FILES_AT_ONCE.pod) return fail(res, 503, "many files are being made just now — wait a moment", { "retry-after": "5" }, "unavailable");
+  if (res.destroyed) return;
+  makingFiles.set(who.tenant, mine + 1);
+  res.once("close", () => {
+    const left = (makingFiles.get(who.tenant) ?? 1) - 1;
+    if (left > 0) makingFiles.set(who.tenant, left);
+    else makingFiles.delete(who.tenant);
+  });
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > GENERATE_MAX) return fail(res, 413, `a generate request is at most ${GENERATE_MAX / 1024 / 1024} MB: use smaller pictures`, {}, "input_too_long");
+    chunks.push(c as Buffer);
+  }
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"), exactNumbers);
+  } catch {
+    body = null;
+  }
+  chunks.length = 0;
+  if (!object(body) || !object(body.input) || (body.options !== undefined && !object(body.options))) return bad('the body is JSON: {"input": {"format": "pptx", "name": "deck.pptx", "spec": {…}}, "options": {}}');
+  const options = body.options ?? {};
+  const extra = [...Object.keys(body).filter((k) => k !== "input" && k !== "options"), ...Object.keys(options).filter((k) => k !== "quote" && k !== "max_usd"), ...Object.keys(body.input).filter((k) => !["format", "name", "template", "markdown", "spec", "files"].includes(k))];
+  if (extra.length) return bad(`a generate request does not take ${extra.slice(0, 5).join(", ")}`);
+  if (options.quote !== undefined && typeof options.quote !== "boolean") return bad("quote is true or false");
+  const input = { ...body.input, ...(options.max_usd === undefined ? {} : { max_usd: options.max_usd }) };
+  let ready: ReturnType<typeof prepareGenerate>;
+  try {
+    ready = prepareGenerate(input);
+  } catch (err) {
+    if (!(err instanceof GenerateError)) throw err;
+    return err.status >= 500 ? fail(res, err.status, err.message, {}, "unavailable") : bad(err.message, err.status);
+  }
+  const envelope = (result: Record<string, unknown>, requests: number) => JSON.stringify({ id: `generate_${crypto.randomBytes(12).toString("base64url")}`, tool: "generate", status: "succeeded", result, usage: { requests } });
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  if (options.quote) {
+    res.writeHead(200, headers);
+    return void res.end(envelope({ name: ready.name, usd: ready.usd }, 0));
+  }
+  const rawCustomer = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && rawCustomer === undefined) return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer");
+  let customer: string | undefined;
+  let customerHeld: { release: () => Promise<void> } | null = null;
+  if (rawCustomer !== undefined) {
+    const v = String(Array.isArray(rawCustomer) ? rawCustomer[0] : rawCustomer);
+    const problem = customerProblem(v);
+    if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
+    try {
+      customerHeld = await admitCustomerCall(who.tenant, v, takeSlot, who.authenticatedAt);
+    } catch (err) {
+      return customerFail(res, err, v);
+    }
+    customer = v;
+  }
+  // The first file after a quiet time waits for the engine to start: longer than Cloudflare lets a reply be silent.
+  const keep = wantsKeepAlive(req) ? jsonKeepAlive(res) : null;
+  const late = keep ? null : AbortSignal.timeout(GENERATE_SILENT_MS);
+  try {
+    const run = serverToolRunnersFn(who.tenant, who.keyId ?? null).generate;
+    if (!run) return fail(res, 503, "making files is not offered on this platform", {}, "unavailable");
+    const got = await run(input, { inline: true, payer: { who: await toolPayerOf(who, customer) }, signal: late ? AbortSignal.any([cancel.signal, late]) : cancel.signal });
+    if (cancel.signal.aborted) return;
+    if ("error" in got) {
+      if (late?.aborted) return fail(res, 503, "making files is starting up — send this again; nothing was charged", { "retry-after": "10" }, "unavailable");
+      if (got.error === "payment_required") return await paymentFail(res, who.tenant, "file_generate", got.refusal ?? got, {}, true);
+      const status = got.error === "invalid_tool_input" ? 422 : got.error === "too_many_requests" ? 429 : 503;
+      return fail(res, status, got.message, status === 422 ? {} : { "retry-after": "10" }, got.error, undefined, undefined, { verbatim: true });
+    }
+    const bytes = got.bytes ?? Buffer.alloc(0);
+    opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "generate", outcome: "succeeded", count: 1, provider: "foldrun-generate", streaming: false });
+    const answer = envelope({ name: got.name, usd: got.usd, size: bytes.length, base64: bytes.toString("base64") }, 1);
+    if (keep) return keep.reply(200, headers, answer);
+    res.writeHead(200, headers);
+    res.end(answer);
+  } finally {
+    keep?.stop();
     await customerHeld?.release();
   }
 }
@@ -2069,6 +2188,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (method === "POST" && pathname === "/v1/browse") return browseRoute(req, res);
   if (method === "POST" && pathname === "/v1/review") return reviewRoute(req, res);
   if (method === "POST" && pathname === "/v1/docs") return docsRoute(req, res);
+  if (method === "POST" && pathname === "/v1/generate") return generateRoute(req, res);
   if (method === "POST" && pathname === "/v1/code") return codeRoute(req, res);
   if (method === "GET" && /^\/v1\/code\/cj_[A-Za-z0-9]{1,80}$/.test(pathname)) return codeGetRoute(req, res, pathname.slice("/v1/code/".length));
   // The direct tool routes (FOL-520): nginx sends exactly these methods and paths here; any other method or path
@@ -2093,7 +2213,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // tool a gateway says it runs, so an account without it is never offered a tool that would only refuse (FOL-303).
   const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !/^code_(run|execution)_/.test(t)).join(","));
   if (known) sayTools(false);
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
   const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);

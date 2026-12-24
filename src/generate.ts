@@ -1,9 +1,10 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
-import { generateName } from "../../foldrun-core/src/generate-input.ts";
+import { GENERATE_TEMPLATES, generateName } from "../../foldrun-core/src/generate-input.ts";
 import { apiFilePath, newFileId } from "../../foldrun-core/src/api-files.ts";
 import { putFile } from "../../foldrun-core/src/storage.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing } from "./billing.ts";
+import { billing, type CreditError } from "./billing.ts";
 import { rateLimit } from "./cache.ts";
 import { GENERATE, generateOnDemandFor, holdToolLease, waitForTool } from "./tool-pod.ts";
 import { holdFileCall, type CallWho } from "./model-gateway.ts";
@@ -12,7 +13,10 @@ import { assertStorageFunded } from "./entitlement.ts";
 
 let holdJob = holdFileCall;
 let sendJob = fetch;
-export function setGenerateForTests(mock: { hold: typeof holdFileCall; send: typeof fetch } | null) {
+/** How long a job waits its turn at a busy engine. */
+let busyMs = 90000;
+export function setGenerateForTests(mock: { hold: typeof holdFileCall; send: typeof fetch; busyMs?: number } | null) {
+  busyMs = mock?.busyMs ?? 90000;
   holdJob = mock?.hold ?? holdFileCall;
   sendJob = mock?.send ?? fetch;
 }
@@ -20,9 +24,12 @@ export function setGenerateForTests(mock: { hold: typeof holdFileCall; send: typ
 export const GENERATE_MAX = 4 * 1024 * 1024;
 export class GenerateError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** The meter's refusal as it gave it: its code and the balances, for a door's 402. */
+  refusal?: { message: string; code?: string; creditError?: CreditError };
+  constructor(status: number, message: string, refusal?: GenerateError["refusal"]) {
     super(message);
     this.status = status;
+    if (refusal) this.refusal = refusal;
   }
 }
 type Input = Record<string, unknown>;
@@ -52,8 +59,10 @@ export function prepareGenerate(input: Input) {
   const { format, name = "output." + format, template, markdown, spec, files } = input;
   const usd = quote(format);
   if (!generateName(name, format)) throw new GenerateError(400, "Use a filename with the chosen extension.");
-  if (template !== undefined && (template !== "default" || !["pptx", "xlsx", "docx"].includes(format)))
-    throw new GenerateError(400, "Only Office files take template default.");
+  // A deck takes every template, whichever file it comes out as; Word and Excel have the one.
+  const templates: readonly unknown[] = ["pptx", "pdf", "png"].includes(format) ? GENERATE_TEMPLATES : ["docx", "xlsx"].includes(format) ? ["default"] : [];
+  if (template !== undefined && !templates.includes(template))
+    throw new GenerateError(400, templates.length ? "Template for " + format + ": " + templates.join(", ") + "." : format + " takes no template.");
   if (
     [markdown, spec, files].filter((x) => x !== undefined).length !== 1 ||
     (markdown !== undefined && (typeof markdown !== "string" || !["txt", "md", "docx", "pptx", "pdf", "png"].includes(format))) ||
@@ -67,11 +76,23 @@ export function prepareGenerate(input: Input) {
   return { format, name, body, usd };
 }
 
+/** Why the service refused, in its own sentence: the caller is a model that can put it right. */
+async function refusalOf(res: Response): Promise<string> {
+  const plain = "Invalid generate spec or output too large.";
+  if (Number(res.headers.get("content-length") ?? NaN) > 4096) {
+    await res.body?.cancel();
+    return plain;
+  }
+  const said = await res.json().then((v: unknown) => (v as { error?: unknown } | null)?.error, () => null);
+  return typeof said === "string" && said.trim() ? said.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 300) : plain;
+}
+
 export async function generate<T>(
   input: Input,
   payer: GeneratePayer,
   save: (bytes: Buffer, name: string, usd: number) => Promise<T>,
   signal?: AbortSignal,
+  maxBytes = 8 * GENERATE_MAX,
 ) {
   const { format, name, body, usd } = prepareGenerate(input);
   const { tenant } = payer.who;
@@ -79,7 +100,7 @@ export async function generate<T>(
   if (!base && !generateOnDemandFor(tenant)) throw new GenerateError(503, "Generate is not configured.");
   if (!(await rateLimit("generate:" + tenant, 20, 60)).allowed) throw new GenerateError(429, "Generate rate limit reached.");
   const hold = await holdJob(payer.who, payer.provider ?? null, usd, `tool:generate.${format}`);
-  if (!hold.ok) throw new GenerateError(hold.status ?? 402, hold.message);
+  if (!hold.ok) throw new GenerateError(hold.status ?? 402, hold.message, hold);
   if (usd > 0 && !hold.holdId) throw new GenerateError(503, "Generate requires an active billing meter.");
   let lease: Awaited<ReturnType<typeof holdToolLease>> | undefined;
   let success = false;
@@ -91,19 +112,23 @@ export async function generate<T>(
       lease = await holdToolLease(GENERATE, tenant);
       base = await waitForTool(tenant, stop, process.env, undefined, GENERATE);
     }
-    const res = await sendJob(base + "/generate", {
+    const send = () => sendJob(base + "/generate", {
       method: "POST",
       body,
       headers: { "content-type": "application/json" },
       redirect: "error",
       signal: AbortSignal.any([stop, AbortSignal.timeout(35000)]),
     });
+    let res = await send();
+    // It makes one file at a time and says 503 while it does: a deck and its PDF asked for together take turns.
+    for (const until = Date.now() + busyMs; res.status === 503 && Date.now() < until; res = await send()) {
+      await res.body?.cancel();
+      await sleep(Math.min(1000, busyMs / 4), undefined, { signal: stop });
+    }
+    if (res.status === 422) throw new GenerateError(422, await refusalOf(res));
     if (!res.ok) {
       await res.body?.cancel();
-      throw new GenerateError(
-        res.status === 422 ? 422 : 503,
-        res.status === 422 ? "Invalid generate spec or output too large." : "Generate service unavailable.",
-      );
+      throw new GenerateError(503, "Generate service unavailable.");
     }
     const size = Number(res.headers.get("content-length"));
     if (
@@ -115,6 +140,10 @@ export async function generate<T>(
     ) {
       await res.body?.cancel();
       throw new GenerateError(502, "Invalid Generate response.");
+    }
+    if (size > maxBytes) {
+      await res.body?.cancel();
+      throw new GenerateError(422, `The file came out at ${Math.ceil(size / 1048576)} MB; the most is ${maxBytes / 1048576} MB. Use smaller pictures.`);
     }
     const bytes = Buffer.from(await res.arrayBuffer());
     if (size !== bytes.length) throw new GenerateError(502, "Incomplete Generate response.");

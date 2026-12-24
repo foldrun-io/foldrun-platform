@@ -89,6 +89,7 @@ data/
 /tests/operator-audit.test.ts
 /tests/payer-billing.test.ts
 /tests/payg-plan-brands.test.ts
+/tests/renewal-mail-fa.test.ts
 /tests/settings-admin.test.ts
 /tests/partner-topups.test.ts
 /tests/login-pool.test.ts

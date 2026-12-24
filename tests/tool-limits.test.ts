@@ -112,7 +112,7 @@ test("past the wait, the call answers too_many_requests without running", async 
   const c = withToolLimits("acme", g.r, { limits: L({ perAccount: 1, waitMs: 30 }) });
   const first = c.search({ query: "q" }, {});
   const second = await c.fetchPage("https://x.test/", fetchOpts);
-  assert.deepEqual(second, { error: "too_many_requests" });
+  assert.deepEqual(second, { error: "too_many_requests", why: { reason: "organization_limit", retry_after: 5 } }, "and says it is our limit");
   assert.equal(g.stats().calls, 1);
   assert.equal(toolLimitsNow().waiting, 0);
   g.releaseAll();
@@ -259,7 +259,7 @@ for (const status of [429, 500]) {
   test(`a fetched page's ${status} closes its body before answering`, async () => {
     const b = slowBody(status);
     const got = await directFetch("https://example.org/", { maxChars: 100 }, { fetchPublic: (async () => b.res) as never });
-    assert.deepEqual(got, { error: status === 429 ? "too_many_requests" : "url_not_accessible" });
+    assert.deepEqual(got, status === 429 ? { error: "too_many_requests", why: { reason: "site_rate_limit", status } } : { error: "url_not_accessible", why: { reason: "http_status", status } });
     assert.ok(b.cancelled());
   });
 }

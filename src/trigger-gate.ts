@@ -423,6 +423,7 @@ export async function admitTrigger(
             event: "quarantined",
             headline: `\u26d4 ${flow.name} has been switched off`,
             detail: quarantine,
+            fa: { headline: `⛔ فلو «${flow.name}» خاموش شد`, detail: "این فلو چند بار پشت سر هم ناموفق بود و دیگر خودکار اجرا نمی‌شود. مشکل را برطرف کنید و یک بار خودتان اجرایش کنید؛ اگر کامل شود، دوباره خودکار اجرا می‌شود." },
             flow: flow.name,
           }),
         )
@@ -447,6 +448,7 @@ export async function admitTrigger(
             event: "paused",
             headline: `\u23f8 ${flow.name} has paused itself: its work is done`,
             detail: pause.detail,
+            fa: { headline: `⏸ فلو «${flow.name}» کارش را تمام کرد و متوقف شد`, detail: "شرطی که برای پایان این فلو گذاشته‌اید (pause_when) برقرار شد. برای همین دیگر خودکار اجرا نمی‌شود. هر وقت کار تازه‌ای بود، یک بار خودتان اجرایش کنید؛ اگر این بار آن شرط برقرار نشود، دوباره خودکار اجرا می‌شود." },
             flow: flow.name,
             runId: pause.runId,
           }),
@@ -476,6 +478,7 @@ export async function admitTrigger(
             event: "quarantined",
             headline: `\u26d4 ${flow.name} is not starting: secrets are missing`,
             detail: `${missing.join(", ")} not set; add ${missing.length === 1 ? "it" : "them"} in the project's secrets and it starts at its next trigger`,
+            fa: { headline: `⛔ فلو «${flow.name}» اجرا نمی‌شود: سکرت کم دارد`, detail: `این سکرت‌ها ثبت نشده‌اند:\n\n${missing.map((n) => `  ${n}`).join("\n")}\n\nآن‌ها را در سکرت‌های پروژه ثبت کنید تا فلو در نوبت بعدی اجرا شود.` },
             flow: flow.name,
           }),
         ),

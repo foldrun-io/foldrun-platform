@@ -10,6 +10,7 @@
 // The known sites live in notices (kind "hosts", one row per agent), not a
 // table of their own: a short list per agent, read and written once a run.
 
+import { faNum } from "../../foldrun-core/src/mail-layout.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { readAgentsMd } from "../../foldrun-core/src/runner.ts";
 import { accountDir, workspaceDir, type RunRecord } from "../../foldrun-core/src/store.ts";
@@ -67,6 +68,7 @@ export async function noteNewHosts(tenant: string, workspace: string, run: RunRe
         event: "alert",
         headline: `${workspace}: agent ${agent} reached ${fresh.length === 1 ? "a site" : `${fresh.length} sites`} it never reached before`,
         detail: `${fresh.join(", ")} — in run ${run.id} (${run.flow}). Expected after a change to its tools or instructions; if not, read what it did there on the run's page. alerts: new_host.`,
+        fa: { headline: `ایجنت «${agent}» از پروژهٔ «${workspace}» به ${fresh.length === 1 ? "سایتی" : `${faNum(fresh.length)} سایت`} وصل شد که قبلاً به آن وصل نشده بود`, detail: `${fresh.join(", ")}\n\nاگر ابزار یا دستورهای ایجنت را تغییر داده‌اید، طبیعی است؛ وگرنه در صفحهٔ اجرا ببینید آنجا چه کرده است.` },
         flow: run.flow,
         runId: run.id,
       }).catch(() => ({ ok: false, retrying: false }));
