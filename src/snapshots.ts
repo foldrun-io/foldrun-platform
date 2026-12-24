@@ -33,7 +33,13 @@ import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { snapshots } from "./schema.ts";
 
 export const SNAPSHOT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Per account: how many snapshots, and how many bytes (unpacked), at once. */
+/**
+ * Per account, at once: how many snapshots no run has used yet, and how many
+ * bytes (unpacked) in all. A snapshot a run keeps is bounded by the bytes, not
+ * the count: it lives as long as its run, so counting it refused an
+ * organization every further turn after 50 (FOL-646). A project's current
+ * shared code is outside both: there is one per project.
+ */
 export const SNAPSHOT_QUOTA = { count: 50, bytes: 2 * 1024 * 1024 * 1024 };
 
 export { SnapshotRefused };
@@ -154,15 +160,78 @@ export interface Saved {
 }
 
 /**
+ * What the account's quota counts, without `except` (the one being saved): the
+ * loose snapshots (no run keeps them) and the bytes of all of them. A
+ * project's current shared code is left out of both.
+ */
+async function quotaUse(tenant: string, live: SnapshotRecord[], t: Db | null): Promise<{ loose: number; bytes: number }> {
+  const current = new Set(
+    t
+      ? ((await t.execute(sql`SELECT workspace, snapshot FROM shared_agents WHERE tenant=${tenant} AND snapshot IS NOT NULL`)).rows as { workspace: string; snapshot: string }[]).map((r) => `${r.workspace}/${r.snapshot}`)
+      : [],
+  );
+  const counted = live.filter((r) => !current.has(`${r.workspace}/${r.sha256}`));
+  return { loose: counted.filter((r) => r.runIds.length === 0).length, bytes: counted.reduce((n, r) => n + r.bytes, 0) };
+}
+
+/** Superseded shared code sent, saved or released this recently is left alone: someone may be about to publish it again. */
+const SUPERSEDED_AFTER_MS = 60 * 60 * 1000;
+
+/**
+ * Free the shared sessions' superseded code, oldest first, until `enough`
+ * (FOL-646). Nothing reaches it any more: only the current revision is served,
+ * and a shared turn is never re-run (queue.ts rerunFrom). So it is in a shared
+ * session's history, is not that project's current code nor the result of a
+ * turn still being finished, and every run that keeps it is an ended shared
+ * turn. Under the account's lock; archive first, record after, as the sweep.
+ */
+async function freeSupersededShared(tenant: string, keep: string, now: Date, t: Db, enough: () => Promise<boolean>): Promise<number> {
+  if (await snapshotsStaging(t, tenant)) return 0;
+  const { rows } = await t.execute(sql`
+    SELECT s.workspace, s.sha256 FROM snapshots s
+     WHERE s.tenant=${tenant} AND s.sha256 <> ${keep}
+       AND s.expires_at < ${new Date(now.getTime() + SNAPSHOT_TTL_MS - SUPERSEDED_AFTER_MS)}
+       AND EXISTS (SELECT 1 FROM shared_turns h WHERE h.tenant=s.tenant AND h.workspace=s.workspace AND h.after_snapshot=s.sha256)
+       AND NOT EXISTS (SELECT 1 FROM shared_agents a WHERE a.tenant=s.tenant AND a.workspace=s.workspace AND a.snapshot=s.sha256)
+       AND NOT EXISTS (SELECT 1 FROM shared_turns r WHERE r.tenant=s.tenant AND r.workspace=s.workspace AND r.after_snapshot=s.sha256 AND r.status='running')
+       AND NOT EXISTS (SELECT 1 FROM unnest(s.run_ids) AS k(run_id) WHERE NOT EXISTS (
+             SELECT 1 FROM shared_turns e WHERE e.tenant=s.tenant AND e.workspace=s.workspace AND e.run_id=k.run_id AND e.status NOT IN ('waiting','running')))
+     ORDER BY s.expires_at, s.workspace, s.sha256`);
+  let n = 0;
+  for (const g of rows as { workspace: string; sha256: string }[]) {
+    if (await enough()) break;
+    const one = and(eq(snapshots.tenant, tenant), eq(snapshots.workspace, g.workspace), eq(snapshots.sha256, g.sha256));
+    const named = await t.execute(sql`SELECT 1 FROM snapshots WHERE tenant=${tenant} AND sha256=${g.sha256} AND workspace <> ${g.workspace} LIMIT 1`);
+    try {
+      if (!named.rows.length) await blobStore().delete(blobKey(tenant, g.sha256));
+    } catch (err) {
+      opsError("snapshots.delete_failed", err, { tenant }, "warn");
+      continue;
+    }
+    await t.delete(snapshots).where(one);
+    n++;
+  }
+  if (n) opsLog("info", "snapshots.superseded_freed", { tenant, count: n });
+  return n;
+}
+
+/**
  * Take an archive a client sent: unpack it strictly, refuse secrets, check
  * the account's quota, store it once by hash, record it for this workspace.
  * Throws SnapshotRefused (a 400/413 for the caller) naming why.
+ *
+ * Over the quota, the shared sessions' superseded code goes first. Still over,
+ * an upload is refused: nothing has been run or paid for yet. `turnEnd` is the
+ * code a shared turn left, which was paid for: never refused for the quota
+ * (FOL-646). It becomes its project's current code, one per project, and what
+ * it replaced is freed by the next save that needs the room.
  */
 export async function saveSnapshot(
   tenant: string,
   workspace: string,
   archive: Buffer,
   now = new Date(),
+  opts: { turnEnd?: boolean } = {},
 ): Promise<Saved> {
   const { entries, sha256, bytes } = unpackSnapshot(archive);
   const secrets = uploadSecretFindings(
@@ -184,18 +253,18 @@ export async function saveSnapshot(
       (r) => r.workspace === workspace && r.sha256 === sha256,
     );
     if (!mine) {
-      const others = live.filter(
-        (r) => !(r.workspace === workspace && r.sha256 === sha256),
-      );
-      if (others.length + 1 > SNAPSHOT_QUOTA.count)
-        throw new SnapshotRefused(
-          `this organization has ${others.length} snapshots — the most is ${SNAPSHOT_QUOTA.count}; they expire ${SNAPSHOT_TTL_MS / 86_400_000} days after they were sent`,
-        );
-      const used = others.reduce((n, r) => n + r.bytes, 0);
-      if (used + bytes > SNAPSHOT_QUOTA.bytes)
-        throw new SnapshotRefused(
-          `this organization's snapshots would hold ${used + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}`,
-        );
+      const problem = async (): Promise<string | null> => {
+        const use = await quotaUse(tenant, await liveOf(tenant, now, t), t);
+        if (use.loose + 1 > SNAPSHOT_QUOTA.count)
+          return `this organization has ${use.loose} snapshots no run has used yet — the most is ${SNAPSHOT_QUOTA.count}; each goes ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
+        if (use.bytes + bytes > SNAPSHOT_QUOTA.bytes)
+          return `this organization's snapshots would hold ${use.bytes + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}; one goes with the runs that used it (delete a run you no longer need), or ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
+        return null;
+      };
+      let why = await problem();
+      if (why && t && (await freeSupersededShared(tenant, sha256, now, t, async () => (await problem()) === null))) why = await problem();
+      if (why && !opts.turnEnd) throw new SnapshotRefused(why);
+      if (why) opsLog("warn", "snapshots.turn_end_over_quota", { tenant, workspace, bytes });
     }
     const put = await blobStore().putIfAbsent(blobKey(tenant, sha256), archive);
     const record: SnapshotRecord = {

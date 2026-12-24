@@ -431,11 +431,12 @@ export async function startSharedRun(tenant: string, workspace: string, s: Share
       return fail("no_agent", why, why);
     }
     // Before the transaction, and harmless if it refuses: an empty snapshot made here, unpinned, expires on its own.
+    // Outside the quota (`turnEnd`): it holds nothing, and a full account still takes its first shared turn.
     const { getSnapshot, saveSnapshot } = await import("./snapshots.ts");
     let snapshot = s.snapshot;
     if (!snapshot) {
       const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
-      snapshot = (await saveSnapshot(tenant, workspace, packSnapshot([]).archive)).snapshotId;
+      snapshot = (await saveSnapshot(tenant, workspace, packSnapshot([]).archive, new Date(), { turnEnd: true })).snapshotId;
     } else if (!(await getSnapshot(tenant, workspace, snapshot))) {
       return fail("code_gone", `the shared code of revision ${s.revision} is no longer kept — publish it again (\`foldrun sessions shared publish\`)`, "the shared code is no longer kept");
     }
@@ -1179,8 +1180,8 @@ export async function sharedTurnOfRun(tenant: string, workspace: string, runId: 
 
 /**
  * Keep the tree a shared-agent turn left as a snapshot of the project (the
- * strict reader, the secret scan and the quota of any snapshot), held by the
- * turn's run, and note it on the turn for its finish. Never throws: a tree
+ * strict reader and the secret scan of any snapshot, never refused for the
+ * account's quota: the turn was paid for, FOL-646), and note it on the turn for its finish. Never throws: a tree
  * that cannot be kept only means the shared code does not move, said why.
  */
 export async function keepSharedTree(tenant: string, workspace: string, runId: string, tarFile: string | undefined, reason?: string): Promise<void> {
@@ -1196,9 +1197,8 @@ export async function keepSharedTree(tenant: string, workspace: string, runId: s
     // Read with the same strict reader as a stranger's upload, then written in the one deterministic form, so
     // the same code is the same snapshot id whoever made it.
     const { entries } = unpackSnapshot(zlib.gzipSync(fs.readFileSync(tarFile)));
-    const saved = await saveSnapshot(tenant, workspace, packSnapshot(entries).archive);
-    // Not pinned to the run (review): it counts toward the account's snapshots only for the usual 7 days unless it
-    // becomes the shared code, which holds it.
+    const saved = await saveSnapshot(tenant, workspace, packSnapshot(entries).archive, new Date(), { turnEnd: true });
+    // Not pinned to the run (review): it goes after the usual 7 days unless it becomes the shared code, which holds it.
     await recordSharedAfter(tenant, workspace, runId, { snapshot: saved.snapshotId });
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
