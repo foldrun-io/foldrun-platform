@@ -1375,6 +1375,65 @@ test("a wallet team's call reads its extra usage once under the plan lock and th
   }
 });
 
+test("wallet calls that wait for one lock are judged on one read of the money, never past it, and never on a read older than the call (25 Dec 2026)", async () => {
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY;
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  let limitUsd = 1e6;
+  let reads = 0;
+  let lock: "free" | "busy" = "free";
+  let onRead = () => {};
+  let tail: Promise<unknown> = Promise.resolve();
+  const rows = () => usage.callsInDays("acme", "2000-01-01", "2999-12-31");
+  const heldUsd = async () => (await rows()).reduce((n, r) => n + r.costUsd * (r.margin ?? 1), 0);
+  gw.setGatewayDepsForTests({
+    price: () => PRICE, balance: async () => 50, key: () => "real-key-0000", host: () => "api.anthropic.com", planCover: async () => null,
+    planLock: (_t, fn) => {
+      if (lock === "busy") return Promise.reject(new Error("held elsewhere"));
+      const mine = tail.then(fn);
+      tail = mine.catch(() => {});
+      return mine;
+    },
+    entitlement: async () => ({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false }) as never,
+    extraUsage: async () => { reads++; onRead(); return { on: true, capUsd: null, spentUsd: 0, heldUsd: await heldUsd(), periodStart: "2026-12-01T00:00:00.000Z", periodEnd: "2100-01-01T00:00:00.000Z", wallet: true }; },
+    extraUsageRoom: async (_t, usd, opts) => opts!.usage!.heldUsd + usd > limitUsd + 1e-9 ? { status: 402, code: "extra_usage_unfunded", message: "too few credits" } : null,
+  });
+  const many = (n: number) => Promise.all(Array.from({ length: n }, () => call({ tenant: "acme", kind: "coding", job: "key:k1" })));
+  try {
+    const all = await many(20);
+    assert.ok(all.every((a) => "metered" in a));
+    assert.ok(reads <= 2, `20 calls at once: ${reads} reads`);
+    const each = (await heldUsd()) / 20;
+    // Room for 4 more: the sum of ten does not fit, and exactly 4 of them do.
+    limitUsd = each * 24.5;
+    const some = await many(10);
+    assert.equal(some.filter((a) => "metered" in a).length, 4);
+    assert.ok(some.every((a) => "metered" in a || a.refuse.code === "extra_usage_unfunded"));
+    // A call that comes while a turn reads the money waits for the next read.
+    limitUsd = 1e6;
+    reads = 0;
+    let late: Promise<unknown> | null = null;
+    onRead = () => { late ??= many(1); };
+    await many(3);
+    await late;
+    assert.equal(reads, 2);
+    onRead = () => {};
+    // The lock not had: every call says so, none is left waiting or let in.
+    lock = "busy";
+    const before = (await rows()).length;
+    const none = await Promise.allSettled(Array.from({ length: 5 }, () => call({ tenant: "acme", kind: "coding", job: "key:k1" })));
+    assert.ok(none.every((r) => r.status === "rejected" && /held elsewhere/.test(String(r.reason))));
+    assert.equal((await rows()).length, before);
+    lock = "free";
+    assert.ok("metered" in (await many(1))[0]!, "and the next turn is its own");
+  } finally {
+    gw.setGatewayDepsForTests(null);
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = prev;
+  }
+});
+
 test("a run the wallet 'already paid for' counts closed wallet calls only — an open reservation may still close at nothing (Codex review, round 3)", () => {
   const rows = [
     { costUsd: 0.4, covered: true, status: "closed" },

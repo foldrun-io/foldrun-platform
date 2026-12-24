@@ -28,6 +28,7 @@
 // An OpenAI-format stream is sent with stream_options.include_usage, so a
 // stream always says what it used.
 
+import { AsyncResource } from "node:async_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
@@ -195,6 +196,66 @@ async function planLockLocal<T>(tenant: string, fn: () => Promise<T>): Promise<T
     release();
     if (tenantTails.get(tenant) === tail) tenantTails.delete(tenant);
   }
+}
+
+/** One wallet call waiting for its organization's lock. */
+interface WalletTurnCall<T> {
+  /** The most it may charge, as extraUsageRoom judges it. */
+  chargeUsd: number;
+  /** Takes its hold, once there is room for it. */
+  hold: () => Promise<T>;
+  /** Judges it by itself, on its own reads, and takes its hold. */
+  alone: () => Promise<T>;
+  settle: (out: Promise<T>) => void;
+}
+/** Calls in one turn, so the lock is never held long. */
+const TURN_CALLS = 64;
+/** Holds one turn writes at once: a pooled connection each. */
+const TURN_HOLDS = 4;
+const walletTurns = new Map<string, WalletTurnCall<unknown>[]>();
+
+/** Wallet calls of one organization judged together under its plan lock.
+ *
+ *  Judging one takes about ten queries, and the next call waited for all of
+ *  them: an organization's calls were let in one at a time, 60 a second on
+ *  the quality stack where November let in 190 (25 Dec 2026). Those that
+ *  arrive while a turn waits for the lock now join it: the money is read
+ *  once, for the sum of what they may charge, and where the sum fits each of
+ *  them does. Where it does not, each is judged alone, in order, as before.
+ *
+ *  Nothing is judged on an older read: a turn takes no more calls once it has
+ *  the lock, so every read starts after its last call came in. The lock is
+ *  let go only when every hold is written or refused, so the next turn, in
+ *  this process or another, reads them all. */
+function walletTurn<T>(tenant: string, roomFor: (usd: number) => Promise<boolean>, call: Omit<WalletTurnCall<T>, "settle">): Promise<T> {
+  return new Promise<T>((resolve) => {
+    // Each keeps its own async context (a batch's attempt), whoever opened the turn.
+    const mine = { chargeUsd: call.chargeUsd, hold: AsyncResource.bind(call.hold), alone: AsyncResource.bind(call.alone), settle: resolve } as unknown as WalletTurnCall<unknown>;
+    const waiting = walletTurns.get(tenant);
+    if (waiting && waiting.length < TURN_CALLS) return void waiting.push(mine);
+    const turn = [mine];
+    walletTurns.set(tenant, turn);
+    const close = () => {
+      if (walletTurns.get(tenant) === turn) walletTurns.delete(tenant);
+    };
+    deps.planLock(tenant, async () => {
+      close();
+      // A micro-dollar more each: a hold is kept rounded.
+      const fits = turn.length > 1 && (await roomFor(turn.reduce((n, c) => n + Math.ceil(c.chargeUsd * 1e6 + 1) / 1e6, 0)));
+      const next = async () => {
+        for (let c = turn.shift(); c; c = turn.shift()) {
+          const out = fits ? c.hold() : c.alone();
+          c.settle(out);
+          await out.catch(() => {});
+        }
+      };
+      await Promise.all(Array.from({ length: fits ? TURN_HOLDS : 1 }, next));
+    }).catch((err) => {
+      // The lock was not had: said to each call still waiting on it.
+      close();
+      for (const c of turn.splice(0)) c.settle(Promise.reject(err));
+    });
+  });
 }
 
 const BALANCE_TTL_MS = 5_000;
@@ -1863,6 +1924,16 @@ async function admit(
     }
     return { held: await reserve(false, reason, bound) };
   };
+  // The same reads and rule as onExtra's for a wallet call. A read that fails
+  // is no answer here: each call then asks for itself, and says so.
+  const roomForTurn = async (usd: number): Promise<boolean> => {
+    try {
+      const usage = await deps.extraUsage(who.tenant);
+      return (await deps.extraUsageRoom(who.tenant, usd, { wallet: true, grace: false, usage })) === null;
+    } catch {
+      return false;
+    }
+  };
   const outcome: Outcome = planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
         if (!subscription) {
@@ -1916,7 +1987,13 @@ async function admit(
         return onExtra(reasonOf(false, again), again?.kind === "wallet" ? again.limit : undefined);
       })
     : extraOnly && !onPlan
-      ? await deps.planLock(who.tenant, () => onExtra(reasonOf(false, cover)))
+      ? walletOnly && stands.funded
+        ? await walletTurn<Outcome>(who.tenant, roomForTurn, {
+            chargeUsd: chargeOf(Math.max(walletBound, trueBound)),
+            hold: async () => ({ held: await reserve(false, reasonOf(false, cover), Math.max(walletBound, trueBound)) }),
+            alone: () => onExtra(reasonOf(false, cover)),
+          })
+        : await deps.planLock(who.tenant, () => onExtra(reasonOf(false, cover)))
       : walletOnlyCall && !exempt
         ? // Top-ups only: the money and the monthly limit read under the
           // account's lock with this call's charge in, so calls at once
@@ -1952,7 +2029,8 @@ async function admit(
   // A sign of life at most once a minute while the reply comes in: the
   // sweep leaves a call that shows one alone, however long it streams
   // (FOL-592). A failed touch costs nothing: the next chunk tries again.
-  let lastBeat = 0;
+  // Its hold, written just now, is the first.
+  let lastBeat = Date.now();
   const beat = () => {
     const t = Date.now();
     if (t - lastBeat < 60_000) return;
