@@ -564,7 +564,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     await ended(b.id);
     const lines = await results(b.id);
-    assert.equal(lines.late.error.error.message, "provider refused round two");
+    // The provider's own words stay in the log: this one names no field of the request (FOL-506).
+    assert.equal(lines.late.error.error.message, "The model cannot take this request as it is. Check the request, or pick another model.");
     assert.equal(lines.tool.message.content[0].type, "server_tool_use");
     assert.equal(lines.tool.message.content[1].type, "web_search_tool_result");
     assert.equal(searches, 2);
