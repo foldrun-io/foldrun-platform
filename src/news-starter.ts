@@ -237,6 +237,7 @@ SITES = "workspace/knowledge/__NAME__-sites.md"
 KEYWORDS = "workspace/knowledge/__NAME__-keywords.md"
 SENT = "workspace/state/__NAME__-sent.json"
 OFFERED = "workspace/state/__NAME__-offered.json"
+UNREAD = "workspace/state/__NAME__-unread.json"
 MAX_AGE = timedelta(days=3)
 MAX_BYTES = 3_000_000
 PER_SITE = 8
@@ -538,6 +539,11 @@ def main():
     os.makedirs(os.path.dirname(OFFERED), exist_ok=True)
     with open(OFFERED, "w", encoding="utf-8") as f:
         json.dump([same_link(s["link"]) for s in picked[:MAX_STORIES]], f, ensure_ascii=False)
+    # Named in the digest; on a day without one, in what the sender reports.
+    names = list(dict.fromkeys(domain(site) for site, _ in failed))
+    unread = ", ".join(names[:6]) + (" and %d more" % (len(names) - 6) if len(names) > 6 else "")
+    with open(UNREAD, "w", encoding="utf-8") as f:
+        json.dump(unread, f, ensure_ascii=False)
     print("Keywords: %s" % (", ".join(dict.fromkeys(keywords)) or "none, every story counts"))
     print("Read %d of %d sites. %d new stories%s.\n" % (len(sites) - len(failed), len(sites), len(picked), ", the first %d below" % MAX_STORIES if len(picked) > MAX_STORIES else ""))
     for s in picked[:MAX_STORIES]:
@@ -546,9 +552,7 @@ def main():
         print("Could not read %d sites:" % len(failed))
         for site, reason in failed[:20]:
             print("- %s: %s" % (site[:120], reason))
-        names = list(dict.fromkeys(domain(site) for site, _ in failed))
-        more = " and %d more" % (len(names) - 6) if len(names) > 6 else ""
-        print("Name these sites at the end: %s%s" % (", ".join(names[:6]), more))
+        print("Name these sites at the end: %s" % unread)
     if skipped:
         print("Left out %d sites: at most %d are read." % (skipped, MAX_SITES))
 
@@ -573,6 +577,7 @@ SECRET = "TELEGRAM_BOT_TOKEN"
 CHAT = "workspace/state/telegram-chat.json"
 SENT = "workspace/state/__NAME__-sent.json"
 OFFERED = "workspace/state/__NAME__-offered.json"
+UNREAD = "workspace/state/__NAME__-unread.json"
 LIMIT = 4096  # Telegram's longest message, in UTF-16 units
 KEEP = 3000
 
@@ -771,7 +776,8 @@ def main():
     text = args.text
     if text is None:  # in the flow, the digest arrives as JSON
         if read_json(OFFERED, None) == []:  # a quiet day is not a failure, nor a message
-            print("Sent nothing: there is no new story.")
+            unread = read_json(UNREAD, "")
+            print("Sent nothing: there is no new story." + (" These sites could not be read: %s." % unread if unread else ""))
             return
         try:
             text = json.load(sys.stdin)["text"]

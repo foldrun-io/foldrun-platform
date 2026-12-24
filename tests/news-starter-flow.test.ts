@@ -141,6 +141,9 @@ test("the starter's flow runs end to end, twice, and says why when Telegram refu
   const partly = await go();
   assert.equal(partly.status, "completed", why(partly));
   assert.match(lists.at(-1)!, /Name these sites at the end: down\.test\n/);
+  // Nothing new, and a site down: no message, but the run's own result says so.
+  assert.equal(partly.steps.at(-1)!.result?.trim(), "Sent nothing: there is no new story. These sites could not be read: down.test.");
+  assert.equal(fs.readFileSync(path.join(root, "sent.txt"), "utf8").includes("down.test"), false);
 
   // Stories, and a writer that gave no text: a failure, and said.
   fs.rmSync(path.join(ws, "state/news-sent.json"));
