@@ -66,6 +66,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   process.env.FOLDRUN_GATEWAY_RETRIES = "0";
+  // These tests poll their batches through the door on one key, many times a second.
+  process.env.FOLDRUN_GATEWAY_RPM = "100000";
   const db = await import("../src/db.ts");
   await db.migrate();
   const orm = db.ormRequired();
@@ -414,7 +416,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await ended(b.id);
     const lines = await results(b.id);
     assert.equal(lines.retry.type, "succeeded");
-    assert.equal(lines.final.error.error.message, "busy");
+    assert.equal(lines.final.error.error.message, "Claude is busy right now. Please try again.");
     await configure("retries", null);
   });
 
@@ -562,7 +564,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     await ended(b.id);
     const lines = await results(b.id);
-    assert.equal(lines.late.error.error.message, "provider refused round two");
+    // The provider's own words stay in the log: this one names no field of the request (FOL-506).
+    assert.equal(lines.late.error.error.message, "The model cannot take this request as it is. Check the request, or pick another model.");
     assert.equal(lines.tool.message.content[0].type, "server_tool_use");
     assert.equal(lines.tool.message.content[1].type, "web_search_tool_result");
     assert.equal(searches, 2);

@@ -126,13 +126,8 @@ test("a suspended or paused account's keys are held at the door, and freed when 
 type Seen = { method: string; path: string; headers: http.IncomingHttpHeaders; body: string };
 
 const flakyCalls = new Map<string, number>();
-/** claude-opus-413's body (a refusal past REFUSAL_KEEP), and the gate its second half waits on: the test opens
- *  it only once the first half has reached the client, so a door that held
- *  the reply back until the end would never see it open. */
-// Its message would read as prompt_too_long if the door kept all of it: the
-// log's reason=other is the proof that it kept only REFUSAL_KEEP bytes.
+/** claude-opus-413's body: a long refusal, sent in two parts. */
 const HUGE_REFUSAL = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: SECRET-PROMPT-WORDS " + "x".repeat(20_000) } });
-let hugeGate: Promise<void> = Promise.resolve();
 function fakeAnthropic() {
   flakyCalls.clear();
   const seen: Seen[] = [];
@@ -160,10 +155,9 @@ function fakeAnthropic() {
         return void res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 215000 tokens > 200000 maximum" } }));
       }
       if (named === "claude-opus-413") {
-        // Past what the door keeps to read: the client still gets all of it.
         res.writeHead(400, { "content-type": "application/json" });
         res.write(HUGE_REFUSAL.slice(0, 9000));
-        return void hugeGate.then(() => res.end(HUGE_REFUSAL.slice(9000)));
+        return void res.end(HUGE_REFUSAL.slice(9000));
       }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "drop-x") return void req.socket.destroy(); // gone before any reply (FOL-589)
       if (req.url === "/v1/messages" && (named === "eof-x" || named === "err-x")) {
@@ -345,7 +339,7 @@ function fakeAnthropic() {
         return;
       }
       if (req.url === "/v1/messages" || req.url === "/anthropic/v1/messages") {
-        res.writeHead(200, { "content-type": "text/event-stream", "anthropic-organization-id": "org-secret", "anthropic-workspace-id": "wrkspc-secret", "anthropic-ratelimit-requests-remaining": "9", "request-id": "req_1" });
+        res.writeHead(200, { "content-type": "text/event-stream", "anthropic-organization-id": "org-secret", "anthropic-workspace-id": "wrkspc-secret", "anthropic-ratelimit-requests-remaining": "9", "anthropic-fast-input-tokens-remaining": "8", "cf-ray": "ray-1", server: "cloudflare", via: "1.1 edge", "x-envoy-upstream-service-time": "9", "request-id": "req_1" });
         // A complete, well-formed Anthropic SSE sequence: the door now always
         // asks upstream for a stream and, for a non-streaming client, rebuilds
         // it into one JSON message through the real SDK, which needs the whole
@@ -422,8 +416,13 @@ test("Claude Code's call is metered, sent with the platform's key, and the calle
     assert.equal(JSON.parse(up.seen[0].body).metadata, undefined);
     assert.equal(res.headers.get("anthropic-organization-id"), null, "the platform's organisation is not handed back");
     assert.equal(res.headers.get("anthropic-workspace-id"), null, "nor its workspace (seen on dev, 10 Nov 2026)");
-    assert.equal(res.headers.get("anthropic-ratelimit-requests-remaining"), null);
-    assert.equal(res.headers.get("request-id"), "req_1");
+    const own = Object.fromEntries([...res.headers].filter(([k]) => !/^(date|connection|keep-alive|transfer-encoding)$/.test(k)));
+    const { "request-id": id, "foldrun-call-id": callId, "foldrun-server-tools": tools, "anthropic-ratelimit-requests-reset": reset, ...rest } = own;
+    assert.match(id!, /^req_fr_[A-Za-z0-9_-]{16}$/, "foldrun's id, never the provider's (FOL-506)");
+    assert.ok(callId && tools, "what koder and the engine read is kept");
+    assert.ok(Date.parse(reset!) > Date.now() - 1000 && Date.parse(reset!) <= Date.now() + 61_000);
+    // Every other header of the answer: a new one of the provider's cannot come through unseen.
+    assert.deepEqual(rest, { "cache-control": "no-cache", "content-type": "text/event-stream", "anthropic-ratelimit-requests-limit": "120", "anthropic-ratelimit-requests-remaining": "119" }, "the key's own limit, not the provider's 9 (FOL-510)");
     assert.equal(await usage.spentByJob("acme", "gateway:k1"), Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)), "booked against the key's own job");
     assert.equal(await usage.spentByJob("acme", "gateway:other"), 0);
   });
@@ -609,11 +608,11 @@ test("a refusal carries its own request id, in the body and the header, as a cal
     await one(await fetch(`${url}/v1/files`, { headers: { "x-api-key": "mda_good" } }), 404);
     assert.equal(ids.size, 4, "one id per refusal");
     assert.equal(up.seen.length, 0, "none of it reached the provider");
-    // A call that goes through keeps the provider's id, not ours.
+    // A call that goes through carries ours too (FOL-506).
     const ok = await call(url, { "x-api-key": "mda_good" });
     assert.equal(ok.status, 200);
     await ok.text();
-    assert.equal(ok.headers.get("request-id"), "req_1");
+    assert.match(ok.headers.get("request-id") ?? "", /^req_fr_[A-Za-z0-9_-]{16}$/);
   });
 });
 
@@ -866,7 +865,7 @@ test("with a login pool: the pool picks the login, is told what each reply used,
       assert.deepEqual(records[0].usage, { input: 1000, output: 2000, cacheRead: 0, cacheWrite: 0 });
       assert.equal(records[0].headers["anthropic-ratelimit-requests-remaining"], "9", "the provider's rate headers reach the pool");
       assert.equal(records[0].streamed, true, "the pool hears the reply was a stream (a streamed empty reply answered nothing)");
-      assert.equal(r1.headers.get("anthropic-ratelimit-requests-remaining"), null, "and still not the caller");
+      assert.notEqual(r1.headers.get("anthropic-ratelimit-requests-remaining"), "9", "and still not the caller, who is told the key's own");
 
       full = true;
       const r2 = await call(url, { "x-api-key": "mda_login" });
@@ -1865,11 +1864,15 @@ test("a provider's 429 comes back as Anthropic's rate-limit error with its Retry
     const err = (await busy.json()) as { type: string; error: { type: string; message: string } };
     assert.equal(err.type, "error");
     assert.equal(err.error.type, "rate_limit_error");
-    assert.match(err.error.message, /Rate limit reached/);
+    assert.equal(busy.headers.get("x-foldrun-provider-said"), null, "nor from a translated provider");
+    assert.match(err.error.message, /This model is busy right now\. Please try again\.$/);
+    assert.doesNotMatch(err.error.message, /gpt-busy/, "the provider's words stay here (FOL-506)");
     const failed = await call(url, { "x-api-key": "mda_busy" }, "gpt-fail");
     const text = await failed.text();
     assert.match(text, /event: error/);
-    assert.match(text, /upstream exploded/);
+    assert.match(text, /The model could not answer just now\. Try again in a moment\./);
+    assert.doesNotMatch(text, /upstream exploded/);
+    assert.match(text, new RegExp(`"request_id":"${failed.headers.get("request-id")}"`));
     assert.doesNotMatch(text, /message_stop/);
   });
 });
@@ -2470,8 +2473,8 @@ test("a caller that asked for one JSON reply gets the stream rebuilt; a cut stre
     assert.equal(overloaded.headers.get("x-foldrun-unsent"), "1");
     const body = await overloaded.json();
     assert.equal(body.error.type, "overloaded_error");
-    assert.equal(body.error.message, "Overloaded");
-    assert.equal(overloaded.headers.get("x-foldrun-provider-said"), "overloaded", "the provider's overload, not the door's own refusal");
+    assert.equal(body.error.message, "Claude is busy right now. Please try again.");
+    assert.equal(overloaded.headers.get("x-foldrun-provider-said"), null, "a note for a caller inside the door, never on the wire");
 
     const cut = await ask("eof-x");
     assert.equal(cut.status, 502);
@@ -2568,7 +2571,7 @@ test("a long rebuilt reply is kept alive past the commit time: 200 and whitespac
       assert.deepEqual(message.content, [{ type: "text", text: "long" }]);
       assert.equal(message.usage.output_tokens, 4);
       assert.ok(long.headers.get("foldrun-call-id"), "a committed reply keeps the call's own headers");
-      assert.equal(long.headers.get("request-id"), "req_late", "and the provider's request id");
+      assert.match(long.headers.get("request-id") ?? "", /^req_fr_/, "and its request id");
 
       const late = await ask("late-err-x");
       assert.equal(late.status, 200, "already committed");
@@ -2890,79 +2893,77 @@ async function opsLinesOf(run: () => Promise<void>): Promise<string[]> {
   return lines.filter((l) => l.startsWith("[ops] "));
 }
 
-test("Anthropic's refusal: the client gets its body unchanged, and the log says why in our word, with the model — never the message", async () => {
+test("Anthropic's refusal about the request keeps its words, under foldrun's id, and the log says why in our word, with the model — never the message (FOL-506)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
-  let body = "";
-  let huge = "";
-  let hugeBytes = Buffer.alloc(0);
-  let open: () => void = () => {};
-  hugeGate = new Promise<void>((resolve) => (open = resolve));
+  const ids: string[] = [];
   const lines = await opsLinesOf(() =>
     withDoor({}, table, async ({ url }) => {
-      const r = await call(url, { "x-api-key": "mda_good" }, "claude-opus-400");
-      assert.equal(r.status, 400);
-      body = await r.text();
-      // The first half arrives while Anthropic still holds the second: the
-      // door passes the refusal on as it comes, it does not wait for the end.
-      // The deadline covers the headers too: a door that held the whole
-      // reply back would not even send those.
-      const deadline = Date.now() + 5000;
-      const inTime = <T,>(p: Promise<T>): Promise<T | "late"> => Promise.race([p, new Promise<"late">((ok) => setTimeout(() => ok("late"), Math.max(1, deadline - Date.now())))]);
-      const h = await inTime(call(url, { "x-api-key": "mda_good" }, "claude-opus-413"));
-      assert.notEqual(h, "late", "no headers: the reply was held back");
-      if (h === "late") return;
-      assert.equal(h.status, 400);
-      const rd = h.body!.getReader();
-      const got: Buffer[] = [];
-      const have = () => got.reduce((n, b) => n + b.length, 0);
-      while (have() < 9000) {
-        const next = await inTime(rd.read());
-        assert.notEqual(next, "late", "the first half never came: the reply was held back");
-        if (next === "late" || next.done) break;
-        got.push(Buffer.from(next.value));
+      for (const [model, message] of [["claude-opus-400", "prompt is too long: 215000 tokens > 200000 maximum"], ["claude-opus-413", JSON.parse(HUGE_REFUSAL).error.message]] as const) {
+        const r = await call(url, { "x-api-key": "mda_good" }, model);
+        assert.equal(r.status, 400);
+        const id = r.headers.get("request-id")!;
+        assert.match(id, /^req_fr_/);
+        assert.equal(r.headers.get("x-foldrun-provider-said"), null, "a note for a caller inside the door, never on the wire");
+        assert.deepEqual(await r.json(), { type: "error", error: { type: "invalid_request_error", message }, request_id: id }, "Claude Code reads these words to compact");
+        ids.push(id);
       }
-      assert.ok(Buffer.concat(got).equals(Buffer.from(HUGE_REFUSAL.slice(0, 9000))), "byte for byte, before the rest exists");
-      open();
-      for (;;) {
-        const next = await rd.read();
-        if (next.done) break;
-        got.push(Buffer.from(next.value));
-      }
-      hugeBytes = Buffer.concat(got);
-      huge = hugeBytes.toString("utf8");
     }),
   );
-  hugeGate = Promise.resolve();
-  assert.equal(body, JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 215000 tokens > 200000 maximum" } }), "the body exactly as Anthropic sent it");
-  assert.ok(huge.length > door.REFUSAL_KEEP, "a body past what is kept still reaches the client whole");
-  assert.ok(hugeBytes.equals(Buffer.from(HUGE_REFUSAL)), "byte for byte");
   const refused = lines.filter((l) => l.startsWith("[ops] gateway.upstream_refused"));
   assert.equal(refused.length, 2, lines.join("\n"));
-  const [long, big] = refused;
-  for (const want of [/provider=anthropic/, /status=400/, /kind=invalid_request_error/, /reason=prompt_too_long/, /model=claude-opus-400/, /tenant=acme/, /key=k1/]) assert.match(long, want);
-  assert.doesNotMatch(long, /dropped=/, "every field fits");
-  // Cut at REFUSAL_KEEP, the JSON does not read: the status alone says it
-  // (whole, the same body would read prompt_too_long — checked here).
-  assert.equal(door.upstreamReason(400, "invalid_request_error", JSON.parse(HUGE_REFUSAL).error.message), "prompt_too_long");
-  assert.match(big, /reason=other/);
-  assert.doesNotMatch(big, /kind=/, "an unread body names no type");
-  assert.match(big, /model=claude-opus-413/);
+  for (const want of [/provider=anthropic/, /status=400/, /kind=invalid_request_error/, /reason=prompt_too_long/, /model=claude-opus-400/, /tenant=acme/, /key=k1/, /upstreamId=req_refused/, new RegExp(`requestId=${ids[0]}`)]) assert.match(refused[0]!, want);
+  assert.doesNotMatch(refused[0]!, /dropped=/, "every field fits");
+  assert.match(refused[1]!, /reason=prompt_too_long/);
+  assert.match(refused[1]!, /model=claude-opus-413/);
   for (const l of lines) assert.doesNotMatch(l, /215000|SECRET-PROMPT|too long/, "never the message's words");
 });
 
-test("refusalTap keeps exactly the first REFUSAL_KEEP bytes, across chunks, and nothing after", () => {
-  assert.equal(door.REFUSAL_KEEP, 16 * 1024);
-  const tap = door.refusalTap();
-  const body = Buffer.from(Array.from({ length: 40_000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join(""));
-  tap.feed(body.subarray(0, 10_000));
-  tap.feed(body.subarray(10_000, 16_383));
-  tap.feed(body.subarray(16_383, 16_385));
-  tap.feed(body.subarray(16_385));
-  assert.equal(tap.text(), body.subarray(0, door.REFUSAL_KEEP).toString("utf8"));
-  const small = door.refusalTap();
-  small.feed(Buffer.from('{"type":"error"}'));
-  assert.equal(small.text(), '{"type":"error"}');
+test("an error event inside Claude's stream is said in foldrun's words, and the events before it pass as they came (FOL-506)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url }) => {
+    const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good" },
+      body: JSON.stringify({ model: "err-x", max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }] }) });
+    assert.equal(r.status, 200);
+    const text = await r.text();
+    assert.match(text, /"text":"x{300}"/);
+    const error = JSON.parse(/event: error\ndata: (.+)\n\n$/.exec(text)![1]!);
+    assert.deepEqual(error, { type: "error", error: { type: "overloaded_error", message: "Claude is busy right now. Please try again." }, request_id: r.headers.get("request-id") });
+  });
+});
+
+test("SDK routes foldrun does not serve say what to do instead, and not to retry (FOL-510)", async () => {
+  await withDoor({}, {}, async ({ url }) => {
+    for (const [method, path, want] of [
+      ["GET", "/v1/models/claude-x", /GET \/v1\/models/], ["POST", "/v1/oauth/token", /ANTHROPIC_AUTH_TOKEN/], ["GET", "/v1/environments/e/work", /Managed Agents/],
+      ["POST", "/v1/complete", /POST \/v1\/messages/], ["GET", "/v1/files", /API address/], ["GET", "/v1/skills/s/versions", /API address/], ["GET", "/v1/organizations/users", /Admin API/],
+    ] as const) {
+      const r = await fetch(`${url}${path}`, { method });
+      const body = await r.json();
+      assert.equal(r.status, 404, path);
+      assert.equal(r.headers.get("x-should-retry"), "false");
+      assert.equal(body.error.type, "not_found_error");
+      assert.equal(body.error.code, "route_not_offered");
+      assert.match(body.error.message, want);
+      assert.equal(body.request_id, r.headers.get("request-id"));
+    }
+  });
+});
+
+test("betas not turned on here are named back; served, passed and unknown ones are not (FOL-509)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const r = await call(url, { "x-api-key": "mda_good", "anthropic-beta": "effort-2025-11-24, output-300k-2026-03-24,my-secret-2026-01-01,advisor-tool-2026-03-01,compact-2026-09-04" });
+    await r.text();
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("foldrun-dropped-betas"), "compact-2026-09-04,output-300k-2026-03-24");
+    assert.equal(up.seen[0].headers["anthropic-beta"], "effort-2025-11-24");
+    const none = await call(url, { "x-api-key": "mda_good", "anthropic-beta": "effort-2025-11-24" });
+    await none.text();
+    assert.equal(none.headers.get("foldrun-dropped-betas"), null);
+  });
 });
 
 test("upstreamReason: Anthropic's wording becomes one of our words; anything unknown is other", () => {
@@ -4356,7 +4357,7 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   // fixed tenant counted them too (2 Dec 2026: 9 rows where 1 was written).
   add(table, "mda_obsdb", { tenant: `fol581-${crypto.randomBytes(6).toString("hex")}` });
   await withDoor({ balance: 100 }, table, async ({ url }) => {
-    const call = async () => { const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obsdb" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: "hi" }] }) }); assert.equal(r.status, 200); await r.text(); await new Promise((ok) => setTimeout(ok, 80)); };
+    const call = async () => { const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obsdb" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: "hi" }] }) }); assert.equal(r.status, 200); await r.text(); await new Promise((ok) => setTimeout(ok, 80)); };
     await call();
     await flushGatewayCalls();
     const tenant = Object.values(table)[0].tenant;
@@ -4364,6 +4365,8 @@ test("a door call writes its row, and the trace keeps the tool input only while 
     assert.equal(rows.length, 1, "a row was written");
     assert.equal(rows[0].client, "claude-cli");
     assert.equal(rows[0].tools, 1);
+    assert.match(rows[0].requestId ?? "", /^req_fr_/, "found by the id the caller was given (FOL-510)");
+    assert.equal(rows[0].traceId, "0af7651916cd43dd8448eb211c80319c", "or by the caller's own trace");
     assert.equal((await traceView(tenant)).steps.length, 0, "trace off: nothing kept");
     await startTrace(tenant, 5, "t");
     await call();
@@ -4677,9 +4680,9 @@ test("organization RPM spans keys, excludes counts and falls back on plan errors
     const first = send("first", "/v1/messages?beta=true");
     await first.done;
     assert.equal(first.res.statusCode, 200);
-    // An answered call carries none: names like the provider's would read as the login's numbers.
-    assert.equal(first.res.getHeader(prefix + "limit"), undefined);
-    assert.equal(first.res.getHeader(prefix + "remaining"), undefined);
+    // An answered call says it too (FOL-510): the organization's 1, nearer than the key's 300.
+    assert.equal(first.res.getHeader(prefix + "limit"), "1");
+    assert.equal(first.res.getHeader(prefix + "remaining"), "0");
   });
   const refused = send("second");
   const refusal = JSON.parse(await refused.done);
@@ -4698,11 +4701,11 @@ test("organization RPM spans keys, excludes counts and falls back on plan errors
   const count = send("second", "/v1/messages/count_tokens");
   await count.done;
   assert.equal(count.res.statusCode, 200);
-  assert.equal(count.res.getHeader(prefix + "limit"), undefined);
+  assert.equal(count.res.getHeader(prefix + "limit"), "300", "the key's own: a count is outside the organization's");
   const batch = send("second", "/v1/messages/batches");
   await batch.done;
   assert.equal(batch.res.statusCode, 400, "the malformed batch reaches batch validation");
-  assert.equal(batch.res.getHeader(prefix + "limit"), undefined);
+  assert.equal(batch.res.getHeader(prefix + "limit"), "300");
   const other = send("other");
   await other.done;
   assert.equal(other.res.statusCode, 200);
@@ -4710,7 +4713,7 @@ test("organization RPM spans keys, excludes counts and falls back on plan errors
   const unlimited = send("first");
   const unlimitedBody = await unlimited.done;
   assert.equal(unlimited.res.statusCode, 200, unlimitedBody);
-  assert.equal(unlimited.res.getHeader(prefix + "limit"), undefined);
+  assert.equal(unlimited.res.getHeader(prefix + "limit"), "300");
   resetTokenBucketsForTests();
   b.gatewayOrgLimits = async () => { throw new Error("plan unavailable"); };
   const fallback = send("other");

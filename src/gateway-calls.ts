@@ -18,6 +18,8 @@ const CHUNK = 500;
 
 export interface GatewayCallRow {
   id: string; tenant: string; at: Date; key?: string | null; client: string; clientVersion?: string | null;
+  /** The answer's `request-id`, and the trace id of the caller's `traceparent` when it sent one (FOL-510). */
+  requestId?: string | null; traceId?: string | null;
   provider: string; model: string; status: number; ms: number; inputTokens: number; outputTokens: number;
   tools: number; toolCalls: number; parallelCalls: number; repeatedCalls: number; toolErrors: number;
   stopReason?: string | null; families?: Record<string, number> | null;

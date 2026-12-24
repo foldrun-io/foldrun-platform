@@ -3235,7 +3235,7 @@ test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept ali
     const post = () => fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [BROWSE], messages: [{ role: "user", content: "what is on https://shop.example/list ?" }] }) });
     const slow = await post();
     assert.equal(slow.status, 200);
-    assert.equal(slow.headers.get("request-id"), null, "committed before the final provider round");
+    assert.match(slow.headers.get("request-id") ?? "", /^req_fr_/, "ours, so known before any provider answers");
     const raw = await slow.text();
     assert.match(raw, /^ {3,}\{/, "whitespace went out while the browse waited");
     assert.deepEqual((JSON.parse(raw) as { content: Json[] }).content.map((b) => b.type), ["server_tool_use", "web_browse_tool_result", "text"]);
@@ -3246,7 +3246,7 @@ test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept ali
     browseMs = 0;
     delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
     const fast = await post();
-    assert.equal(fast.headers.get("request-id"), "req_up");
+    assert.match(fast.headers.get("request-id") ?? "", /^req_fr_/);
     assert.match(await fast.text(), /^\{/);
 
     // A failure after the commit (the provider refuses the second round) is the error object in a 200 body.
@@ -3257,7 +3257,7 @@ test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept ali
     assert.equal(broke.status, 200);
     const err = JSON.parse(await broke.text()) as { type: string; error: { type: string; message: string } };
     assert.equal(err.type, "error");
-    assert.match(err.error.message, /second round was refused/);
+    assert.match(err.error.message, /The model cannot take this request as it is/, "a sentence foldrun does not know stays here (FOL-506)");
 
     // A provider answer that is not JSON still reaches the caller as an error object it can parse.
     upFails = "html";

@@ -9,6 +9,11 @@ const ERROR_STATUS: Record<string, number> = {
   timeout_error: 504, overloaded_error: 529,
 };
 
+/** The status an error type comes with; api_error's for one it does not have. */
+export function providerErrorStatus(type: string | null): number {
+  return type !== null && Object.hasOwn(ERROR_STATUS, type) ? ERROR_STATUS[type]! : 500;
+}
+
 /** An `error` event the provider sent inside the stream: its own type and
  *  message, so a non-streaming caller gets the same refusal it would have
  *  got as a JSON reply, not a generic broken-stream error. */

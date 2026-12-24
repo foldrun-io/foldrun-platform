@@ -238,6 +238,14 @@ function fakeProvider() {
         res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "OAuth token has been revoked." } }));
         return;
       }
+      // A 403 about foldrun's login that names no request fault (review, 25 Dec 2026).
+      if (req.url === "/v1/messages" && (req.headers.authorization === "Bearer tok-no-oauth" || req.headers.authorization === "Bearer tok-not-allowed")) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: req.headers.authorization === "Bearer tok-no-oauth"
+          ? { type: "permission_error", message: "OAuth authentication is currently not allowed for this organization." }
+          : { type: "forbidden", message: "Request not allowed" } }));
+        return;
+      }
       // A 403 about the request, not the login (a model the plan cannot use).
       if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-forbidden") {
         res.writeHead(403, { "content-type": "application/json" });
@@ -1556,6 +1564,25 @@ test("a banned operator login (401) is told to the pool and the call goes on the
     assert.doesNotMatch(text, /revoked|authentication_error/);
     assert.equal(up.seen.length, 1);
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("a 403 that is about foldrun's login, though it says no more than that, moves the call to the next login; with none left, busy", async () => {
+  for (const token of ["tok-no-oauth", "tok-not-allowed"]) {
+    const p = operatorPool([{ login: "blocked", token }, { login: "first", token: "tok-ok" }]);
+    await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+      const res = await anthropicCall(url);
+      assert.equal(res.status, 200, await res.clone().text());
+      await res.text();
+      assert.deepEqual(up.seen.map((s) => s.headers.authorization), [`Bearer ${token}`, "Bearer tok-ok"]);
+      assert.deepEqual(p.records.map((r) => [r.login, r.status]), [["blocked", 403], ["first", 200]]);
+    }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+    const alone = operatorPool([{ login: "blocked", token }]);
+    await withOperatorPool(alone, () => withDoorLease("operator", async ({ url }) => {
+      const res = await anthropicCall(url);
+      assert.equal(res.status, 503);
+      assert.doesNotMatch(await res.text(), /OAuth|not allowed|permission_error/);
+    }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+  }
 });
 
 test("a 403 about the request (not the login) is not a banned login: the pool moves nothing and the caller gets it as it came", async () => {

@@ -19,6 +19,7 @@ const s = await import("../src/settings.ts");
 const cat = await import("../src/error-catalog.ts");
 const front = await import("../src/network-front.ts");
 const door = await import("../src/gateway-door.ts");
+const { answerHeaders } = await import("../src/gateway-boundary.ts");
 const fs2 = fs;
 
 const row = (key: string, value: unknown, version: number) => ({ key, value, version, updatedBy: "op@example.com", updatedAt: new Date().toISOString() }) as never;
@@ -183,8 +184,7 @@ test("a notice cut at 400 never splits a character, and an upstream cannot set t
   const n = front.noticeFor({ "cf-ipcountry": "IR" })!;
   assert.equal(Array.from(n.message).length, 400);
   assert.doesNotThrow(() => front.noticeHeaders(n));
-  const src = fs2.readFileSync(path.join(import.meta.dirname, "../src/gateway-door.ts"), "utf8");
-  assert.match(src.match(/const DROP_BACK = (.*);/)![1], /x-foldrun-notice/);
+  assert.deepEqual(answerHeaders(200, new Headers({ "x-foldrun-notice": "x", "x-foldrun-notice-id": "y", "content-type": "application/json" })), { "content-type": "application/json", "cache-control": "no-store" });
 });
 
 test("a lone surrogate in a stored notice is dropped, so the header can always be made", async () => {

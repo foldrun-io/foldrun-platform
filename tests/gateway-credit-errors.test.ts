@@ -310,7 +310,8 @@ test("a fast 429 passes through once with retry-after, including through the ser
     const r = await request("/v1/messages", { ...fastMessage, ...extra });
     assert.equal(r.status, 429, JSON.stringify(r.body));
     assert.equal(r.headers["retry-after"], "1");
-    assert.deepEqual(r.body, busy);
+    assert.deepEqual(r.body.error, { type: "rate_limit_error", message: "Claude is busy right now. Please try again." }, "in our words");
+    assert.equal(r.body.request_id, r.headers["request-id"]);
   }
   assert.deepEqual(sends, ["fast", "fast", "fast"]);
   assert.deepEqual(picks, [true, true, true]);
@@ -415,7 +416,7 @@ for (const stream of [false, true]) {
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.deepEqual(speeds, ["fast", "fast"]);
     const payload = stream ? JSON.parse(r.body.match(/event: error\ndata: (.+)/)[1]) : r.body;
-    assert.deepEqual(payload.error, { ...error, retry_after: "17" });
+    assert.deepEqual(payload.error, { type: "rate_limit_error", message: "Claude is busy right now. Please try again.", retry_after: "17" });
   });
 }
 
