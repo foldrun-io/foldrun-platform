@@ -134,7 +134,8 @@ import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests, withRequestLock } from "./run-requests.ts";
 import { runOfRequest } from "./run-lookup.ts";
 import { markGet, markPut, markDelete, marksInDatabase } from "./marks.ts";
-import { bindSessionMessages } from "./session-messages.ts";
+import { bindSessionMessages, freeStrandedMessages } from "./session-messages.ts";
+import { pruneInboxReads } from "./code-sessions.ts";
 
 export interface QueueJob {
   tenant: string;
@@ -2521,6 +2522,11 @@ export async function hourlyHousekeeping(): Promise<void> {
   await sweepRunEvents();
   // Admitted koder cloud turns whose answer was not sent back at their end (FOL-466).
   await sweepSessionTurns(readRun);
+  // Session messages bound to a run that never came to be wait again (FOL-467).
+  await freeStrandedMessages()
+    .then((n) => n && opsLog("info", "session_messages.stranded_freed", { count: n }))
+    .catch((err) => opsError("session_messages.stranded_failed", err));
+  await pruneInboxReads().catch((err) => opsError("session_messages.reads_prune_failed", err));
   if (cutoff !== null) {
     const n = await pruneRunEvents(cutoff);
     if (n) opsLog("info", "run_events.pruned", { count: n });

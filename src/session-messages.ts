@@ -9,10 +9,12 @@
 //            named, under a token, atomically: a message is taken by one
 //            turn only, however many ask at once. Those it could not take
 //            (gone, taken, another conversation's) are named back.
-//   bind   — the run was made: the token's claim becomes that run's.
+//   bind   — the run is about to be made: the token's claim becomes that run's.
 //   free   — the run was not made: its claim goes back to waiting. A claim
 //            neither bound nor freed (the process died between) lapses
 //            after 10 minutes.
+//   upkeep — hourly: messages bound to a run that never came to be wait
+//            again (freeStrandedMessages).
 //   hold   — a turn on a person's own computer makes no run: the messages
 //            its person said yes to are claimed for it (as above), then
 //   use    — once that turn reached the model they are used: no longer
@@ -31,6 +33,8 @@ import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { records } from "../../foldrun-core/src/records.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 
 /** How many may wait for one conversation at once. */
@@ -62,6 +66,8 @@ export interface SessionMessageRow {
 
 /** What claimed_run holds for a message a turn on a person's computer took: no run id is ever this. */
 const LOCAL_TURN = "local-turn";
+/** Before a claim's token while its run is not known to have been recorded (bindSessionMessages, freeStrandedMessages). */
+const BOUND = "bound:";
 
 export class SessionMessagesUnavailable extends Error {
   constructor() {
@@ -248,17 +254,23 @@ export async function listSessionThread(tenant: string, workspace: string, conte
  * `taken` are the messages now the turn's, in the order sent; `refused` the
  * ids it could not take — not this conversation's, gone, or already in
  * another turn.
+ *
+ * `forRun` is a start made again under the run id its request row names, the
+ * first attempt having died before it wrote the run's record (FOL-467). The
+ * messages that attempt bound to that id are still this same turn's, so it
+ * takes them again; no other turn ever does. Only for a run with no record.
  */
-export async function claimSessionMessages(tenant: string, workspace: string, context: string, ids: readonly string[], token: string): Promise<{ taken: SessionMessageRow[]; refused: string[] }> {
+export async function claimSessionMessages(tenant: string, workspace: string, context: string, ids: readonly string[], token: string, forRun?: string): Promise<{ taken: SessionMessageRow[]; refused: string[] }> {
   const want = [...new Set(ids)];
   if (!want.length) return { taken: [], refused: [] };
   return withClient(async (c) => {
     const rows = (
       await c.query<Row>(
-        `UPDATE session_messages SET claim_token=$5, claimed_at=now()
-         WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[]) AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')
+        `UPDATE session_messages SET claim_token=$5, claimed_at=now(), claimed_run=NULL
+         WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[])
+           AND ((claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')) OR claimed_run = $6::text)
          RETURNING *`,
-        [tenant, workspace, contextKey(context), want, token],
+        [tenant, workspace, contextKey(context), want, token, forRun ?? null],
       )
     ).rows;
     const taken = rows.map(rowOf).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : 1));
@@ -275,7 +287,7 @@ export async function claimSessionMessages(tenant: string, workspace: string, co
  * otherwise freed (`freeSessionMessages`). A hold neither used nor freed
  * lapses after 10 minutes and they wait again.
  */
-export const holdSessionMessages = claimSessionMessages;
+export const holdSessionMessages = (tenant: string, workspace: string, context: string, ids: readonly string[], token: string) => claimSessionMessages(tenant, workspace, context, ids, token);
 
 /** The held messages were in a turn on a computer that reached the model: used, never offered again. Only this project's and conversation's (Codex). Returns how many. */
 export async function spendHeldSessionMessages(tenant: string, workspace: string, context: string, token: string): Promise<number> {
@@ -307,10 +319,10 @@ export class ClaimLost extends Error {
 /**
  * The claim's messages are the run's. Every one must still carry this
  * claim — one a lapsed claim lost to another turn refuses the run
- * (Codex, 19 Nov 2026). The token stays, so a run then not made frees them.
+ * (Codex, 19 Nov 2026). The token stays, marked, so a run then not made frees them.
  */
 export async function bindSessionMessages(tenant: string, token: string, runId: string, expected?: number): Promise<void> {
-  const r = await withClient((c) => c.query(`UPDATE session_messages SET claimed_run=$3, claimed_at=now() WHERE tenant=$1 AND claim_token=$2 AND claimed_run IS NULL`, [tenant, token, runId]));
+  const r = await withClient((c) => c.query(`UPDATE session_messages SET claimed_run=$3, claimed_at=now(), claim_token=$4 WHERE tenant=$1 AND claim_token=$2 AND claimed_run IS NULL`, [tenant, token, runId, BOUND + token]));
   if (expected !== undefined && (r.rowCount ?? 0) !== expected) {
     throw new ClaimLost("a message was taken by another turn while this one waited to start — read them again; nothing was started");
   }
@@ -327,16 +339,66 @@ export async function freeSessionMessages(tenant: string, token: string, opts: {
   await withClient((c) =>
     c.query(
       `UPDATE session_messages SET claim_token=NULL, claimed_at=NULL, claimed_run=NULL
-        WHERE tenant=$1 AND claim_token=$2 AND (claimed_run IS NULL OR $3::boolean)${ids ? " AND id = ANY($4::text[])" : ""}`,
-      ids ? [tenant, token, opts.bound === true, ids] : [tenant, token, opts.bound === true],
+        WHERE tenant=$1 AND ((claim_token=$2 AND claimed_run IS NULL) OR ($3::boolean AND claim_token IN ($2, $4) AND claimed_run IS NOT NULL))${ids ? " AND id = ANY($5::text[])" : ""}`,
+      [tenant, token, opts.bound === true, BOUND + token, ...(ids ? [ids] : [])],
     ),
   );
 }
 
 /** The run a claim was bound to, if any. */
 export async function claimedRunOf(tenant: string, token: string): Promise<string | null> {
-  const r = await withClient((c) => c.query(`SELECT claimed_run FROM session_messages WHERE tenant=$1 AND claim_token=$2 AND claimed_run IS NOT NULL LIMIT 1`, [tenant, token]));
+  const r = await withClient((c) => c.query(`SELECT claimed_run FROM session_messages WHERE tenant=$1 AND claim_token = ANY($2::text[]) AND claimed_run IS NOT NULL LIMIT 1`, [tenant, [token, BOUND + token]]));
   return (r.rows[0]?.claimed_run as string | undefined) ?? null;
+}
+
+/**
+ * The hourly upkeep's (queue.ts hourlyHousekeeping): messages bound more than an hour ago to a run that has no record,
+ * with no request row that could still make it, wait again. Their start died between the bind and the record. A request
+ * row never marked made could still make it for a day; then it is given up (run-requests.ts giveUpRequest), under the
+ * lock a late recovery needs. A run that was recorded, or was and is deleted (records-pg.ts runDelete, a made request
+ * row), keeps its messages used: the mark on the token goes, so nothing looks at them again. Only marked tokens are
+ * looked at, never what an older release bound. A run is looked for in the whole organization, not under the project's
+ * name: a rename that stopped half way leaves the two under different ones, and a finished run is no lost one.
+ */
+export async function freeStrandedMessages(): Promise<number> {
+  if (!db()) return 0;
+  const old = `m.claim_token LIKE '${BOUND}%' AND m.claimed_run IS NOT NULL AND m.claimed_at < now() - interval '1 hour'`;
+  const named = (table: string, and = "") => `EXISTS (SELECT 1 FROM ${table} r WHERE r.tenant=m.tenant AND r.run_id=m.claimed_run${and})`;
+  let n = 0;
+  const open = await withClient(async (c) => {
+    await c.query(`UPDATE session_messages m SET claim_token=NULL WHERE ${old} AND (${named("run_records")} OR ${named("run_requests", " AND r.made")})`);
+    // A project whose runs are still files has no row to look for: left alone.
+    const projects = (await c.query<{ tenant: string; workspace: string }>(`SELECT DISTINCT m.tenant, m.workspace FROM session_messages m WHERE ${old}`)).rows.filter((p) => records(p.tenant, p.workspace) !== null);
+    const open: { tenant: string; workspace: string; request: string; run_id: string }[] = [];
+    for (const p of projects) {
+      const r = await c.query(
+        `UPDATE session_messages m SET claim_token=NULL, claimed_at=NULL, claimed_run=NULL WHERE m.tenant=$1 AND m.workspace=$2 AND ${old} AND NOT ${named("run_records")} AND NOT ${named("run_requests")}`,
+        [p.tenant, p.workspace],
+      );
+      n += r.rowCount ?? 0;
+      open.push(
+        ...(await c.query<(typeof open)[number]>(
+          `SELECT DISTINCT r.tenant, r.workspace, r.request, r.run_id FROM run_requests r JOIN session_messages m ON m.tenant=r.tenant AND m.claimed_run=r.run_id
+            WHERE m.tenant=$1 AND m.workspace=$2 AND ${old} AND m.claimed_at < now() - interval '1 day' AND NOT r.made`,
+          [p.tenant, p.workspace],
+        )).rows,
+      );
+    }
+    return open;
+  });
+  if (open.length) {
+    const { giveUpRequest } = await import("./run-requests.ts");
+    for (const r of open) {
+      if (records(r.tenant, r.workspace) === null) continue;
+      // One start's lock not to be had (its recovery is under way): the others go on, and it is looked at again next hour.
+      try {
+        n += await giveUpRequest(r.tenant, r.workspace, r.request, r.run_id, `${BOUND}%`);
+      } catch (err) {
+        opsError("session_messages.give_up_failed", err, { tenant: r.tenant, workspace: r.workspace }, "warn");
+      }
+    }
+  }
+  return n;
 }
 
 /**
@@ -378,6 +440,7 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
       // Its sessions' owners, their grants and the cloud turns admitted as theirs move with it (FOL-466): a project
       // made again under the old name starts with no owner, trust or turn of the renamed one.
       await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      await c.query(`UPDATE platform_marks SET key=$3::text || substr(key, length($2::text)+1) WHERE tenant=$1 AND kind='session-read' AND starts_with(key, $2::text)`, [tenant, `${from}/`, `${to}/`]);
       await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       // Its service accounts (In/Out S2) move in the same step as the folder, under the lock their making takes:
@@ -437,6 +500,7 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // Its sessions' owners, grants and admitted cloud turns go with it (FOL-466).
       await lock.query(`DELETE FROM code_sessions WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      await lock.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='session-read' AND starts_with(key, $2)`, [tenant, `${workspace}/`]);
       await lock.query(`DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       await lock.query(`DELETE FROM session_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // The shared agent goes with the project: a project made again under the name starts with none (FOL-550).

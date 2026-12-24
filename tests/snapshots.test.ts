@@ -72,6 +72,27 @@ test(`[${mode}] the server refuses a secret, a bad archive and past the quota �
   }
 });
 
+test(`[${mode}] the count is of folders no run has used: used ones are bounded by the bytes, so an organization is never stuck at the count (FOL-646)`, async () => {
+  const q = { ...snaps.SNAPSHOT_QUOTA };
+  const t = `${tenant}n`;
+  const later = (n: number) => packSnapshot([f("a.txt", `turn ${n}`)]);
+  try {
+    snaps.SNAPSHOT_QUOTA.count = 2;
+    for (let n = 0; n < 4; n++) {
+      await snaps.saveSnapshot(t, "desk", later(n).archive);
+      await snaps.pinSnapshotToRun(t, "desk", later(n).sha256, `run-${n}`);
+    }
+    await snaps.saveSnapshot(t, "desk", later(4).archive);
+    await snaps.saveSnapshot(t, "desk", later(5).archive);
+    await assert.rejects(snaps.saveSnapshot(t, "desk", later(6).archive), /2 snapshots no run has used yet — the most is 2/, "folders sent and never used are still counted");
+    snaps.SNAPSHOT_QUOTA.count = 50;
+    snaps.SNAPSHOT_QUOTA.bytes = 36;
+    await assert.rejects(snaps.saveSnapshot(t, "desk", later(6).archive), /bytes — the most is 36/, "the bytes count every one, used or not");
+  } finally {
+    Object.assign(snaps.SNAPSHOT_QUOTA, q);
+  }
+});
+
 test(`[${mode}] an unused snapshot expires and its archive goes; one a run uses is kept`, async () => {
   const t3 = `${tenant}e`;
   const used = packSnapshot([f("used.txt", "kept")]);

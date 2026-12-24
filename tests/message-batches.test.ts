@@ -59,6 +59,16 @@ test("batch items require a positive integer max_tokens", () => {
   assert.equal(batches.validateBatch({ requests: [item("one", { ...params(), max_tokens: 1 })] })[0].result, null);
 });
 
+test("only foldrun's own refusals wait for room; a provider's 429 still spends a retry", async () => {
+  const { catalogError } = await import("../src/error-catalog.ts");
+  const says = (message: string, code?: string) => ({ status: 429, body: { type: "error", error: catalogError("rate_limit_error", message, code, 429) } });
+  for (const [code, whose] of [["too_many_open", "key"], ["key_rate", "key"], ["customer_rate", "customer"], ["customer_concurrency", "customer"]]) assert.deepEqual(batches.doorHadNoRoom(says("x", code)), { whose, calls: code === "too_many_open" || code === "customer_concurrency" }, code);
+  assert.ok(!batches.doorHadNoRoom(says("Rate limit reached for gpt-5.5")), "a translated provider's");
+  assert.ok(!batches.doorHadNoRoom(says("x", "not_claude_code")));
+  assert.ok(!batches.doorHadNoRoom({ status: 429, body: { type: "error", error: { type: "rate_limit_error", message: "busy" } } }), "Anthropic's");
+  assert.ok(!batches.doorHadNoRoom({ status: 402, body: { type: "error", error: { code: "too_many_open" } } }));
+});
+
 test("Messages batches through the HTTP door and competing Postgres workers", { skip: !url && "set FOLDRUN_TEST_DATABASE_URL" }, async t => {
   const u = new URL(url!);
   process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
@@ -66,7 +76,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   process.env.FOLDRUN_GATEWAY_RETRIES = "0";
-  // These tests poll their batches through the door on one key, many times a second.
+  // This file asks more of its keys in a minute than a batch may use of one (half): the limits have tests of their own.
   process.env.FOLDRUN_GATEWAY_RPM = "100000";
   const db = await import("../src/db.ts");
   await db.migrate();
@@ -111,6 +121,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   const signatures: (string | undefined)[] = [];
   const seen: string[] = [];
   const drainReply = Promise.withResolvers<void>();
+  const gated: (() => void)[] = [];
   const provider = http.createServer(async (req, res) => {
     let raw = "";
     for await (const c of req) raw += c;
@@ -142,6 +153,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       return res.end(JSON.stringify({ type: "error", error: { type: "api_error", code: "no_supply_key", message: "provider is busy" } }));
     }
     if (prompt === "shutdown drain") await drainReply.promise;
+    if (prompt === "gated") await new Promise<void>(ok => void gated.push(ok));
     res.setHeader("content-type", "application/json");
     if (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup) await delay(60);
     if ((prompt === "media retry" && seen.filter(s => s === prompt).length === 1) || (prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
@@ -192,7 +204,16 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(r.status, 200, JSON.stringify(b));
     return b;
   };
-  const tick = () => batches.tickMessageBatches(60000, door.runBatchMessage);
+  const poll = () => batches.tickMessageBatches(60000, door.runBatchMessage);
+  // A poll that has also finished its settling pass. The poll itself waits one second for it and moves on, so on a slow
+  // machine a charge or receipt landed after the assertion, or in the next test. An earlier pass still going would
+  // make this poll skip its own, so that one ends first.
+  const tick = async () => {
+    const settled = () => until(async () => batches.batchMaintenanceRunning(), running => !running);
+    await settled();
+    await poll();
+    await settled();
+  };
   const get = (id: string, keyIndex = 0) => request("GET", "/" + id, undefined, keyIndex).then(r => r.json());
   async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, timeout = 15000) {
     const end = Date.now() + timeout;
@@ -203,7 +224,14 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await delay(15);
     }
   }
-  const ended = (id: string, keyIndex = 0) => until(() => get(id, keyIndex), b => b.processing_status === "ended");
+  // Waits on the batch's row, then reads it once through the door. Asking the door every 15 ms spent the key's 300
+  // requests a minute whenever the machine was slow: every later request here was then a 429, however batches behaved.
+  const ended = async (id: string, keyIndex = 0) => {
+    await until(async () => (await orm.execute(sql`SELECT ended_at FROM message_batches WHERE id = ${id}`)).rows[0]?.ended_at ?? null, Boolean);
+    const b = await get(id, keyIndex);
+    assert.equal(b.processing_status, "ended", JSON.stringify(b));
+    return b;
+  };
   const results = async (id: string) => {
     const r = await request("GET", `/${id}/results`);
     assert.equal(r.headers.get("content-type"), "application/binary");
@@ -418,6 +446,194 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(lines.retry.type, "succeeded");
     assert.equal(lines.final.error.error.message, "Claude is busy right now. Please try again.");
     await configure("retries", null);
+  });
+
+  await t.test("an item the door had no room for waits as long as it takes: no retry spent, never errored, charged once", async t => {
+    await configure("retries", 1);
+    t.after(() => configure("retries", null));
+    const previous = process.env.FOLDRUN_GATEWAY_RPM;
+    const room = () => { if (previous === undefined) delete process.env.FOLDRUN_GATEWAY_RPM; else process.env.FOLDRUN_GATEWAY_RPM = previous; };
+    t.after(room);
+    await tick();
+    const before = await spend();
+    const b = await create([item("no-room", params("room at last"))]);
+    const row = async () => (await orm.execute(sql`SELECT state, attempts, busy_retries, retry_at > now() AS later FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows[0];
+    // The key's own minute is full (its owner polls, or calls directly): the door turns the item away, more times than it has retries.
+    process.env.FOLDRUN_GATEWAY_RPM = "1";
+    for (let i = 0; i < 4; i++) {
+      batches.heldBack.clear();
+      await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+      await tick();
+      await until(async () => batches.activeBatchCalls(), n => n === 0);
+      assert.deepEqual(await row(), { state: "pending", attempts: i + 1, busy_retries: 0, later: true }, `refusal ${i + 1}`);
+    }
+    assert.ok(!seen.includes("room at last"), "nothing was sent");
+    room();
+    batches.heldBack.clear();
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    assert.equal(seen.filter(x => x === "room at last").length, 1, "sent once");
+    await tick();
+    assert.equal(Number((await until(spend, n => n > before) - before).toFixed(6)), 0.00045, "charged once");
+  });
+
+  await t.test("a full key: its batch's items are held back, count no request, leave the claims to others and half of the room to its own calls", async t => {
+    const { rateLimit, rateLimitPeek, rateLimitReset } = await import("../src/cache.ts");
+    const keyId = keys[0].slice(0, 8);
+    const env = { ...process.env };
+    const open: { release: () => Promise<void> }[] = [];
+    const roomy = () => { for (const k of ["FOLDRUN_GATEWAY_RPM", "FOLDRUN_GATEWAY_CONCURRENCY"]) if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k]; };
+    t.after(async () => { roomy(); batches.heldBack.clear(); for (const s of open) await s.release(); await configure("concurrency_per_team", null); });
+    await configure("concurrency_per_team", 8);
+    await tick();
+    const mine = await create(Array.from({ length: 12 }, (_, i) => item("many" + String(i).padStart(2, "0"))));
+    const theirs = await create([item("x1"), item("x2")], 1);
+    await rateLimitReset(`gw:${keyId}`);
+    const used = async () => 1000 - (await rateLimitPeek(`gw:${keyId}`, 1000, 60)).remaining;
+    const refusals = async () => Number((await orm.execute(sql`SELECT sum(attempts) AS n FROM message_batch_requests WHERE batch_id = ${mine.id}`)).rows[0].n);
+    const direct = () => fetch(base + "/v1/messages", { method: "POST", headers: { "x-api-key": keys[0], "content-type": "application/json" }, body: JSON.stringify(params("direct call")) }).then(async r => { await r.text(); return r.status; });
+    const idle = () => until(async () => batches.activeBatchCalls(), n => n === 0);
+    process.env.FOLDRUN_GATEWAY_CONCURRENCY = "2";
+    for (let i = 0; i < 2; i++) open.push(await door.takeSlot(keyId, 2));
+    assert.ok(open.every(s => "ok" in s && s.ok));
+    // One claim at a time, as an install whose places are all taken but one: the older batch must not take each of them.
+    await configure("concurrency", 1);
+    t.after(() => configure("concurrency", null));
+    await tick();
+    await idle();
+    assert.equal(await refusals(), 1);
+    const hold = batches.heldBack.get("key:" + keyId)!;
+    assert.equal(hold.wait, 2000);
+    hold.until = Date.now() + 60_000;
+    for (let i = 0; i < 3; i++) { await tick(); await idle(); }
+    assert.equal((await ended(theirs.id, 1)).request_counts.succeeded, 2, "the other organization's items ran");
+    assert.equal(await refusals(), 1, "none of the eleven others was tried");
+    for (const wait of [4000, 8000, 16_000, 32_000, 60_000, 60_000]) {
+      batches.heldBack.get("key:" + keyId)!.until = Date.now() - 1;
+      await tick();
+      await idle();
+      assert.equal(batches.heldBack.get("key:" + keyId)!.wait, wait);
+    }
+    assert.equal(await refusals(), 7);
+    assert.equal(await used(), 0, "a call turned away for want of a slot is not a request of the minute");
+    // One of the two slots is free: the batch takes it, for half of two is one, and leaves it as it ends.
+    const over = () => { const h = batches.heldBack.get("key:" + keyId); if (h) h.until = Date.now() - 1; };
+    const next = async () => { over(); await tick(); await idle(); };
+    const done = async () => (await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_requests WHERE batch_id = ${mine.id} AND state = 'succeeded'`)).rows[0].n;
+    await rateLimitReset(`batch:gw:${keyId}`);
+    await open.pop()!.release();
+    await next();
+    assert.equal(await done(), 1);
+    assert.equal(batches.heldBack.size, 0, "it got in: nothing is held");
+    assert.equal(await direct(), 200);
+    // The minute: the batch has half of it, whatever else the key asks, and the rest is the key's own calls'.
+    process.env.FOLDRUN_GATEWAY_RPM = "8";
+    const batchUsed = async () => 1000 - (await rateLimitPeek(`batch:gw:${keyId}`, 1000, 60)).remaining;
+    while (await batchUsed() < 4) await rateLimit(`batch:gw:${keyId}`, 4, 60);
+    const [had, tries] = [await used(), await refusals()];
+    await next();
+    assert.equal(await refusals(), tries + 1);
+    assert.equal(await done(), 1);
+    assert.equal(batches.heldBack.get("key:" + keyId)!.calls, false);
+    assert.equal(await used(), had, "nor is one turned away for the minute");
+    assert.equal(await direct(), 200);
+    roomy();
+    batches.heldBack.clear();
+    await configure("concurrency", null);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${mine.id} AND state = 'pending'`);
+    for (let i = 0; i < 3; i++) { await tick(); await idle(); }
+    assert.equal((await ended(mine.id)).request_counts.succeeded, 12);
+    assert.equal(batches.heldBack.size, 0);
+  });
+
+  await t.test("a batch beside open direct calls goes on at a steady pace, in all the room left up to its half, and direct calls get in", async t => {
+    const { customerKey } = await import("../../foldrun-core/src/customer.ts");
+    const keyId = keys[0].slice(0, 8);
+    const idle = () => until(async () => batches.activeBatchCalls(), n => n === 0);
+    const free = () => { for (const go of gated.splice(0)) go(); };
+    t.after(async () => { free(); batches.heldBack.clear(); await configure("concurrency_per_team", null); await configure("concurrency", null); });
+    await configure("concurrency_per_team", 32);
+    await configure("concurrency", 32);
+    await tick();
+    await idle();
+    batches.heldBack.clear();
+    // The defaults: 4 open calls for a customer, 32 for a key.
+    for (const [customer, limit, busy, gets] of [["c0", 4, 0, 2], ["c1", 4, 1, 2], ["c2", 4, 2, 2], ["c3", 4, 3, 1], [null, 32, 8, 16], [null, 32, 16, 16]] as const) {
+      const name = `${busy} of ${limit} open`;
+      const headers = { "x-api-key": keys[0], "content-type": "application/json", ...(customer ? { "x-foldrun-customer": customer } : {}) };
+      const open: { ok: boolean; release: () => Promise<void> }[] = [];
+      for (let i = 0; i < busy; i++) open.push(await door.takeSlot(customer ? `cust-${customerKey(tenant, customer)}` : keyId, limit));
+      assert.ok(open.every(s => s.ok));
+      const r = await fetch(root, { method: "POST", headers, body: JSON.stringify({ requests: Array.from({ length: gets * 4 }, (_, i) => item("steady" + i, params("gated"))) }) });
+      const b = await r.json();
+      assert.equal(r.status, 200, JSON.stringify(b));
+      const hold = () => batches.heldBack.get(customer ? `customer:${tenant}/${customer}` : "key:" + keyId);
+      for (let round = 0; round < 3; round++) {
+        // No hold is ended by hand and no time passes: what finished made the room.
+        await tick();
+        await until(async () => batches.activeBatchCalls(), n => n === gets);
+        await until(async () => gated.length, n => n === gets);
+        const h = hold();
+        assert.ok(h, `${name}: the rest wait`);
+        h.until = Date.now() - 1;
+        await tick();
+        await until(async () => batches.activeBatchCalls(), n => n === gets);
+        assert.equal(gated.length, gets, `${name}: never more than its half`);
+        assert.equal(hold()!.wait, 2000, `${name}: the wait does not grow while its own calls run`);
+        const direct = await fetch(base + "/v1/messages", { method: "POST", headers, body: JSON.stringify(params("direct call")) });
+        await direct.text();
+        assert.equal(direct.status, busy + gets < limit ? 200 : 429, name);
+        free();
+        await idle();
+        assert.equal(hold(), undefined, `${name}: its own calls ended, so nothing is held`);
+        assert.equal((await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'succeeded'`)).rows[0].n, gets * (round + 1), name);
+      }
+      await tick();
+      await until(async () => gated.length, n => n === gets);
+      free();
+      assert.equal((await ended(b.id)).request_counts.succeeded, gets * 4);
+      // Everything the batch held is given back: the limit is whole again.
+      for (const s of open.splice(0)) await s.release();
+      const key = customer ? `cust-${customerKey(tenant, customer)}` : keyId;
+      for (const [k, n] of [[key, limit], [`batch:${key}`, limit / 2]] as const) {
+        await idle();
+        const all = await Promise.all(Array.from({ length: n }, () => door.takeSlot(k, n)));
+        for (const s of all) await s.release();
+        assert.ok(all.every(s => s.ok), `${name}: ${k}`);
+      }
+    }
+  });
+
+  await t.test("a no-room settlement repeated after another worker claimed the item changes nothing", async t => {
+    await tick();
+    const b = await create([item("late")]);
+    const gate = Promise.withResolvers<void>();
+    t.after(() => { gate.resolve(); batches.heldBack.clear(); });
+    const query = pg.Client.prototype.query;
+    let writer: pg.Client | undefined, lost = 0;
+    t.mock.method(pg.Client.prototype, "query", function (this: pg.Client, ...args: [string | { text: string }]) {
+      const statement = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
+      if (!lost && /^update "message_batch_requests" set "state"/.test(statement) && !/returning/.test(statement)) writer = this;
+      if (!lost && writer === this && /^commit$/i.test(statement)) {
+        lost++;
+        // The write landed; its answer did not. Before it is repeated, the item is claimed again.
+        return Promise.resolve(Reflect.apply(query, this, args)).then(async () => {
+          batches.heldBack.clear();
+          await Reflect.apply(query, this, [`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = '${b.id}'`]);
+          await batches.tickMessageBatches(60000, async () => { await gate.promise; return { status: 200, body: { type: "message" } }; });
+          throw new Error("connection terminated");
+        });
+      }
+      return Reflect.apply(query, this, args);
+    });
+    await batches.tickMessageBatches(60000, async () => ({ status: 429, body: { type: "error", error: { code: "key_rate" } } }));
+    // The item's own state: one call is active before the second claim lands too.
+    const seen = async () => (await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows[0];
+    const row = await until(seen, r => r.attempts === 2);
+    assert.deepEqual(row, { state: "running", attempts: 2 }, "the second claim still holds the item");
+    gate.resolve();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
   });
 
   await t.test("a cached media read keeps its measured charge across overload, failure and reuse", async t => {
@@ -801,7 +1017,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
         const pool = db.db()!;
         const connect = pool.connect;
         t.mock.method(pool, "connect", function (this: typeof pool, ...args: []) {
-          if (!injected && attempt.getStore() && seen.includes(prompt)) {
+          // Only a connect() someone awaits: pool.query() calls connect(callback) and drops what it returns, so a
+          // rejection there reaches nobody and fails the test as an unhandled one.
+          if (!injected && !args.length && attempt.getStore() && seen.includes(prompt)) {
             injected = true;
             return Promise.reject(lost);
           }
@@ -1186,7 +1404,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     });
     await polling;
     assert.equal(calls, 0);
-    assert.deepEqual((await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows, [{ state: "pending", attempts: 0 }]);
+    assert.deepEqual((await orm.execute(sql`SELECT state, busy_retries FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows, [{ state: "pending", busy_retries: 0 }]);
     // The gateway timestamps the retry and Postgres decides when it is due.
     await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND retry_at <= now()`), r => !!r.rowCount);
     await tick();
@@ -1230,7 +1448,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await tx.execute(sql`SELECT 1 FROM model_usage WHERE id = ${locked} FOR UPDATE`);
       // Keep login maintenance blocked even after the unlocked hold settles.
       await tx.execute(sql`LOCK TABLE message_batch_login_settlements IN ACCESS EXCLUSIVE MODE`);
-      await Promise.race([tick(), delay(5000, undefined, { ref: false }).then(() => assert.fail("maintenance blocked the poll"))]);
+      await Promise.race([poll(), delay(5000, undefined, { ref: false }).then(() => assert.fail("maintenance blocked the poll"))]);
       assert.equal((await ended(b.id)).request_counts.succeeded, 1);
       assert.deepEqual((await tx.execute(sql`SELECT status FROM model_usage WHERE id IN (${locked}, ${available}) ORDER BY id`)).rows,
         [{ status: "open" }, { status: "closed" }]);

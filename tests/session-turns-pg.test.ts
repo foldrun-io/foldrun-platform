@@ -28,11 +28,16 @@ if (!url) {
     fs.writeFileSync(path.join(root, T, "workspaces/desk/AGENTS.md"), "---\nname: desk\n---\n");
     const { migrate } = await import("../src/db.ts");
     await migrate();
+    // The people the sessions belong to: a message is refused when nobody could read it (FOL-611).
+    const { db } = await import("../src/db.ts");
+    for (const [i, id] of ["ana", "bob"].entries())
+      await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, role, owner) VALUES ($1, $2, $3, 'x', 'x', $4, 'editor', $5)`, [`${id}-${T}`, `${id}@${T}.test`, T, new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), i === 0]);
   });
   after(async () => {
     const { deleteTenantSessionMessages } = await import("../src/session-messages.ts");
     await deleteTenantSessionMessages(T);
     const { db } = await import("../src/db.ts");
+    await db()?.query(`DELETE FROM users WHERE tenant=$1`, [T]);
     await db()?.end();
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -48,35 +53,35 @@ if (!url) {
     const { sendSessionMessage, listSessionMessages } = await import("../src/session-messages.ts");
     const { admitSessionTurn, admissionProblem } = await import("../src/session-turns.ts");
     const W = "desk";
-    await registerSession({ tenant: T, workspace: W, context: "code-cloud1", owner: "ana" });
-    await registerSession({ tenant: T, workspace: W, context: "code-lap1", owner: "ana" });
+    await registerSession({ tenant: T, workspace: W, context: "code-cloud1", owner: `ana-${T}` });
+    await registerSession({ tenant: T, workspace: W, context: "code-lap1", owner: `ana-${T}` });
     // Admission: the owner only, never a test, never an unregistered id.
-    assert.equal(await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: "ana", test: false }), null);
-    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: "bob", test: false }))?.status, 403);
+    assert.equal(await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: `ana-${T}`, test: false }), null);
+    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: `bob-${T}`, test: false }))?.status, 403);
     assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: null, test: false }))?.status, 403);
-    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: "ana", test: true }))?.status, 400);
-    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-legacy", person: "ana", test: false }))?.status, 409);
+    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-cloud1", person: `ana-${T}`, test: true }))?.status, 400);
+    assert.equal((await admissionProblem({ tenant: T, workspace: W, context: "code-legacy", person: `ana-${T}`, test: false }))?.status, 409);
 
     const ctx = { id: "code-cloud1", key: "k1", session: true };
     writeRun(T, W, { id: "run-turn", flow: "adhoc:coder", status: "running", startedAt: new Date().toISOString(), finishedAt: null, steps: [step()], context: ctx } as never);
     writeRun(T, W, { id: "run-other", flow: "adhoc:coder", status: "running", startedAt: new Date().toISOString(), finishedAt: null, steps: [step()], context: { id: "code-cloud1", key: "k1" } } as never);
     const live = () => true;
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn", context: "code-cloud1", owner: "ana", ownerName: "ana@example.com", replies: "platform", startOutside: false }, live);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn", context: "code-cloud1", owner: `ana-${T}`, ownerName: "ana@example.com", replies: "platform", startOutside: false }, live);
     // One live turn per session: a second is refused while the first runs, taken once it ended.
     const { SessionBusy } = await import("../src/session-turns.ts");
-    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn2", context: "code-cloud1", owner: "ana", ownerName: "a", replies: null, startOutside: null }, live), SessionBusy);
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn", context: "code-cloud1", owner: "ana", ownerName: "a", replies: null, startOutside: null }, live);
+    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn2", context: "code-cloud1", owner: `ana-${T}`, ownerName: "a", replies: null, startOutside: null }, live), SessionBusy);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-turn", context: "code-cloud1", owner: `ana-${T}`, ownerName: "a", replies: null, startOutside: null }, live);
     // An admission whose run has no record yet still holds the session (another start between admission and run).
-    await registerSession({ tenant: T, workspace: W, context: "code-pend", owner: "ana" });
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: "ana", ownerName: "a", replies: null, startOutside: null }, () => null);
-    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend2", context: "code-pend", owner: "ana", ownerName: "a", replies: null, startOutside: null }, () => null), SessionBusy);
+    await registerSession({ tenant: T, workspace: W, context: "code-pend", owner: `ana-${T}` });
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: `ana-${T}`, ownerName: "a", replies: null, startOutside: null }, () => null);
+    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend2", context: "code-pend", owner: `ana-${T}`, ownerName: "a", replies: null, startOutside: null }, () => null), SessionBusy);
     // A start recovered under its run id is admitted as asked now (replies off here), never as the interrupted one was.
     const { sessionTurnOf: turnOf, SessionMoved } = await import("../src/session-turns.ts");
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: "ana", ownerName: "a", replies: "platform", startOutside: null }, () => null);
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: "ana", ownerName: "a", replies: null, startOutside: null }, () => null);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: `ana-${T}`, ownerName: "a", replies: "platform", startOutside: null }, () => null);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-pend1", context: "code-pend", owner: `ana-${T}`, ownerName: "a", replies: null, startOutside: null }, () => null);
     assert.equal((await turnOf(T, "run-pend1"))!.replies, null);
     // Someone not the owner (the name now another's) is refused under the project's lock.
-    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-x", context: "code-pend", owner: "bob", ownerName: "b", replies: null, startOutside: null }, () => false), SessionMoved);
+    await assert.rejects(admitSessionTurn({ tenant: T, workspace: W, runId: "run-x", context: "code-pend", owner: `bob-${T}`, ownerName: "b", replies: null, startOutside: null }, () => false), SessionMoved);
 
     resetOperatorMemory();
     const proxy = await startEgressProxy(0);
@@ -93,9 +98,9 @@ if (!url) {
       const clean = await sendSessionMessage({ ...base, text: "api.ts moved", outside: false });
       // No grant yet: it waits for the person.
       assert.deepEqual(await inbox(turn), []);
-      await grantTrust({ tenant: T, workspace: W, direction: "in", holder: "code-cloud1", other: "code-lap1", by: "ana" });
+      await grantTrust({ tenant: T, workspace: W, direction: "in", holder: "code-cloud1", other: "code-lap1", by: `ana-${T}` });
       assert.deepEqual(await inbox(turn), [], "one side alone is not enough");
-      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-lap1", other: "code-cloud1", by: "ana" });
+      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-lap1", other: "code-cloud1", by: `ana-${T}` });
       // An ordinary run under the session's id, and a test lease, take nothing.
       assert.deepEqual(await inbox(other), []);
       assert.deepEqual(await inbox(testLease), []);
@@ -117,12 +122,16 @@ if (!url) {
       // session_send from the turn: refused without the outbound grant, then sent as the session, from the cloud, outside.
       await assert.rejects(httpChannel(turn.url)!.report!("hello", "code-lap1"), /may not write to code-lap1 unasked/);
       await assert.rejects(httpChannel(other.url)!.report!("hello", "code-lap1"), /not one/);
-      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-cloud1", other: "code-lap1", by: "ana" });
+      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-cloud1", other: "code-lap1", by: `ana-${T}` });
       assert.deepEqual(await httpChannel(turn.url)!.report!("tests pass", "code-lap1"), { to: "code-lap1" });
       const there = await listSessionMessages(T, W, "code-lap1", { waiting: true });
       assert.equal(there.length, 1);
-      assert.deepEqual({ from: there[0]!.from, sender: there[0]!.sender, fromContext: there[0]!.fromContext, place: there[0]!.fromPlace, outside: there[0]!.outside }, { from: "ana@example.com", sender: "user:ana", fromContext: "code-cloud1", place: "cloud", outside: true });
+      assert.deepEqual({ from: there[0]!.from, sender: there[0]!.sender, fromContext: there[0]!.fromContext, place: there[0]!.fromPlace, outside: there[0]!.outside }, { from: "ana@example.com", sender: `user:ana-${T}`, fromContext: "code-cloud1", place: "cloud", outside: true });
       await assert.rejects(httpChannel(testLease.url)!.report!("x", "code-lap1"), /test run/);
+      // Allowed ahead, but nobody could ever read it there (FOL-611): refused with why, never "Delivered".
+      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-cloud1", other: "code-nowhere", by: `ana-${T}` });
+      await assert.rejects(httpChannel(turn.url)!.report!("hello", "code-nowhere"), /no session code-nowhere is known in this project — nothing was sent/);
+      assert.deepEqual(await listSessionMessages(T, W, "code-nowhere"), [], "and nothing is stored");
       await turn.release();
       await other.release();
       await testLease.release();
@@ -139,18 +148,18 @@ if (!url) {
     const { sendSessionMessage, listSessionMessages, claimSessionMessages, bindSessionMessages } = await import("../src/session-messages.ts");
     const { admitSessionTurn, answerSessionTurn, sessionTurnOf, REPLY_LEAD } = await import("../src/session-turns.ts");
     const W = "desk";
-    for (const c of ["code-b", "code-friend", "code-stranger", "code-wrote", "code-replier", "code-half"]) await registerSession({ tenant: T, workspace: W, context: c, owner: "ana" });
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-b", context: "code-b", owner: "ana", ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
+    for (const c of ["code-b", "code-friend", "code-stranger", "code-wrote", "code-replier", "code-half"]) await registerSession({ tenant: T, workspace: W, context: c, owner: `ana-${T}` });
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-b", context: "code-b", owner: `ana-${T}`, ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
     const trust = async (o: string) => {
-      await grantTrust({ tenant: T, workspace: W, direction: "in", holder: "code-b", other: o, by: "ana" });
-      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-b", other: o, by: "ana" });
+      await grantTrust({ tenant: T, workspace: W, direction: "in", holder: "code-b", other: o, by: `ana-${T}` });
+      await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-b", other: o, by: `ana-${T}` });
     };
     await trust("code-friend");
     await trust("code-wrote");
     await trust("code-legacy");
     await trust("code-replier");
     // Allowed to write to it, but its messages are not taken unasked: not trusted, so not answered unasked.
-    await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-b", other: "code-half", by: "ana" });
+    await grantTrust({ tenant: T, workspace: W, direction: "out", holder: "code-b", other: "code-half", by: `ana-${T}` });
     const send = (from: string, text: string) => sendSessionMessage({ tenant: T, workspace: W, context: "code-b", sender: "key:k", senderName: "x", fromContext: from, text });
     const ids = [
       (await send("code-friend", "q1")).id,
@@ -179,21 +188,21 @@ if (!url) {
     assert.ok((await sessionTurnOf(T, "run-b"))!.answeredAt);
 
     // replies: null — the client answers; a failed or stopped turn answers nobody.
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-c", context: "code-b", owner: "ana", ownerName: "Ana", replies: null, startOutside: null }, () => false);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-c", context: "code-b", owner: `ana-${T}`, ownerName: "Ana", replies: null, startOutside: null }, () => false);
     const q = (await send("code-friend", "again")).id;
     await claimSessionMessages(T, W, "code-b", [q], "claim-c");
     await bindSessionMessages(T, "claim-c", "run-c");
     await answerSessionTurn(T, W, { id: "run-c", status: "completed", steps: [step("x", "completed")] } as never);
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-d", context: "code-b", owner: "ana", ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-d", context: "code-b", owner: `ana-${T}`, ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
     await answerSessionTurn(T, W, { id: "run-d", status: "failed", steps: [step("partial", "failed")] } as never);
     assert.equal((await listSessionMessages(T, W, "code-friend")).length, 1);
 
     // The recipient's waiting limit holds for an answer as for any send; and a grant revoked before the answer is
     // written stops it, though the sender was read as trusted.
     const { WAITING_MAX } = await import("../src/session-messages.ts");
-    await registerSession({ tenant: T, workspace: W, context: "code-full", owner: "ana" });
+    await registerSession({ tenant: T, workspace: W, context: "code-full", owner: `ana-${T}` });
     await trust("code-full");
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-e", context: "code-b", owner: "ana", ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-e", context: "code-b", owner: `ana-${T}`, ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
     const qe = (await send("code-full", "full?")).id;
     await claimSessionMessages(T, W, "code-b", [qe], "claim-e");
     await bindSessionMessages(T, "claim-e", "run-e");
@@ -201,8 +210,8 @@ if (!url) {
     await answerSessionTurn(T, W, { id: "run-e", status: "completed", steps: [step("done", "completed")] } as never);
     assert.equal((await listSessionMessages(T, W, "code-full", { limit: 200 })).length, WAITING_MAX, "no 101st");
     // A sandbox: own job's reply is not the turn's answer.
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-f", context: "code-b", owner: "ana", ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
-    await registerSession({ tenant: T, workspace: W, context: "code-g", owner: "ana" });
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-f", context: "code-b", owner: `ana-${T}`, ownerName: "Ana", replies: "platform", startOutside: null }, () => false);
+    await registerSession({ tenant: T, workspace: W, context: "code-g", owner: `ana-${T}` });
     await trust("code-g");
     const qf = (await send("code-g", "hi")).id;
     await claimSessionMessages(T, W, "code-b", [qf], "claim-f");
@@ -211,9 +220,9 @@ if (!url) {
     assert.match((await listSessionMessages(T, W, "code-g"))[0]!.text, /the turn's answer$/);
     // The hourly pass never releases a turn still going, however old; an ended one past three days is given up.
     const { sweepSessionTurns } = await import("../src/session-turns.ts");
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-old-live", context: "code-oldlive", owner: "ana", ownerName: "A", replies: "platform", startOutside: null }, () => false).catch(() => {});
-    await registerSession({ tenant: T, workspace: W, context: "code-oldlive", owner: "ana" });
-    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-old-live", context: "code-oldlive", owner: "ana", ownerName: "A", replies: "platform", startOutside: null }, () => false);
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-old-live", context: "code-oldlive", owner: `ana-${T}`, ownerName: "A", replies: "platform", startOutside: null }, () => false).catch(() => {});
+    await registerSession({ tenant: T, workspace: W, context: "code-oldlive", owner: `ana-${T}` });
+    await admitSessionTurn({ tenant: T, workspace: W, runId: "run-old-live", context: "code-oldlive", owner: `ana-${T}`, ownerName: "A", replies: "platform", startOutside: null }, () => false);
     await db()!.query(`UPDATE session_turns SET created_at = now() - interval '5 days' WHERE tenant=$1 AND run_id='run-old-live'`, [T]);
     await sweepSessionTurns((t, w, id) => (t === T && id === "run-old-live" ? ({ id, status: "running", steps: [] } as never) : null));
     assert.equal((await sessionTurnOf(T, "run-old-live"))!.answeredAt, null, "a live turn keeps its session");
@@ -225,12 +234,12 @@ if (!url) {
     const { registerSession, grantTrust, sessionOwner, listTrust } = await import("../src/code-sessions.ts");
     const { admitSessionTurn, sessionTurnOf } = await import("../src/session-turns.ts");
     const { renameWorkspaceSessionMessages, deleteWorkspaceSessionMessages } = await import("../src/session-messages.ts");
-    await registerSession({ tenant: T, workspace: "old", context: "code-m", owner: "ana" });
-    await grantTrust({ tenant: T, workspace: "old", direction: "in", holder: "code-m", other: "code-n", by: "ana" });
-    await admitSessionTurn({ tenant: T, workspace: "old", runId: "run-m", context: "code-m", owner: "ana", ownerName: "Ana", replies: null, startOutside: null }, () => false);
+    await registerSession({ tenant: T, workspace: "old", context: "code-m", owner: `ana-${T}` });
+    await grantTrust({ tenant: T, workspace: "old", direction: "in", holder: "code-m", other: "code-n", by: `ana-${T}` });
+    await admitSessionTurn({ tenant: T, workspace: "old", runId: "run-m", context: "code-m", owner: `ana-${T}`, ownerName: "Ana", replies: null, startOutside: null }, () => false);
     await renameWorkspaceSessionMessages(T, "old", "new");
     assert.equal(await sessionOwner(T, "old", "code-m"), null, "a project made again under the old name has no owner");
-    assert.equal(await sessionOwner(T, "new", "code-m"), "ana");
+    assert.equal(await sessionOwner(T, "new", "code-m"), `ana-${T}`);
     assert.equal((await listTrust(T, "new", "code-m")).length, 1);
     assert.equal((await sessionTurnOf(T, "run-m"))!.workspace, "new");
     await deleteWorkspaceSessionMessages(T, "new");

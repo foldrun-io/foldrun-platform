@@ -302,6 +302,7 @@ async function transferProjectHistory(tx: Db, move: MoveOffer) {
     UPDATE session_messages SET claim_token=NULL, claimed_run=NULL, claimed_at=NULL
     WHERE tenant=${source} AND workspace=${project}
   `);
+  await tx.execute(sql`DELETE FROM platform_marks WHERE tenant=${source} AND kind='session-read' AND starts_with(key, ${project + "/"})`);
   await tx.execute(sql`
     UPDATE session_turns SET answered_at=coalesce(answered_at,now()) WHERE tenant=${source} AND workspace=${project}
   `);

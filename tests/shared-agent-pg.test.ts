@@ -1208,6 +1208,80 @@ if (!url) {
     assert.equal(s.turns[0]!.status, "failed");
   });
 
+  test("a turn's work is kept however full the organization is; what the shared code replaced makes room, and nothing else does (FOL-646)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const zlib = await import("node:zlib");
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, keepSharedTree } = await sa();
+    const snaps = await import("../src/snapshots.ts");
+    const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "full";
+    const Q = `${T}k`;
+    const tree = (text: string) => packSnapshot([{ path: "a.txt", mode: 0o644, content: Buffer.from(text) }]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-full-"));
+    const runs = new Map<string, { status: string; answer: string | null }>();
+    const turn = async (n: number) => {
+      const runId = `full-${n}-${T}`;
+      await reserveSharedTurn(Q, W, { author: "ana", prompt: `t${n}`, runId });
+      runs.set(runId, { status: "completed", answer: "done" });
+      const before = (await readSharedAgent(Q, W)).snapshot;
+      if (before) await snaps.pinSnapshotToRun(Q, W, before, runId);
+      const file = path.join(dir, `${n}.tar`);
+      fs.writeFileSync(file, zlib.gunzipSync(tree(`revision ${n}`).archive));
+      await keepSharedTree(Q, W, runId, file);
+      await finishSharedTurns(Q, W, finisher(runs, new Set(["ana"])));
+      return readSharedAgent(Q, W);
+    };
+    const q = { ...snaps.SNAPSHOT_QUOTA };
+    try {
+      // Another project's folder that no run used, and one a person's own run keeps: neither may be taken for room.
+      await snaps.saveSnapshot(Q, "own", tree("loose").archive);
+      await snaps.saveSnapshot(Q, "own", tree("used").archive);
+      await snaps.pinSnapshotToRun(Q, "own", tree("used").sha256, "run-own");
+      snaps.SNAPSHOT_QUOTA.count = 1;
+      snaps.SNAPSHOT_QUOTA.bytes = 1;
+      for (let n = 1; n <= 3; n++) {
+        const s = await turn(n);
+        assert.equal(s.revision, n, `turn ${n} moved the code though the organization is full`);
+        assert.equal(s.snapshot, tree(`revision ${n}`).sha256);
+        assert.equal(s.turns.at(-1)!.note, null);
+      }
+      const kept = async () => ((await db()!.query(`SELECT workspace, sha256 FROM snapshots WHERE tenant=$1`, [Q])).rows as { workspace: string; sha256: string }[]).map((r) => `${r.workspace}/${r.sha256}`).sort();
+      const id = (w: string, t: string) => `${w}/${tree(t).sha256}`;
+      assert.deepEqual(await kept(), [id(W, "revision 1"), id(W, "revision 2"), id(W, "revision 3"), id("own", "loose"), id("own", "used")].sort(), "just replaced: left alone for an hour");
+      await db()!.query(`UPDATE snapshots SET expires_at = expires_at - interval '2 hours' WHERE tenant=$1 AND workspace=$2 AND expires_at < now() + interval '30 days'`, [Q, W]);
+      // A replaced revision a run outside the shared session also uses is kept.
+      await snaps.pinSnapshotToRun(Q, W, tree("revision 2").sha256, "run-own-2");
+      assert.equal((await turn(4)).revision, 4);
+      assert.deepEqual(await kept(), [id(W, "revision 2"), id(W, "revision 3"), id(W, "revision 4"), id("own", "loose"), id("own", "used")].sort(), "the oldest replaced revision went; the code of the turn that just ended, and everything else, stayed");
+      await assert.rejects(snaps.getSnapshot(Q, W, tree("revision 1").sha256).then((r) => assert.ok(r)));
+      // A new upload is still refused, before anything runs. Revision 3 is old enough to go, but that would not make the
+      // room (one unused folder is already the most): nothing goes for an upload that is refused all the same.
+      await db()!.query(`UPDATE snapshots SET expires_at = now() + interval '5 days' WHERE tenant=$1 AND workspace=$2 AND sha256=$3`, [Q, W, tree("revision 3").sha256]);
+      const all = await kept();
+      await assert.rejects(snaps.saveSnapshot(Q, "own", tree("one more").archive), snaps.SnapshotRefused);
+      assert.deepEqual(await kept(), all, "every record is still there");
+      for (const n of [2, 3, 4]) assert.equal((await snaps.snapshotEntries(Q, W, tree(`revision ${n}`).sha256)).length, 1, `and revision ${n}'s archive`);
+      // Were the bytes all that is short, and it enough, it goes and the upload is stored.
+      snaps.SNAPSHOT_QUOTA.count = 50;
+      snaps.SNAPSHOT_QUOTA.bytes = (await snaps.getSnapshot(Q, "own", tree("loose").sha256))!.bytes + (await snaps.getSnapshot(Q, "own", tree("used").sha256))!.bytes + (await snaps.getSnapshot(Q, W, tree("revision 2").sha256))!.bytes + tree("enough").bytes;
+      await snaps.saveSnapshot(Q, "own", tree("enough").archive);
+      assert.deepEqual(await kept(), [...all.filter((x) => x !== id(W, "revision 3")), id("own", "enough")].sort());
+      await db()!.query(`DELETE FROM snapshots WHERE tenant=$1 AND workspace='own' AND sha256=$2`, [Q, tree("enough").sha256]);
+      snaps.SNAPSHOT_QUOTA.count = 2;
+      snaps.SNAPSHOT_QUOTA.bytes = 1000;
+      await db()!.query(`DELETE FROM snapshots WHERE tenant=$1 AND workspace=$2 AND sha256=ANY($3)`, [Q, W, [tree("revision 2").sha256, tree("revision 3").sha256]]);
+      await snaps.saveSnapshot(Q, "own", tree("one more").archive);
+      assert.ok(await snaps.getSnapshot(Q, "own", tree("one more").sha256), "the current shared code takes no place in the count");
+    } finally {
+      Object.assign(snaps.SNAPSHOT_QUOTA, q);
+      await snaps.deleteTenantSnapshots(Q);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("the agent moves with a renamed project and goes with a deleted one; a new project of the name starts empty", async () => {
     const { publishSharedRevision, readSharedAgent } = await sa();
     const { renameWorkspaceSessionMessages, deleteWorkspaceSessionMessages } = await import("../src/session-messages.ts");

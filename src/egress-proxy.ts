@@ -121,6 +121,7 @@ import { readRun } from "../../foldrun-core/src/store.ts";
 import { runPlatformHooks, type LeaseHooks, type PlatformHookResult } from "../../foldrun-core/src/platform-hooks.ts";
 import { cloudJobParent } from "../../foldrun-core/src/conversation.ts";
 import { sendSessionMessage, SessionMessagesUnavailable, TooManyWaiting } from "./session-messages.ts";
+import { NoRecipient } from "./code-sessions.ts";
 import { NoGrant, sendFromTurn, sessionTurnOf, takeForTurn } from "./session-turns.ts";
 import { mintVendorCredential, revokeVendorCredentialsForLease, saveVendorCredential, vendorCredentialStore, type VendorCredential } from "./vendor-egress-credentials.ts";
 import {
@@ -2704,6 +2705,7 @@ async function handleOperator(
         await sendFromTurn(turn, body.to, text);
       } catch (err) {
         if (err instanceof NoGrant) return deny(403, `operator: ${err.message}`);
+        if (err instanceof NoRecipient) return deny(err.status, `operator: ${err.message}`);
         if (err instanceof TooManyWaiting) return deny(409, "operator: that session already has too many messages waiting");
         if (err instanceof SessionMessagesUnavailable) return deny(503, "operator: session messages are unavailable");
         if ((err as { status?: number }).status === 404) return deny(404, "operator: this project is no longer there");

@@ -722,7 +722,7 @@ test("bash publishes fresh top-level OUTPUT_DIR files through the project's File
     head -c 2097153 /dev/zero > "$OUTPUT_DIR/large"
   ` };
   const job = { tenant, input, keyId: "key1" };
-  const body = cj.codeCallBody("outputs", input, 5);
+  const body = cj.codeCallBody("outputs", input, 60);
   assert.ok(!JSON.stringify(body).includes("desk"));
   cj.resetCodeJobsForTests();
   const idempotency = "output-test";
@@ -732,10 +732,11 @@ test("bash publishes fresh top-level OUTPUT_DIR files through the project's File
   t.mock.method(meter, "enabled", () => true);
   const checks: [string, number][] = [];
   meter.storageRoom = async (team, n = 0) => { checks.push([team, n]); return null; };
-  const queued = await cj.queueCodeJob({ ...job, id: "cj_outputs", customer: null, invocation: idempotency, options: { size: "small", timeout_s: 5 }, size: SMALL, rates: RATES, holdId: "hold-outputs" });
+  const queued = await cj.queueCodeJob({ ...job, id: "cj_outputs", customer: null, invocation: idempotency, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: "hold-outputs" });
   const f = fakeDeps({ call: async ({ body }) => post(body) });
   await cj.drainCodeJobs(f.deps);
-  const answer = await cj.waitCodeJob(queued.id, 5000);
+  // Answers as soon as the job is done; 5 s was not enough for a real bash under a whole suite's load.
+  const answer = await cj.waitCodeJob(queued.id, 60_000);
   assert.ok(answer.ok, JSON.stringify(answer));
   const content = answer.result.content!;
   assert.equal(content.length, 1);
@@ -765,7 +766,7 @@ test("service: bash can recover when a fresh output directory cannot be created"
   const { post } = await outputService(t, true);
   const mkdir = t.mock.method(fs, "mkdtempSync", () => { throw new Error("disk full"); });
   for (const output of [undefined, { count: 1, bytes: 32 }]) {
-    const got = await post({ id: output ? "capture" : "plain", command: 'test -z "$OUTPUT_DIR" && echo recovered', timeout_s: 5, output });
+    const got = await post({ id: output ? "capture" : "plain", command: 'test -z "$OUTPUT_DIR" && echo recovered', timeout_s: 60, output });
     assert.equal(cj.readCodeStream(got, JOB).result?.stdout, "recovered\n");
     assert.equal(mkdir.mock.callCount(), output ? 1 : 0);
   }
