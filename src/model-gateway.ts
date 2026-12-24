@@ -36,7 +36,7 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type ClaudeTerms, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
+import { bedrockOffer, claudePoolFirst, managedBedrock, notBelow } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
 import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
@@ -1719,7 +1719,7 @@ async function admit(
   // card takes the list's: a long prompt is never sold as a short one.
   const listed = offer && paidRoutes ? deps.price(provider, offer.model) : null;
   const onList = listed ? soldAt(listed, chargeMargin()) : null;
-  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: onList.over }, api: (apiRoute && onList) || null } : null;
+  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: notBelow(onList.over, offer.price) }, api: (apiRoute && onList) || null } : null;
   const priced = offer && cards ? { ...offer, price: cards.api ? dearer(cards.bedrock, cards.api) : cards.bedrock } : offer;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, priced)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);

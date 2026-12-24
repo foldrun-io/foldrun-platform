@@ -32,3 +32,21 @@ test("before the margin, and Bedrock's only when the door would use it", () => {
   process.env.WB = "1"; assert.equal(per(p().input), 2.2, "on: Bedrock's cost, not the sell rate");
   assert.deepEqual([per(p().output), per(p().cacheRead), per(p().cacheWrite), per(p().over?.input), p().over?.overPromptTokens], [11, 0.11, 2.75, 4.4, 100000]);
 });
+
+test("an approval with no long prompt card takes the list's, never the short price", () => {
+  process.env.WB = "1";
+  const { over: _none, ...short } = approval;
+  settings.setBedrockSnapshotForTest(inv, { value: JSON.stringify({ [id]: short }), version: 2 });
+  const p = () => platform.modelPrice!("anthropic", "claude-sonnet-5-6")!;
+  assert.equal(p().over, undefined, "no card anywhere: none made up");
+  const long = { overPromptTokens: 100000, inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 0.5, cacheWritePerMTok: 12.5 };
+  Object.assign(billing(), { modelPrice: () => ({ ...list, over: long }) });
+  try {
+    assert.deepEqual([per(p().input), per(p().over?.input), per(p().over?.output), p().over?.overPromptTokens], [2.2, 10, 50, 100000]);
+    // A list whose long rate is below the approval's own short one never makes a long prompt cheaper.
+    Object.assign(billing(), { modelPrice: () => ({ ...list, over: { ...long, inputPerMTok: 2.1, cacheReadPerMTok: null } }) });
+    assert.deepEqual([per(p().over?.input), per(p().over?.output), per(p().over?.cacheRead)], [2.2, 50, 0.11]);
+  } finally {
+    Object.assign(billing(), { modelPrice: () => list });
+  }
+});
