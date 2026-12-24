@@ -1543,7 +1543,7 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute };
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute; /** Held on a period's credits, at the discount. */ credits?: true };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).

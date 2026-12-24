@@ -155,6 +155,7 @@ import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
+import { billing } from "./billing.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
 
 function leaseFileAccess(lease: Lease): FileAccess | undefined {

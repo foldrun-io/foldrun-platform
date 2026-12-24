@@ -827,10 +827,9 @@ export async function recordRunCost(
         })()
       : {}),
   };
-  // Drawn as the run was admitted: on both kinds of credit, but the tokens a
-  // step billed itself (Claude at the real price) on top-up alone.
+  // The whole of it drawn as the run was admitted: on both kinds of credit.
   const write = billing().appendCharge;
-  const landed = write ? await write(tenant, entry, { topUpOnlyUsd: price.modelUsd, startedAt: attribution?.startedAt }) : (await append(tenant, entry)) ? entry : null;
+  const landed = write ? await write(tenant, entry, { startedAt: attribution?.startedAt }) : (await append(tenant, entry)) ? entry : null;
   if (landed && !databaseEnabled()) {
     // Preserve the historical receipt even if an operator later rotates the ledger.
     writeFileWhole(path.join(accountDir(tenant), "billed", runId), runId, true);
