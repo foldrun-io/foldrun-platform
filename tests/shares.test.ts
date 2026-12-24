@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -274,6 +275,51 @@ test("everything in storage/public/ gets a link, written where the next step can
       assert.equal(second.urls["storage/public/gbp/nsw.jpg"], url, "the URL must not churn");
     });
   } finally {
+    if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
+    else process.env.FOLDRUN_PUBLIC_URL = previous;
+  }
+});
+
+test("a large file in storage/public/ is checked and kept from a private copy, never whole; a secret in it still withholds it", async () => {
+  const previous = process.env.FOLDRUN_PUBLIC_URL, tmpBefore = process.env.TMPDIR;
+  process.env.FOLDRUN_PUBLIC_URL = "https://example.test";
+  try {
+    await inTempData(async (root, ws) => {
+      const tmp = path.join(root, "own-tmp");
+      fs.mkdirSync(tmp);
+      process.env.TMPDIR = tmp;
+      const dir = path.join(ws, "storage", "public"), file = path.join(dir, "film.mp4");
+      fs.mkdirSync(dir, { recursive: true });
+      const bytes = crypto.randomBytes(9 * 1024 * 1024);
+      fs.writeFileSync(file, bytes);
+      fs.writeFileSync(path.join(dir, "small.txt"), "small");
+      const seen: string[] = [];
+      const opts = (why: string | null) => ({
+        withhold: (rel: string, b: Buffer) => { seen.push(`${rel} ${b.length}`); return null; },
+        withholdFile: async (rel: string, copy: string, sha: string) => {
+          seen.push(`${rel} copy`);
+          assert.notEqual(copy, file, "a copy nobody writes");
+          // Written again while it is checked: the copy is what was hashed.
+          fs.writeFileSync(file, crypto.randomBytes(9 * 1024 * 1024));
+          assert.equal(crypto.createHash("sha256").update(fs.readFileSync(copy)).digest("hex"), sha);
+          fs.writeFileSync(file, bytes);
+          return why;
+        },
+      });
+      const first = await syncPublicShares("acct", "desk", opts(null));
+      assert.deepEqual(first.added.sort(), ["storage/public/film.mp4", "storage/public/small.txt"]);
+      assert.deepEqual(seen, ["storage/public/film.mp4 copy", "storage/public/small.txt 5"]);
+      const link = (await listShares("acct", "desk")).find((s) => s.path === "storage/public/film.mp4")!;
+      assert.equal(link.checked, crypto.createHash("sha256").update(bytes).digest("hex"));
+      const served = await resolveShare(link.token);
+      assert.ok(served && Buffer.compare((await served.read())!, bytes) === 0, "the link serves the bytes");
+      const second = await syncPublicShares("acct", "desk", opts("it holds the secret CRM_TOKEN"));
+      assert.deepEqual(second.withheld, [{ path: "storage/public/film.mp4", why: "it holds the secret CRM_TOKEN", revoked: 1 }]);
+      assert.equal(await resolveShare(link.token), null);
+      assert.deepEqual(fs.readdirSync(tmp), [], "no copy left");
+    });
+  } finally {
+    if (tmpBefore === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpBefore;
     if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
     else process.env.FOLDRUN_PUBLIC_URL = previous;
   }
