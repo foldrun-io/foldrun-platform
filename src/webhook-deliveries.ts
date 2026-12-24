@@ -46,6 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
+import { faNum, oneLine } from "../../foldrun-core/src/mail-layout.ts";
 import { memberFileContents } from "./data-lock.ts";
 import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -610,16 +611,34 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
   // The CLI's own word for the brand (`koder` on CloudAgent).
   const cli = brandFacts(d.brand).cli;
   const { workspace, subId, base } = d;
+  const description = oneLine(d.description ?? "");   // typed by a customer: never a line of its own
+  if (d.brand === "cloudagent") {
+    // The stored reason is English; the one the platform writes is said in Persian.
+    const days = /^every delivery failed for (\d+) days?/.exec(d.reason)?.[1];
+    const why = days ? `${faNum(days)} روز پشت سر هم هیچ ارسالی به آن موفق نبود` : d.reason;
+    const again = (cmd: string, where: string) => `برای روشن کردن دوباره، ابتدا گیرنده را درست کنید. بعد یکی از ارسال‌ها را دوباره بفرستید یا از ${where} یک پیام آزمایشی بفرستید. با اولین ارسال موفق، وب‌هوک دوباره روشن می‌شود. در ترمینال:\n\n  ${cli} ${cmd}\n`;
+    return subId
+      ? {
+          subject: `یک وب‌هوک سازمان در ${name} خاموش شد`,
+          text: `وب‌هوک ${subId}${description ? ` («${description}»)` : ""} خاموش شد: ${why}. پیام‌ها به نشانی ${d.origin} فرستاده می‌شد.\n\nتا روشن شدن دوباره، رویدادهای آن ثبت می‌شوند اما فرستاده نمی‌شوند.\n\n` +
+            again(`webhooks subscriptions test ${subId}`, "صفحهٔ وب‌هوک‌ها") + (base ? `\nدیدن ارسال‌ها:\n${base}/dashboard/settings?tab=subscriptions#webhook-subscriptions\n` : ""),
+        }
+      : {
+          subject: `وب‌هوک اعلان‌های پروژهٔ «${workspace}» در ${name} خاموش شد`,
+          text: `وب‌هوک اعلان‌های پروژهٔ «${workspace}» خاموش شد: ${why}. پیام‌ها به نشانی ${d.shown} فرستاده می‌شد.\n\nتا روشن شدن دوباره، خبر خطاها و درخواست‌های تأیید این پروژه ثبت می‌شوند اما به آنجا فرستاده نمی‌شوند.\n\n` +
+            again(`notify test --to ${workspace}`, "بخش اعلان‌ها در تنظیمات پروژه") + (base ? `\nدیدن ارسال‌ها:\n${base}/dashboard/${workspace}/notifications#deliveries\n` : ""),
+        };
+  }
   if (subId) {
     return {
       subject: `${name} switched off a webhook subscription (${subId})`,
       text:
-        `The organization's webhook subscription ${subId}${d.description ? ` ("${d.description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
+        `The organization's webhook subscription ${subId}${description ? ` ("${description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
         `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
         `(Webhooks (Out), or \`${cli} webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
         `Changing its URL starts it fresh.\n` +
-        (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=subscriptions#webhook-subscriptions\n` : ""),
+        (base ? `\nSee its deliveries:\n${base}/dashboard/settings?tab=subscriptions#webhook-subscriptions\n` : ""),
     };
   }
   return {
@@ -630,7 +649,7 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
       `To turn it back on, fix the receiver and then either press Redeliver on any delivery, or send a test notification ` +
       `(Project settings → Notifications, or \`${cli} notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
       `Changing the URL in notify: starts it fresh.\n` +
-      (base ? `\nThe deliveries: ${base}/dashboard/${workspace}/notifications#deliveries\n` : ""),
+      (base ? `\nSee the deliveries:\n${base}/dashboard/${workspace}/notifications#deliveries\n` : ""),
   };
 }
 

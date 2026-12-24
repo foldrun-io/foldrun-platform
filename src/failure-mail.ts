@@ -123,6 +123,8 @@ async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark
     const text = flowMailText(brand, write(base ? `${base}/dashboard/${encodeURIComponent(workspace)}/${page}` : ""));
     const r = await sendMail({
       tenant, mail, face: mailFaceOf(brand), to, category: "run-alerts", workspace, ...text,
+      // Sent because the project's notify: reaches nobody: the reader is the flow's owner.
+      reason: brand === "cloudagent" ? `این ایمیل را گرفتید چون مسئول فلوی «${flow.name}» هستید.` : `You got this email because you are the owner of the flow "${flow.name}".`,
       idempotency: { key: `flow-mail:${tenant}:${workspace}:${id.key}`, createdAt: id.at },
     });
     // A clear refusal: the next failure may try again. An unclear end (no
