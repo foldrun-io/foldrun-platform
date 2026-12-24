@@ -110,7 +110,7 @@ test("a stalled crawl read marks just that page and saves the other workers' pro
 test("a covered button and a hidden checkbox fall back to Enter and Space, then vitals survive a stalled load", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-actions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(dir, "engine.mjs"), program("engine.mjs"));
+  for (const f of ["engine.mjs", "refusal.mjs", "feed.mjs"]) fs.writeFileSync(path.join(dir, f), program(f));
   fs.writeFileSync(path.join(dir, "browse.mjs"), program("browse.mjs"));
   const mod = path.join(dir, "node_modules/playwright");
   fs.mkdirSync(mod, { recursive: true });
@@ -243,7 +243,7 @@ test("a vendor download falls back only after the page has aborted, never on a l
 for (const signal of ["disconnected", "crash"]) test(`a mid-action ${signal} ends one call immediately without replay`, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-drop-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const file of ["run.mjs", "browse.mjs", "engine.mjs", "browse-remote.mjs"]) {
+  for (const file of ["run.mjs", "browse.mjs", "engine.mjs", "refusal.mjs", "feed.mjs", "browse-remote.mjs"]) {
     const target = path.join(dir, file);
     fs.writeFileSync(target, program(file));
     const checked = spawnSync(process.execPath, ["--check", target], { encoding: "utf8" });
@@ -258,7 +258,7 @@ for (const signal of ["disconnected", "crash"]) test(`a mid-action ${signal} end
     Object.assign(browser, { isConnected: () => true, newContext: async () => context, version: () => "123" });
     Object.assign(context, { pages: () => [page], addInitScript: async () => {} });
     Object.assign(page, {
-      url: () => "https://example.org/", goto: async () => null, waitForLoadState: async () => {},
+      url: () => "https://example.org/", goto: async () => null, waitForLoadState: async () => {}, evaluate: async () => null,
       isClosed: () => false, keyboard: { press: () => {
         require("node:fs").appendFileSync("calls", "1");
         setImmediate(() => {

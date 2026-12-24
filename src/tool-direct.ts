@@ -9,6 +9,7 @@
 // one a redirect adds). Here: the checks of the body, and the call itself as an outcome for the envelope.
 
 import { SECOND_LIMITS, credentialsIn, debatePrompt, domainAllowed, DEBATE_MAX_TOKENS, RESULT_TEXT_MAX, type SearchResult, type ToolRunners } from "./server-tools.ts";
+import { refusalText } from "./web-refusal.mjs";
 import type { DirectTool, ToolOutcome } from "./tool-calls.ts";
 
 type Json = Record<string, unknown>;
@@ -171,7 +172,7 @@ export async function runFetch(runners: Pick<ToolRunners, "fetchPage">, c: Fetch
   const allow = (u: string) => domainAllowed(u, c.options, "fetch") && credentialsIn(u).every((v) => mine.has(v));
   if (!allow(written)) return { state: "failed", error: { type: "url_not_allowed", message: messageOf("url_not_allowed") }, usage: { requests: 0 } };
   const got = await runners.fetchPage(written, { maxChars, allow, signal }).catch(() => ({ error: "unavailable" as const }));
-  if ("error" in got) return { state: "failed", error: { type: got.error, message: messageOf(got.error) }, usage: { requests: 0 } };
+  if ("error" in got) return { state: "failed", error: { type: got.error, message: "why" in got && got.why ? refusalText(got.why, "a browser tool (POST /v1/browse)") : messageOf(got.error) }, usage: { requests: 0 } };
   const p = got.page;
   return {
     state: "succeeded",
