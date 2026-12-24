@@ -448,7 +448,7 @@ export async function admitTrigger(
             event: "paused",
             headline: `\u23f8 ${flow.name} has paused itself: its work is done`,
             detail: pause.detail,
-            fa: { headline: `⏸ فلو «${flow.name}» کارش را تمام کرد و متوقف شد`, detail: "شرطی که برای پایان این فلو گذاشته‌اید (pause_when) برقرار شد. برای همین دیگر خودکار اجرا نمی‌شود." },
+            fa: { headline: `⏸ فلو «${flow.name}» کارش را تمام کرد و متوقف شد`, detail: "شرطی که برای پایان این فلو گذاشته‌اید (pause_when) برقرار شد. برای همین دیگر خودکار اجرا نمی‌شود. هر وقت کار تازه‌ای بود، یک بار خودتان اجرایش کنید؛ اگر این بار آن شرط برقرار نشود، دوباره خودکار اجرا می‌شود." },
             flow: flow.name,
             runId: pause.runId,
           }),

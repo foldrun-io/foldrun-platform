@@ -46,7 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
-import { faNum } from "../../foldrun-core/src/mail-layout.ts";
+import { faNum, oneLine } from "../../foldrun-core/src/mail-layout.ts";
 import { memberFileContents } from "./data-lock.ts";
 import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -611,6 +611,7 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
   // The CLI's own word for the brand (`koder` on CloudAgent).
   const cli = brandFacts(d.brand).cli;
   const { workspace, subId, base } = d;
+  const description = oneLine(d.description ?? "");   // typed by a customer: never a line of its own
   if (d.brand === "cloudagent") {
     // The stored reason is English; the one the platform writes is said in Persian.
     const days = /^every delivery failed for (\d+) days?/.exec(d.reason)?.[1];
@@ -619,7 +620,7 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
     return subId
       ? {
           subject: `یک وب‌هوک سازمان در ${name} خاموش شد`,
-          text: `وب‌هوک ${subId}${d.description ? ` («${d.description}»)` : ""} خاموش شد: ${why}. پیام‌ها به نشانی ${d.origin} فرستاده می‌شد.\n\nتا روشن شدن دوباره، رویدادهای آن ثبت می‌شوند اما فرستاده نمی‌شوند.\n\n` +
+          text: `وب‌هوک ${subId}${description ? ` («${description}»)` : ""} خاموش شد: ${why}. پیام‌ها به نشانی ${d.origin} فرستاده می‌شد.\n\nتا روشن شدن دوباره، رویدادهای آن ثبت می‌شوند اما فرستاده نمی‌شوند.\n\n` +
             again(`webhooks subscriptions test ${subId}`, "صفحهٔ وب‌هوک‌ها") + (base ? `\nدیدن ارسال‌ها:\n${base}/dashboard/settings?tab=subscriptions#webhook-subscriptions\n` : ""),
         }
       : {
@@ -632,7 +633,7 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
     return {
       subject: `${name} switched off a webhook subscription (${subId})`,
       text:
-        `The organization's webhook subscription ${subId}${d.description ? ` ("${d.description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
+        `The organization's webhook subscription ${subId}${description ? ` ("${description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
         `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
         `(Webhooks (Out), or \`${cli} webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +

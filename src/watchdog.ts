@@ -362,7 +362,7 @@ async function reportRoomWait(tenant: string, workspace: string, run: RunRecord,
       `${first.agent} has waited ${Math.round(waited / 60_000)} minutes — ${first.roomWait!.why}. ` +
       `It keeps its place in line and starts when there is room; nothing is charged while it waits. ` +
       `To start it sooner, ask for less with compute: or allow the organization more compute.`,
-    fa: { headline: `⏳ فلو «${run.flow}» منتظر ظرفیت برای شروع است`, detail: `ایجنت ${first.agent} به مدت ${faNum(Math.round(waited / 60_000))} دقیقه منتظر مانده است. نوبتش محفوظ است، با خالی شدن ظرفیت شروع می‌شود و برای انتظار هزینه‌ای ندارد. برای شروع زودتر، منابع کمتری در compute: بخواهید.` },
+    fa: { headline: `⏳ فلو «${run.flow}» منتظر ظرفیت برای شروع است`, detail: `ایجنت ${first.agent} به مدت ${faNum(Math.round(waited / 60_000))} دقیقه منتظر مانده است. نوبتش محفوظ است، با خالی شدن ظرفیت شروع می‌شود و برای انتظار هزینه‌ای ندارد. برای شروع زودتر، منابع کمتری در compute: بخواهید یا سقف منابع سازمان را بالا ببرید.` },
     flow: run.flow,
     runId: run.id,
   }).catch(() => ({ ok: false, retrying: false }));

@@ -175,3 +175,30 @@ test("a dead grant fails the step quoting a one-click reconnect link, recorded o
       p.close();
     }
   }));
+
+test("a CloudAgent organization's Reconnect opens its own dashboard, and nothing else is a button (FOL-536 review)", () =>
+  withVault(async () => {
+    const { setNewTeamBrand, mailFaceOf } = await import("../src/team-brand.ts");
+    const { platform } = await import("../../foldrun-core/src/platform.ts");
+    const env = { FOLDRUN_PUBLIC_URL: "https://dash.install.test", FOLDRUN_CLOUDAGENT_PUBLIC_URL: "https://dash.persian.test", FOLDRUN_RESEND_API_KEY: "re_test", FOLDRUN_SECRET_KEY: process.env.FOLDRUN_SECRET_KEY ?? "oauth-mail-test-install-key-01234" };
+    const was = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    const file = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/AGENTS.md");
+    fs.writeFileSync(file, "---\nname: desk\nnotify:\n  email: ops@example.com\n---\n");
+    const real = globalThis.fetch, face = platform.mailFace;
+    const sent: { html: string; text: string }[] = [];
+    globalThis.fetch = (async (_u: unknown, init?: RequestInit) => { sent.push(JSON.parse(String(init?.body))); return new Response("{}"); }) as typeof fetch;
+    try {
+      await setNewTeamBrand("acme", "cloudagent");
+      platform.mailFace = async () => mailFaceOf("cloudagent");
+      const link = await noteOAuthRefresh({ tenant: "acme", workspace: "desk" }, "CRM", "invalid_grant: token revoked");
+      assert.match(String(link), /^https:\/\/dash\.persian\.test\/dashboard\/settings\?reconnect=CRM/);
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].html, /href="https:\/\/dash\.persian\.test\/dashboard\/settings\?reconnect=CRM[^>]*padding:10px 20px/);
+      assert.doesNotMatch(sent[0].html + sent[0].text, /dash\.install\.test/);
+    } finally {
+      globalThis.fetch = real;
+      if (face) platform.mailFace = face; else delete platform.mailFace;
+      for (const [k, v] of Object.entries(was)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  }));
