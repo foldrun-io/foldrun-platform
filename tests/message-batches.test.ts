@@ -62,7 +62,7 @@ test("batch items require a positive integer max_tokens", () => {
 test("only foldrun's own refusals wait for room; a provider's 429 still spends a retry", async () => {
   const { catalogError } = await import("../src/error-catalog.ts");
   const says = (message: string, code?: string) => ({ status: 429, body: { type: "error", error: catalogError("rate_limit_error", message, code, 429) } });
-  for (const [code, whose] of [["too_many_open", "key"], ["key_rate", "key"], ["customer_rate", "customer"], ["customer_concurrency", "customer"]]) assert.equal(batches.doorHadNoRoom(says("x", code)), whose, code);
+  for (const [code, whose] of [["too_many_open", "key"], ["key_rate", "key"], ["customer_rate", "customer"], ["customer_concurrency", "customer"]]) assert.deepEqual(batches.doorHadNoRoom(says("x", code)), { whose, calls: code === "too_many_open" || code === "customer_concurrency" }, code);
   assert.ok(!batches.doorHadNoRoom(says("Rate limit reached for gpt-5.5")), "a translated provider's");
   assert.ok(!batches.doorHadNoRoom(says("x", "not_claude_code")));
   assert.ok(!batches.doorHadNoRoom({ status: 429, body: { type: "error", error: { type: "rate_limit_error", message: "busy" } } }), "Anthropic's");
@@ -121,6 +121,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   const signatures: (string | undefined)[] = [];
   const seen: string[] = [];
   const drainReply = Promise.withResolvers<void>();
+  const gated: (() => void)[] = [];
   const provider = http.createServer(async (req, res) => {
     let raw = "";
     for await (const c of req) raw += c;
@@ -152,6 +153,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       return res.end(JSON.stringify({ type: "error", error: { type: "api_error", code: "no_supply_key", message: "provider is busy" } }));
     }
     if (prompt === "shutdown drain") await drainReply.promise;
+    if (prompt === "gated") await new Promise<void>(ok => void gated.push(ok));
     res.setHeader("content-type", "application/json");
     if (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup) await delay(60);
     if ((prompt === "media retry" && seen.filter(s => s === prompt).length === 1) || (prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
@@ -476,7 +478,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(Number((await until(spend, n => n > before) - before).toFixed(6)), 0.00045, "charged once");
   });
 
-  await t.test("a full key: its batch's items are held back, count no request, leave the claims to others and the last slots to its own calls", async t => {
+  await t.test("a full key: its batch's items are held back, count no request, leave the claims to others and half of the room to its own calls", async t => {
     const { rateLimit, rateLimitPeek, rateLimitReset } = await import("../src/cache.ts");
     const keyId = keys[0].slice(0, 8);
     const env = { ...process.env };
@@ -515,22 +517,26 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     }
     assert.equal(await refusals(), 7);
     assert.equal(await used(), 0, "a call turned away for want of a slot is not a request of the minute");
-    // One of the two slots is free: it is the key's own calls', not its batch's.
+    // One of the two slots is free: the batch takes it, for half of two is one, and leaves it as it ends.
+    const over = () => { const h = batches.heldBack.get("key:" + keyId); if (h) h.until = Date.now() - 1; };
+    const next = async () => { over(); await tick(); await idle(); };
+    const done = async () => (await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_requests WHERE batch_id = ${mine.id} AND state = 'succeeded'`)).rows[0].n;
+    await rateLimitReset(`batch:gw:${keyId}`);
     await open.pop()!.release();
-    batches.heldBack.get("key:" + keyId)!.until = Date.now() - 1;
-    await tick();
-    await idle();
-    assert.equal(await refusals(), 8);
+    await next();
+    assert.equal(await done(), 1);
+    assert.equal(batches.heldBack.size, 0, "it got in: nothing is held");
     assert.equal(await direct(), 200);
-    // The same with the minute: half of it used, the rest is the key's own calls'.
-    await open.pop()!.release();
+    // The minute: the batch has half of it, whatever else the key asks, and the rest is the key's own calls'.
     process.env.FOLDRUN_GATEWAY_RPM = "8";
-    while (await used() < 4) await rateLimit(`gw:${keyId}`, 8, 60);
-    batches.heldBack.get("key:" + keyId)!.until = Date.now() - 1;
-    await tick();
-    await idle();
-    assert.equal(await refusals(), 9);
-    assert.equal(await used(), 4, "nor is one turned away for the minute");
+    const batchUsed = async () => 1000 - (await rateLimitPeek(`batch:gw:${keyId}`, 1000, 60)).remaining;
+    while (await batchUsed() < 4) await rateLimit(`batch:gw:${keyId}`, 4, 60);
+    const [had, tries] = [await used(), await refusals()];
+    await next();
+    assert.equal(await refusals(), tries + 1);
+    assert.equal(await done(), 1);
+    assert.equal(batches.heldBack.get("key:" + keyId)!.calls, false);
+    assert.equal(await used(), had, "nor is one turned away for the minute");
     assert.equal(await direct(), 200);
     roomy();
     batches.heldBack.clear();
@@ -539,6 +545,64 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     for (let i = 0; i < 3; i++) { await tick(); await idle(); }
     assert.equal((await ended(mine.id)).request_counts.succeeded, 12);
     assert.equal(batches.heldBack.size, 0);
+  });
+
+  await t.test("a batch beside open direct calls goes on at a steady pace, in all the room left up to its half, and direct calls get in", async t => {
+    const { customerKey } = await import("../../foldrun-core/src/customer.ts");
+    const keyId = keys[0].slice(0, 8);
+    const idle = () => until(async () => batches.activeBatchCalls(), n => n === 0);
+    const free = () => { for (const go of gated.splice(0)) go(); };
+    t.after(async () => { free(); batches.heldBack.clear(); await configure("concurrency_per_team", null); await configure("concurrency", null); });
+    await configure("concurrency_per_team", 32);
+    await configure("concurrency", 32);
+    await tick();
+    await idle();
+    batches.heldBack.clear();
+    // The defaults: 4 open calls for a customer, 32 for a key.
+    for (const [customer, limit, busy, gets] of [["c0", 4, 0, 2], ["c1", 4, 1, 2], ["c2", 4, 2, 2], ["c3", 4, 3, 1], [null, 32, 8, 16], [null, 32, 16, 16]] as const) {
+      const name = `${busy} of ${limit} open`;
+      const headers = { "x-api-key": keys[0], "content-type": "application/json", ...(customer ? { "x-foldrun-customer": customer } : {}) };
+      const open: { ok: boolean; release: () => Promise<void> }[] = [];
+      for (let i = 0; i < busy; i++) open.push(await door.takeSlot(customer ? `cust-${customerKey(tenant, customer)}` : keyId, limit));
+      assert.ok(open.every(s => s.ok));
+      const r = await fetch(root, { method: "POST", headers, body: JSON.stringify({ requests: Array.from({ length: gets * 4 }, (_, i) => item("steady" + i, params("gated"))) }) });
+      const b = await r.json();
+      assert.equal(r.status, 200, JSON.stringify(b));
+      const hold = () => batches.heldBack.get(customer ? `customer:${tenant}/${customer}` : "key:" + keyId);
+      for (let round = 0; round < 3; round++) {
+        // No hold is ended by hand and no time passes: what finished made the room.
+        await tick();
+        await until(async () => batches.activeBatchCalls(), n => n === gets);
+        await until(async () => gated.length, n => n === gets);
+        const h = hold();
+        assert.ok(h, `${name}: the rest wait`);
+        h.until = Date.now() - 1;
+        await tick();
+        await until(async () => batches.activeBatchCalls(), n => n === gets);
+        assert.equal(gated.length, gets, `${name}: never more than its half`);
+        assert.equal(hold()!.wait, 2000, `${name}: the wait does not grow while its own calls run`);
+        const direct = await fetch(base + "/v1/messages", { method: "POST", headers, body: JSON.stringify(params("direct call")) });
+        await direct.text();
+        assert.equal(direct.status, busy + gets < limit ? 200 : 429, name);
+        free();
+        await idle();
+        assert.equal(hold(), undefined, `${name}: its own calls ended, so nothing is held`);
+        assert.equal((await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'succeeded'`)).rows[0].n, gets * (round + 1), name);
+      }
+      await tick();
+      await until(async () => gated.length, n => n === gets);
+      free();
+      assert.equal((await ended(b.id)).request_counts.succeeded, gets * 4);
+      // Everything the batch held is given back: the limit is whole again.
+      for (const s of open.splice(0)) await s.release();
+      const key = customer ? `cust-${customerKey(tenant, customer)}` : keyId;
+      for (const [k, n] of [[key, limit], [`batch:${key}`, limit / 2]] as const) {
+        await idle();
+        const all = await Promise.all(Array.from({ length: n }, () => door.takeSlot(k, n)));
+        for (const s of all) await s.release();
+        assert.ok(all.every(s => s.ok), `${name}: ${k}`);
+      }
+    }
   });
 
   await t.test("a no-room settlement repeated after another worker claimed the item changes nothing", async t => {

@@ -58,7 +58,7 @@ test("an unreadable customers file refuses rather than reading as 'nobody is blo
   assert.equal(fs.readFileSync(f, "utf8"), "{ not json");
 });
 
-test("a gateway call: the open calls are looked at before the minute is counted, and a batch's item fills half of each", async () => {
+test("a gateway call: the open calls are looked at before the minute is counted", async () => {
   const { admitCustomerCall, customerLimits, CustomerRefused } = c;
   const { rateLimitPeek } = await import("../src/cache.ts");
   const { customerKey } = await import("../../foldrun-core/src/customer.ts");
@@ -74,11 +74,13 @@ test("a gateway call: the open calls are looked at before the minute is counted,
   await assert.rejects(admitCustomerCall(T3, "u1", slots(false), undefined, { keySlot: keyFull }), refused("too_many_open"));
   assert.equal(await used(), 0, "no minute spent on a call that had no slot");
   assert.equal(open, 0, "and the customer's slot is given back");
-  const share = (n: number) => Math.floor(n / 2);
-  for (let i = 0; i < share(gatewayRpm); i++) await (await admitCustomerCall(T3, "u1", slots(false), undefined, { share })).release();
-  assert.deepEqual([asked[0], asked.at(-1)], [gatewayConcurrency, share(gatewayConcurrency)]);
-  await assert.rejects(admitCustomerCall(T3, "u1", slots(false), undefined, { share }), refused("customer_rate"));
-  assert.equal(await used(), share(gatewayRpm), "one turned away counts nothing");
+  // The door's own count of a minute, when it gives one: asked with the customer's bucket and whole limit.
+  const minutes: unknown[] = [];
+  const minute = async (key: string, limit: number) => { minutes.push([key, limit]); return { allowed: minutes.length === 1, remaining: 0, retryAfter: 9 }; };
+  await (await admitCustomerCall(T3, "u1", slots(false), undefined, { minute })).release();
+  await assert.rejects(admitCustomerCall(T3, "u1", slots(false), undefined, { minute }), refused("customer_rate"));
+  assert.deepEqual(minutes[0], [`cust-gw:${customerKey(T3, "u1")}`, gatewayRpm]);
+  assert.equal(await used(), 0);
   assert.equal(open, 0);
-  await (await admitCustomerCall(T3, "u1", slots(false))).release();
+  assert.equal(asked[0], gatewayConcurrency);
 });

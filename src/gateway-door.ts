@@ -60,7 +60,7 @@ import { billing, type ClaudeTerms, type CreditError, type LoginPool, type Provi
 import { noteMoneyScope, withMoneyScope } from "./money-scope.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
-import { cache, rateLimit, rateLimitPeek, takeToken } from "./cache.ts";
+import { cache, rateLimit, rateLimitPeek, takeToken, type RateVerdict } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
@@ -361,9 +361,6 @@ async function paymentFail(res: http.ServerResponse, tenant: string, name: strin
  *  account's first sightings past their minute, 429; a sighting that could
  *  not be recorded or a plan that could not be read, 503; anything else is
  *  the block list unreadable, 503, as before. */
-/** What part of a key's or customer's limit a batch's items may fill: half, at least one. */
-const batchShare = (limit: number): number => Math.max(1, Math.floor(limit / 2));
-
 export function customerFail(res: http.ServerResponse, err: unknown, customer: string): void {
   if (err instanceof PlanLimitRefused) return fail(res, 402, err.message, {}, "plan_limit", undefined, { planLimit: err.planLimit });
   if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
@@ -2269,11 +2266,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   //
   // Open calls are looked at before any minute is counted: a call turned away
   // for want of a slot costs no minute, the key's or its customer's. A batch's
-  // item fills at most half of each limit, and one turned away counts nothing,
-  // so a batch never takes the room its key's or customer's own calls need.
-  const share = queued ? batchShare : undefined;
+  // items are held to the whole of each limit and to half of it by themselves
+  // (batchShare), and one turned away counts nothing.
+  const takeOne = queued ? takeBatchSlot : takeSlot;
+  const minute = queued ? batchMinute : (key: string, limit: number) => rateLimit(key, limit, 60);
   const keySlot = async () => {
-    const slot = await takeSlot(who.keyId, share?.(limits().concurrency) ?? limits().concurrency);
+    const slot = await takeOne(who.keyId, limits().concurrency);
     if (!slot.ok) {
       // Not counted, so said as it stands (FOL-510).
       const now = await rateLimitPeek(`gw:${who.keyId}`, limits().rpm, 60);
@@ -2284,8 +2282,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
     // listener never will (Codex review, 10 Nov 2026).
     if (gone || res.destroyed) await slot.release();
     else res.on("close", () => void slot.release());
-    if (!share) return;
-    const look = await rateLimitPeek(`gw:${who.keyId}`, share(limits().rpm), 60);
+    if (!queued) return;
+    const look = await batchMinuteLook(`gw:${who.keyId}`, limits().rpm);
     if (!look.allowed) throw new CustomerRefused(429, "key_rate", `this key has reached its limit of ${limits().rpm} requests a minute`, look.retryAfter);
   };
   let customer: string | null = null;
@@ -2301,7 +2299,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     customer = v as string;
     try {
-      const held = await admitCustomerCall(who.tenant, customer, takeSlot, who.authenticatedAt, { share, keySlot });
+      const held = await admitCustomerCall(who.tenant, customer, takeOne, who.authenticatedAt, { minute, keySlot });
       res.on("close", () => void held.release());
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
@@ -2321,7 +2319,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // Load limits, per key, on every route and every kind of key (login keys
   // and the free routes included — none of those are held by a dollar
   // limit). A real rate limit is a 429 with Retry-After: waiting does help.
-  const rate = await rateLimit(`gw:${who.keyId}`, limits().rpm, 60);
+  const rate = await minute(`gw:${who.keyId}`, limits().rpm);
   // The caller's own limit, on every answer from here on (FOL-510): this
   // key's, or its organization's where that one is nearer. Never the
   // provider's: those headers do not pass (gateway-boundary.ts).
@@ -5644,6 +5642,36 @@ export function limits(env: NodeJS.ProcessEnv = process.env): { rpm: number; con
  *  that died mid-stream never releases its slots, so each expires. */
 const SLOT_TTL_MS = 15 * 60_000;
 const localSlots = new Map<string, Set<string>>();
+
+/**
+ * What a batch's items may fill of a key's or customer's limit, counted apart from everything else it does: half, at
+ * least one. The whole limit holds for them too. So the batch takes room that is free, whoever left it, and the other
+ * half is never its own to fill.
+ */
+const batchShare = (limit: number): number => Math.max(1, Math.floor(limit / 2));
+
+/** A batch item's open call: one of the batch's own places and one of the whole limit's, or neither. */
+async function takeBatchSlot(key: string, limit: number): Promise<{ ok: boolean; release: () => Promise<void> }> {
+  const own = await takeSlot(`batch:${key}`, batchShare(limit));
+  if (!own.ok) return own;
+  const all = await takeSlot(key, limit);
+  if (!all.ok) await own.release();
+  return { ok: all.ok, release: async () => void (await Promise.all([own.release(), all.release()])) };
+}
+
+/** Whether a batch item has room in a minute, its own half and the whole limit, counting nothing. */
+async function batchMinuteLook(key: string, limit: number): Promise<RateVerdict> {
+  const own = await rateLimitPeek(`batch:${key}`, batchShare(limit), 60);
+  return own.allowed ? rateLimitPeek(key, limit, 60) : own;
+}
+/** Counts a batch item in both, or in neither when either is full. */
+async function batchMinute(key: string, limit: number): Promise<RateVerdict> {
+  const look = await batchMinuteLook(key, limit);
+  if (!look.allowed) return look;
+  const own = await rateLimit(`batch:${key}`, batchShare(limit), 60);
+  const all = await rateLimit(key, limit, 60);
+  return own.allowed ? all : own;
+}
 
 /**
  * One of a key's open-call slots, across every gateway pod: a Redis sorted

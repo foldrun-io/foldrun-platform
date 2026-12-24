@@ -26,7 +26,7 @@ import { customerKey, openRunsOfCustomer } from "../../foldrun-core/src/customer
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, withNamedLock } from "./db.ts";
 import { customerBlocks, customerLimits as customerLimitsTable } from "./schema.ts";
-import { rateLimit, rateLimitPeek } from "./cache.ts";
+import { rateLimit, type RateVerdict } from "./cache.ts";
 import { trackCustomer } from "./tracked-customers.ts";
 
 export interface CustomerLimits {
@@ -259,15 +259,15 @@ export async function admitCustomerNamed(tenant: string, customer: string, autho
  *  ends. The open calls are looked at before the minute is counted: a call
  *  turned away for want of a slot costs nothing. `keySlot` takes the key's own
  *  slot, between the customer's slot and its minute, for the same reason; a
- *  refusal of it is thrown. `share` is what part of each limit the call may
- *  fill (a batch's: batchShare). Throws CustomerRefused, or the tracking's PlanLimitRefused (402),
+ *  refusal of it is thrown. `minute` counts the call in its minute (a batch's
+ *  item in two: gateway-door.ts batchMinute). Throws CustomerRefused, or the tracking's PlanLimitRefused (402),
  *  TooManyNewCustomers (429) or TrackingUnavailable (503). */
 export async function admitCustomerCall(
   tenant: string,
   customer: string,
   takeSlot: (key: string, limit: number) => Promise<{ ok: boolean; release: () => Promise<void> }>,
   authorizedAt?: number,
-  opts: { share?: (limit: number) => number; keySlot?: () => Promise<void> } = {},
+  opts: { minute?: (key: string, limit: number) => Promise<RateVerdict>; keySlot?: () => Promise<void> } = {},
 ): Promise<{ release: () => Promise<void> }> {
   if (await isBlocked(tenant, customer)) throw new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this organization`);
   // Recorded before anything names it, and a new one past the plan refused
@@ -275,13 +275,12 @@ export async function admitCustomerCall(
   await trackCustomer(tenant, customer, "gateway", authorizedAt === undefined ? {} : { authorizedAt });
   const limits = await customerLimits(tenant);
   const k = customerKey(tenant, customer);
-  const slot = await takeSlot(`cust-${k}`, opts.share?.(limits.gatewayConcurrency) ?? limits.gatewayConcurrency);
+  const slot = await takeSlot(`cust-${k}`, limits.gatewayConcurrency);
   if (!slot.ok) throw new CustomerRefused(429, "customer_concurrency", `customer ${customer} has ${limits.gatewayConcurrency} calls open at once already`, 2);
   try {
     await opts.keySlot?.();
     const minute = `cust-gw:${k}`;
-    const look = opts.share ? await rateLimitPeek(minute, opts.share(limits.gatewayRpm), 60) : null;
-    const rate = look?.allowed === false ? look : await rateLimit(minute, limits.gatewayRpm, 60);
+    const rate = await (opts.minute ? opts.minute(minute, limits.gatewayRpm) : rateLimit(minute, limits.gatewayRpm, 60));
     if (!rate.allowed) throw new CustomerRefused(429, "customer_rate", `customer ${customer} has made ${limits.gatewayRpm} calls this minute, its most`, rate.retryAfter);
   } catch (err) {
     await slot.release();

@@ -17,7 +17,7 @@ type Json = Record<string, unknown>;
 type ToolExtras = [string, Json][];
 type Result = { type: "succeeded"; message: Json; toolExtras?: ToolExtras } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
 export interface BatchWork {
-  batch_id: string; custom_id: string; attempt: string; attempts: number; claimedAt: number; busyRetries: number; params: Json;
+  batch_id: string; custom_id: string; attempt: string; attempts: number; claimedAt: number; refused?: boolean; busyRetries: number; params: Json;
   toolExtras?: ToolExtras;
   continuation: ToolContinuation | null;
   loginRecordPending?: boolean;
@@ -457,12 +457,14 @@ async function dispatch(w: BatchWork, call: Executor, signal: AbortSignal): Prom
  * never spends a retry and never comes back errored (the batch's own expiry is the bound). A provider's 429 is not this,
  * and has none of these codes.
  */
-export function doorHadNoRoom(reply: Pick<Reply, "status" | "body">): "key" | "customer" | null {
+export function doorHadNoRoom(reply: Pick<Reply, "status" | "body">): NoRoom | null {
   if (reply.status !== 429) return null;
   const code = (reply.body as { error?: { code?: unknown } }).error?.code;
-  if (code === "too_many_open" || code === "key_rate") return "key";
-  return code === "customer_rate" || code === "customer_concurrency" ? "customer" : null;
+  if (code === "too_many_open" || code === "key_rate") return { whose: "key", calls: code === "too_many_open" };
+  return code === "customer_rate" || code === "customer_concurrency" ? { whose: "customer", calls: code === "customer_concurrency" } : null;
 }
+/** `calls`: its open calls were full, else its minute. */
+interface NoRoom { whose: "key" | "customer"; calls: boolean }
 
 async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   let reply: Reply;
@@ -552,26 +554,37 @@ async function maintenance(staleMs: number, stopped: () => boolean) {
 /**
  * The keys and customers the door had no room for, and until when none of their items is claimed, whichever batch it is
  * in: tried again at once, a batch of thousands would take every claim to be refused, and leave none for the other
- * organizations. Each refusal after a wait doubles the next one, up to a cap; an answer ends it. One process's own: a
- * second worker learns it with one refusal, which costs no minute.
+ * organizations. Each refusal after a wait doubles the next one, up to a cap. For open calls, the batch's own are some
+ * of them: one that ends makes room, so it ends the hold, and while one is running the wait does not grow. A full
+ * minute ends by the clock, so there only an item claimed since that got in ends it. One process's own: a second worker
+ * learns it with one refusal, which costs no minute.
  */
-export const heldBack = new Map<string, { until: number; wait: number; since: number }>();
+export const heldBack = new Map<string, { until: number; wait: number; since: number; grew: boolean; calls: boolean }>();
 const HOLD_FIRST_MS = 2_000, HOLD_CAP_MS = 60_000;
 const holdKey = (w: Pick<BatchWork, "tenant" | "key_id" | "customer">, whose: "key" | "customer") => whose === "key" ? `key:${w.key_id}` : `customer:${w.tenant}/${w.customer}`;
 
-function holdBack(w: BatchWork, whose: "key" | "customer", hintMs: number): Date {
-  const now = Date.now(), k = holdKey(w, whose), last = heldBack.get(k);
-  // An item claimed before the hold began was refused by the same full room: the wait does not grow for it.
-  if (last && w.claimedAt <= last.since && last.until > now) return new Date(last.until);
-  const wait = Math.min(HOLD_CAP_MS, last && now < last.until + HOLD_CAP_MS ? last.wait * 2 : HOLD_FIRST_MS);
-  const until = now + Math.min(HOLD_CAP_MS, Math.max(wait, hintMs));
-  for (const [old, h] of heldBack) if (h.until + HOLD_CAP_MS <= now) heldBack.delete(old);
-  heldBack.set(k, { until, wait, since: now });
-  return new Date(until);
+/** Holds the full key or customer; answers when this item may be tried again. */
+function holdBack(w: BatchWork, full: NoRoom, hintMs: number): Date {
+  w.refused = true;
+  const now = Date.now(), k = holdKey(w, full.whose), last = heldBack.get(k);
+  const running = full.calls && [...active.keys()].some(o => !o.refused && holdKey(o, full.whose) === k);
+  // Refused by the same full room as the item that began the hold: one round of refusals grows the wait once.
+  const sameRound = last !== undefined && w.claimedAt <= last.since;
+  if (!sameRound || !(running || last.grew)) {
+    const again = last !== undefined && now < last.until + HOLD_CAP_MS;
+    const wait = !again ? HOLD_FIRST_MS : running ? last.wait : Math.min(HOLD_CAP_MS, last.wait * 2);
+    for (const [old, h] of heldBack) if (h.until + HOLD_CAP_MS <= now) heldBack.delete(old);
+    heldBack.set(k, { until: now + Math.min(HOLD_CAP_MS, Math.max(wait, hintMs)), wait, since: now, grew: !again || !running, calls: full.calls });
+  }
+  // The hold is what this item waits for: when that ends early, the item is due.
+  return new Date(full.calls ? now : heldBack.get(k)!.until);
 }
-/** This item got in: there is room again. Not what an item claimed before the hold says. */
+/** This item got in, and is done. */
 function letGo(w: BatchWork) {
-  for (const k of [holdKey(w, "key"), holdKey(w, "customer")]) if ((heldBack.get(k)?.since ?? Infinity) < w.claimedAt) heldBack.delete(k);
+  for (const k of [holdKey(w, "key"), holdKey(w, "customer")]) {
+    const h = heldBack.get(k);
+    if (h && (h.calls || h.since < w.claimedAt)) heldBack.delete(k);
+  }
 }
 
 const active = new Map<BatchWork, AbortController>();
