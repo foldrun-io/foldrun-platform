@@ -216,14 +216,14 @@ function refused(tenant: string, tool: string, why: "busy" | "full", waitedMs: n
 /** `runners` held to the caps above for `tenant`. */
 export function withToolLimits(tenant: string, runners: ToolRunners, opts: { limits?: ToolLimits } = {}): ToolRunners {
   const limits = () => opts.limits ?? toolLimits();
-  const held = async <T>(tool: string, signal: AbortSignal | undefined, gone: T, busy: T, run: () => Promise<T>): Promise<T> => {
+  const held = async <T>(tool: string, signal: AbortSignal | undefined, gone: T, busy: T, run: () => Promise<T>, saying?: (busy: T) => T): Promise<T> => {
     const l = limits();
     const t0 = Date.now();
     const got = await slot(tenant, l, signal);
     if (got === "gone") return gone;
     if (got === "busy" || got === "full") {
       refused(tenant, tool, got, Date.now() - t0);
-      return busy;
+      return saying ? saying(busy) : busy;
     }
     try {
       return await run();
@@ -233,7 +233,9 @@ export function withToolLimits(tenant: string, runners: ToolRunners, opts: { lim
   };
   return {
     search: (q, ctx) => held("search", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.search(q, ctx)),
-    fetchPage: (url, o) => held("fetch", o.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.fetchPage(url, o)),
+    fetchPage: (url, o) => held("fetch", o.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.fetchPage(url, o),
+      // Our limit, not the site's: the organization's own, or this process's.
+      (busy) => ({ ...busy, why: { reason: (running.get(tenant) ?? 0) >= limits().perAccount ? "organization_limit" : "platform_busy", retry_after: 5 } })),
     ...(runners.browse ? { browse: runners.browse.bind(runners) } : {}),
     // code_run (FOL-303) is held by its own caps and meter (code-jobs.ts): passed through, never cached or capped
     // here. It was dropped here, so a /v1/messages code_run always answered unavailable (FOL-784, Codex).
