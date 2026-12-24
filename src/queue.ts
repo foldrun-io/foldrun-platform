@@ -86,6 +86,7 @@ import { deleteRunPodsAsync, detachFromRunPods, killRunPods } from "./run-k8s.ts
 import { beginSettlement, redriveUnsettled, settleRun } from "./settle.ts";
 import { pruneAuditLog, pruneRunHistory, runRetentionCutoff } from "./retention.ts";
 import { withHousekeeping } from "./housekeeping.ts";
+import { SETTLE_EVERY_MS, settleAlone, settleTurns } from "./settle-turns.ts";
 import { billingMetrics } from "./billing-metrics.ts";
 import { egressUrl, renewEgressLeases, startEgressProxy } from "./egress-proxy.ts";
 import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
@@ -3318,22 +3319,19 @@ export function startWorker() {
   setInterval(customersImport, 10 * 60 * 1000).unref();
 
   // foldrun's models: the calls the model gateway metered, charged into the
-  // ledger every five minutes, under the lease (billing.ts settleModelCalls).
+  // ledger every five minutes, sooner while there are many (settle-turns.ts).
   const hostedBilling = billing();
   if (hostedBilling.settleModelCalls) {
-    const settle = () =>
-      withHousekeeping("model-settle", async () => {
-        const r = await hostedBilling.settleModelCalls!();
-        if (r.lines) opsLog("info", "billing.model_calls_charged", { count: r.calls, tries: r.lines });
-      });
-    setInterval(() => void settle().catch((err) => opsError("billing.model_settle_failed", err)), 5 * 60 * 1000).unref();
+    const turn = settleTurns((opts) => hostedBilling.settleModelCalls!(opts));
+    const next = (ms: number) => void setTimeout(() => void turn().then(next), ms).unref();
+    next(SETTLE_EVERY_MS);
   }
   // The plan-covered calls again every minute (FOL-741): their line and the plan's allowance follow the call within a
   // minute, not five. Only timing: the same claim and line the five-minute sweep writes, for calls whose amount does not
   // depend on how a run's calls are split (settleCoveredCalls in the billing edition says which).
   if (hostedBilling.settleCoveredCalls) {
     const settleCovered = () =>
-      withHousekeeping("covered-settle", async () => {
+      settleAlone("covered-settle", async () => {
         const r = await hostedBilling.settleCoveredCalls!();
         if (r.lines) opsLog("info", "billing.covered_calls_charged", { count: r.calls, tries: r.lines });
       });

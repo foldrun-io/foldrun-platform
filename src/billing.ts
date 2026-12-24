@@ -696,9 +696,11 @@ export interface Billing {
   /** foldrun's models: charge the calls the model gateway recorded
    *  (model_usage) into the ledger — claimed under a key, one line per run
    *  or host job, idempotent, and claims whose line never landed written
-   *  again. Run every few minutes under the housekeeping lease. Absent: an
-   *  install that bills nothing has nothing to settle. */
-  settleModelCalls?(): Promise<{ lines: number; calls: number }>;
+   *  again (unless `recover` is false). One worker at a time
+   *  (settle-turns.ts); `held` throws when it is no longer the only one.
+   *  `more`: it stopped at its time with work left. Absent: an install that
+   *  bills nothing has nothing to settle. */
+  settleModelCalls?(opts?: { recover?: boolean; held?: () => Promise<unknown> }): Promise<{ lines: number; calls: number; more?: boolean }>;
   /** The quick half of that sweep (FOL-741): only the calls a plan covered, charged within a minute so a plan's line
    *  and allowance are not five minutes behind the call. Same claim and line as the full sweep, only earlier; what
    *  it leaves (wallet calls, open calls, a run that has either) is the full sweep's. Absent: nothing runs early. */

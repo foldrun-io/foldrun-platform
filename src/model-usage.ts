@@ -931,20 +931,24 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
  *  their last sign of life (touchCall, else their start) is older than
  *  `openAfterMs` — a call that never closed (the proxy died mid-stream) is
  *  charged at its estimate, not forgotten; one still streaming is left
- *  alone however long it runs (FOL-592). */
+ *  alone however long it runs (FOL-592). Past `limit`, every organization's
+ *  oldest ORG_TURN come before anyone's next ones: the calls one of them has
+ *  waiting do not keep the others' out of the page. */
+const ORG_TURN = 100;
 export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now()): Promise<ModelUsageRow[]> {
   const cutoff = new Date(now - openAfterMs);
   if (databaseEnabled()) {
-    const rows = await ormRequired()
-      .select()
+    const due = ormRequired()
+      .select({ id: modelUsage.id, at: modelUsage.createdAt, turn: sql<number>`(row_number() OVER (PARTITION BY ${modelUsage.tenant} ORDER BY ${modelUsage.createdAt}) - 1) / ${sql.raw(String(ORG_TURN))}`.as("turn") })
       .from(modelUsage)
       // An open code_run hold is code-jobs.ts's to close (from its job's row), never this pass's: left out before the
       // limit, so a backlog of them never fills the page (FOL-303, Codex review).
       // Nor an open hold a direct tool call (FOL-520, tool_calls) still owns: its row settles it from the call's outcome
       // (tool-calls.ts sweepToolCalls). Left out before the limit too, so a backlog of them never stalls the rest (Codex).
       .where(and(isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
-      .orderBy(modelUsage.createdAt)
-      .limit(limit);
+      .as("due");
+    const page = ormRequired().select({ id: due.id }).from(due).orderBy(due.turn, due.at).limit(limit);
+    const rows = await ormRequired().select().from(modelUsage).where(inArray(modelUsage.id, page)).orderBy(modelUsage.createdAt);
     return rows.map(fromDb);
   }
   return readFile()
@@ -1093,13 +1097,15 @@ export async function uncountedCoveredKeys(limit = 200): Promise<{ tenant: strin
  *  wrote them. A row an older gateway wrote during a rollout carries the
  *  column's default (counted), and a claim taken before the upgrade whose
  *  line never landed too — neither was counted by anyone (Codex review,
- *  20 Nov 2026). */
+ *  20 Nov 2026). Once the line is there its writer moves them: a second
+ *  worker on the same key does not make them pending again, to be counted
+ *  twice (25 Dec 2026). */
 export async function markCoveredPending(tenant: string, key: string): Promise<void> {
   if (databaseEnabled()) {
     await ormRequired()
       .update(modelUsage)
       .set({ coveredCountedAt: null })
-      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true)));
+      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true), sql`NOT EXISTS (SELECT 1 FROM ledger l WHERE l.tenant = ${tenant} AND l.key = ${key})`));
     return;
   }
   await fileLocked(() => {
