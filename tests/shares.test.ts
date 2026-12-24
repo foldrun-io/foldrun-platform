@@ -325,6 +325,56 @@ test("a large file in storage/public/ is checked and kept from a private copy, n
   }
 });
 
+test("no room for the private copy of a large public file: its links stay, a person's too (review, 25 Dec 2026)", async () => {
+  const previous = process.env.FOLDRUN_PUBLIC_URL, tmpBefore = process.env.TMPDIR;
+  process.env.FOLDRUN_PUBLIC_URL = "https://example.test";
+  try {
+    await inTempData(async (root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "film.mp4"), crypto.randomBytes(9 * 1024 * 1024));
+      const opts = { withhold: () => null, withholdFile: async () => null };
+      const first = await syncPublicShares("acct", "desk", opts);
+      const mine = await createShare("acct", "desk", "storage/public/film.mp4", { ttlDays: null, createdBy: "a@example.com" });
+      process.env.TMPDIR = path.join(root, "no-such-folder");
+      const second = await syncPublicShares("acct", "desk", opts);
+      assert.equal(second.withheld, undefined);
+      assert.deepEqual(second.urls, first.urls, "the same URL");
+      assert.ok(await resolveShare(mine.token), "the person's link still works");
+      // Checked still: whole, with the other question.
+      const third = await syncPublicShares("acct", "desk", { ...opts, withhold: () => "it holds the secret P" });
+      assert.equal(third.withheld?.length, 1);
+      assert.equal(await resolveShare(mine.token), null);
+    });
+  } finally {
+    if (tmpBefore === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmpBefore;
+    if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
+    else process.env.FOLDRUN_PUBLIC_URL = previous;
+  }
+});
+
+test("a large public file written while it is copied: one whole version is published, never half of each", async () => {
+  const previous = process.env.FOLDRUN_PUBLIC_URL;
+  process.env.FOLDRUN_PUBLIC_URL = "https://example.test";
+  try {
+    await inTempData(async (_root, ws) => {
+      const file = path.join(ws, "storage", "public", "film.mp4");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const a = Buffer.alloc(24 * 1024 * 1024, "a"), b = Buffer.alloc(24 * 1024 * 1024, "b");
+      fs.writeFileSync(file, a);
+      let kinds: Set<number> = new Set();
+      const pass = syncPublicShares("acct", "desk", { withhold: (_r: string, x: Buffer) => { kinds = new Set([x[0]!, x[x.length - 1]!]); return null; }, withholdFile: async (_r: string, copy: string) => { const x = fs.readFileSync(copy); kinds = new Set([x[0]!, x[x.length - 1]!]); return null; } });
+      await new Promise((r) => setTimeout(r, 8));
+      fs.writeFileSync(file, b);
+      await pass;
+      assert.equal(kinds.size, 1);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
+    else process.env.FOLDRUN_PUBLIC_URL = previous;
+  }
+});
+
 test("auto-shared links do not expire — a public asset URL that dies is a silent breakage", async () => {
   const previous = process.env.FOLDRUN_PUBLIC_URL;
   process.env.FOLDRUN_PUBLIC_URL = "https://example.test";

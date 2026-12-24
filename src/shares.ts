@@ -36,7 +36,6 @@
 // waiting to happen. Without a database it is data/shares.json, as before.
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { and, desc, eq, isNull, lt, ne, or } from "drizzle-orm";
@@ -47,7 +46,7 @@ import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { fileStoreEnabled, getFile, isExpiredApiFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize, type FileBody } from "../../foldrun-core/src/storage.ts";
+import { fileStoreEnabled, getFile, isExpiredApiFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize, saveCopyDir, type FileBody } from "../../foldrun-core/src/storage.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired } from "./retired-names.ts";
 
@@ -747,37 +746,59 @@ async function takeCandidate(tenant: string, workspace: string, abs: string, inP
     return { sha: crypto.createHash("sha256").update(bytes).digest("hex"), body: bytes, done: () => {} };
   };
   if (!inPieces) return whole();
+  // A file that cannot be opened is refused here, as readWhole refuses it.
   const { fd, st } = openPlain(abs, { root: workspaceDir(tenant, workspace) });
-  let dir: string | null = null;
   try {
     if (st.size > publishMax()) throw new Error("too large");
     if (st.size < PIECEWISE_BYTES) return whole();
-    // Swept with the file store's own copies, when a killed process left it.
-    const own = (dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-save-")));
-    const file = path.join(own, "body");
-    const hash = crypto.createHash("sha256");
-    const out = await fs.promises.open(file, "wx", 0o600);
-    let at = 0;
-    try {
-      const buf = Buffer.allocUnsafe(1024 * 1024);
-      // No further than the size seen first, as readWhole.
-      while (at < st.size) {
-        const n = await new Promise<number>((resolve, reject) => fs.read(fd, buf, 0, Math.min(buf.length, st.size - at), at, (err, got) => (err ? reject(err) : resolve(got))));
-        if (n <= 0) break;
-        hash.update(buf.subarray(0, n));
-        await out.writeFile(buf.subarray(0, n));
-        at += n;
-      }
-    } finally {
-      await out.close();
-    }
-    const sha = hash.digest("hex");
-    dir = null; // the caller's now
-    return { sha, body: { file, length: at, sha256: sha }, done: () => fs.rmSync(own, { recursive: true, force: true }) };
+    // No room for a copy says nothing of the file: its links must not go for
+    // that. It is read whole then, as is one that never holds still.
+    return (await copyCandidate(fd).catch(() => null)) ?? whole();
   } finally {
     fs.closeSync(fd);
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** A steady private copy of an open file, hashed on its way; null when it
+ *  changed under every try. */
+async function copyCandidate(fd: number): Promise<Candidate | null> {
+  const dir = saveCopyDir();
+  const drop = () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* swept later (saveCopyDir): one file's leftover never stops the pass */ }
+  };
+  const read = (buf: Buffer, at: number) => new Promise<number>((resolve, reject) => fs.read(fd, buf, 0, buf.length, at, (err, got) => (err ? reject(err) : resolve(got))));
+  try {
+    const file = path.join(dir, "body"), buf = Buffer.allocUnsafe(1024 * 1024);
+    for (let tries = 0; tries < 3; tries++) {
+      const before = fs.fstatSync(fd);
+      if (before.size > publishMax()) throw new Error("too large");
+      const hash = crypto.createHash("sha256");
+      const out = await fs.promises.open(file, "w", 0o600);
+      let at = 0;
+      try {
+        for (;;) {
+          const n = await read(buf, at);
+          if (n <= 0 || at + n > publishMax()) break;
+          hash.update(buf.subarray(0, n));
+          await out.writeFile(buf.subarray(0, n));
+          at += n;
+        }
+      } finally {
+        await out.close();
+      }
+      const after = fs.fstatSync(fd);
+      if (at !== after.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) continue;
+      const sha = hash.digest("hex");
+      return { sha, body: { file, length: at, sha256: sha }, done: drop };
+    }
+  } catch (err) {
+    drop();
+    throw err;
+  }
+  drop();
+  return null;
 }
 
 /** Record the version a storage/public/ link may serve. */
