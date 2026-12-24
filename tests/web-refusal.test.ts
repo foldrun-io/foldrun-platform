@@ -283,7 +283,8 @@ async function lab(run: (o: { dir: string; site: string; clicks: string[]; call:
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const env0 = { PATH: process.env.PATH, HOME: process.env.HOME, FOLDRUN_EGRESS: "", FOLDRUN_BROWSER_HEADLESS: "true" };
+  // CI keeps the browsers in a named folder, not under HOME.
+  const env0 = { PATH: process.env.PATH, HOME: process.env.HOME, FOLDRUN_EGRESS: "", FOLDRUN_BROWSER_HEADLESS: "true", ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}) };
   try {
     await run({ dir, site, clicks, call: (file, args, env = {}) => new Promise((resolve) => {
       const p = spawn(process.execPath, [path.join(dir, file), ...args], { cwd, env: { ...env0, ...env } as NodeJS.ProcessEnv });
