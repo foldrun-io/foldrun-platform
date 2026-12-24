@@ -22,7 +22,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
@@ -927,28 +927,33 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
   return readFile().filter((x) => x.tenant === tenant && x.day >= fromDay && x.day <= toDay);
 }
 
+const ORG_TURN = 100;
 /** Rows no ledger line has charged yet, oldest first. Open rows count once
  *  their last sign of life (touchCall, else their start) is older than
  *  `openAfterMs` — a call that never closed (the proxy died mid-stream) is
  *  charged at its estimate, not forgotten; one still streaming is left
- *  alone however long it runs (FOL-592). */
-export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now()): Promise<ModelUsageRow[]> {
+ *  alone however long it runs (FOL-592). Past `limit`, every organization's
+ *  oldest ORG_TURN come before anyone's next ones: the calls one of them has
+ *  waiting do not keep the others' out of the page. `without`: organizations
+ *  left out of it. */
+export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now(), without: string[] = []): Promise<ModelUsageRow[]> {
   const cutoff = new Date(now - openAfterMs);
   if (databaseEnabled()) {
-    const rows = await ormRequired()
-      .select()
+    const due = ormRequired()
+      .select({ id: modelUsage.id, at: modelUsage.createdAt, turn: sql<number>`(row_number() OVER (PARTITION BY ${modelUsage.tenant} ORDER BY ${modelUsage.createdAt}) - 1) / ${sql.raw(String(ORG_TURN))}`.as("turn") })
       .from(modelUsage)
       // An open code_run hold is code-jobs.ts's to close (from its job's row), never this pass's: left out before the
       // limit, so a backlog of them never fills the page (FOL-303, Codex review).
       // Nor an open hold a direct tool call (FOL-520, tool_calls) still owns: its row settles it from the call's outcome
       // (tool-calls.ts sweepToolCalls). Left out before the limit too, so a backlog of them never stalls the rest (Codex).
-      .where(and(isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
-      .orderBy(modelUsage.createdAt)
-      .limit(limit);
+      .where(and(isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt), without.length ? notInArray(modelUsage.tenant, without) : undefined, sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
+      .as("due");
+    const page = ormRequired().select({ id: due.id }).from(due).orderBy(due.turn, due.at).limit(limit);
+    const rows = await ormRequired().select().from(modelUsage).where(inArray(modelUsage.id, page)).orderBy(modelUsage.createdAt);
     return rows.map(fromDb);
   }
   return readFile()
-    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()) && !(x.status === "open" && x.provider === "foldrun" && x.model === "tool:code_run"))
+    .filter((x) => x.settledKey === null && !without.includes(x.tenant) && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()) && !(x.status === "open" && x.provider === "foldrun" && x.model === "tool:code_run"))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, limit);
 }
@@ -1076,14 +1081,17 @@ export async function warmPromptTokens(tenant: string, job: string, provider: st
 /** Settlement keys whose covered calls have a ledger line more than two
  *  minutes old and were never moved into the plan's sums: a move that
  *  failed or could not get its lock. The sweep moves them again (every row
- *  from before the mark existed reads as counted, migration 0068). */
+ *  from before the mark existed reads as counted, migration 0068). Every
+ *  organization's oldest comes before anyone's next one. */
 export async function uncountedCoveredKeys(limit = 200): Promise<{ tenant: string; key: string; onPlan: boolean }[]> {
   if (!databaseEnabled()) return [];
   const res = await ormRequired().execute(sql`
-    SELECT DISTINCT u.tenant, u.settled_key AS key, coalesce(l.split->>'planMove', '') = 'true' AS on_plan
+    SELECT u.tenant, u.settled_key AS key, bool_or(coalesce(l.split->>'planMove', '') = 'true') AS on_plan
     FROM model_usage u JOIN ledger l ON l.tenant = u.tenant AND l.key = u.settled_key
     WHERE u.covered = true AND u.covered_counted_at IS NULL AND u.settled_key IS NOT NULL
       AND l.at < now() - interval '2 minutes'
+    GROUP BY u.tenant, u.settled_key
+    ORDER BY row_number() OVER (PARTITION BY u.tenant ORDER BY min(u.settled_at), u.settled_key), min(u.settled_at)
     LIMIT ${limit}`);
   return (res.rows as { tenant: string; key: string; on_plan: boolean }[]).map((r) => ({ tenant: r.tenant, key: r.key, onPlan: r.on_plan === true }));
 }
@@ -1093,13 +1101,17 @@ export async function uncountedCoveredKeys(limit = 200): Promise<{ tenant: strin
  *  wrote them. A row an older gateway wrote during a rollout carries the
  *  column's default (counted), and a claim taken before the upgrade whose
  *  line never landed too — neither was counted by anyone (Codex review,
- *  20 Nov 2026). */
+ *  20 Nov 2026). Only that default is taken back: a mark some worker made
+ *  as it moved the call stays, or a second worker on the same key would have
+ *  it counted twice (25 Dec 2026). Said on the row itself, so it also holds
+ *  when the other's mark lands while this statement waits for the row. */
 export async function markCoveredPending(tenant: string, key: string): Promise<void> {
   if (databaseEnabled()) {
-    await ormRequired()
+    // In a transaction, so its wait for the rows is bounded with the settlement's others (withLockWaits).
+    await tx((t) => t
       .update(modelUsage)
       .set({ coveredCountedAt: null })
-      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true)));
+      .where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.settledKey, key), eq(modelUsage.covered, true), sql`${modelUsage.coveredCountedAt} = '1970-01-01 00:00:00+00'`, sql`NOT EXISTS (SELECT 1 FROM ledger l WHERE l.tenant = ${tenant} AND l.key = ${key})`)));
     return;
   }
   await fileLocked(() => {
