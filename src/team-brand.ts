@@ -18,6 +18,8 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { platform, type MailFace } from "../../foldrun-core/src/platform.ts";
+import { foldrunMailBrand } from "../../foldrun-core/src/mail.ts";
+import type { MailBrand } from "../../foldrun-core/src/mail-layout.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { randomUUID } from "node:crypto";
 import { organizationRepos, teamBrands } from "./schema.ts";
@@ -191,11 +193,28 @@ export async function teamMailFace(tenant: string): Promise<MailFace | null> {
   return mailFaceOf(await teamBrand(tenant));
 }
 
+/** A brand as the shared mail layout wears it (core mail-layout.ts). The mark
+ *  is a picture that brand's own dashboard serves; with no address for it,
+ *  the name stands alone. */
+export function mailBrandOf(brand: Brand): MailBrand {
+  if (brand === "foldrun") return foldrunMailBrand();
+  const facts = brandFacts(brand);
+  const base = cloudagentPublicUrl();
+  const logoUrl = base ? `${base}/mail/cloudagent.png` : "";
+  const site = facts.site ?? "https://cloudagent.ir";
+  return {
+    name: facts.name, domain: new URL(site).hostname, ink: "#0A0A0A", paper: "#FAFAFA", accent: "#0A0A0A",
+    logoUrl, ...(logoUrl ? {} : { nameOnly: true }), fontUrl: "", dashboard: base ?? site, console: "",
+    // Never foldrun's address in CloudAgent's mail: with no support page set, its public contact (owner, 16 Dec 2026).
+    support: facts.support === FOLDRUN_SUPPORT ? "cloudagent.ir@gmail.com" : facts.support,
+  };
+}
+
 /** The mail face of a brand already read: a caller that wrote its mail for
  *  the team's brand hands this to sendMail, so it is not read twice. */
 export function mailFaceOf(brand: Brand): MailFace | null {
   if (brand === "foldrun") return null;
-  return { origin: cloudagentPublicUrl(), cli: brandFacts(brand).cli, sender: (m) => brandedMail(m, brand) ?? m };
+  return { origin: cloudagentPublicUrl(), cli: brandFacts(brand).cli, sender: (m) => brandedMail(m, brand) ?? m, brand: mailBrandOf(brand), lang: "fa" };
 }
 
 const file = () => path.join(dataRoot(), ".team-brands.json");
