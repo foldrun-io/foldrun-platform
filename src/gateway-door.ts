@@ -60,7 +60,7 @@ import { billing, type ClaudeTerms, type CreditError, type LoginPool, type Provi
 import { noteMoneyScope, withMoneyScope } from "./money-scope.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
-import { cache, rateLimit, takeToken } from "./cache.ts";
+import { cache, rateLimit, rateLimitPeek, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
@@ -361,6 +361,9 @@ async function paymentFail(res: http.ServerResponse, tenant: string, name: strin
  *  account's first sightings past their minute, 429; a sighting that could
  *  not be recorded or a plan that could not be read, 503; anything else is
  *  the block list unreadable, 503, as before. */
+/** What part of a key's or customer's limit a batch's items may fill: half, at least one. */
+const batchShare = (limit: number): number => Math.max(1, Math.floor(limit / 2));
+
 export function customerFail(res: http.ServerResponse, err: unknown, customer: string): void {
   if (err instanceof PlanLimitRefused) return fail(res, 402, err.message, {}, "plan_limit", undefined, { planLimit: err.planLimit });
   if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
@@ -2263,6 +2266,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // Checked BEFORE the key's buckets, so a blocked or busy customer never
   // spends the key's allowance; a call that names none is held to the key's
   // limits alone, as ever. A block list that cannot be read refuses.
+  //
+  // Open calls are looked at before any minute is counted: a call turned away
+  // for want of a slot costs no minute, the key's or its customer's. A batch's
+  // item fills at most half of each limit, and one turned away counts nothing,
+  // so a batch never takes the room its key's or customer's own calls need.
+  const share = queued ? batchShare : undefined;
+  const keySlot = async () => {
+    const slot = await takeSlot(who.keyId, share?.(limits().concurrency) ?? limits().concurrency);
+    if (!slot.ok) {
+      // Not counted, so said as it stands (FOL-510).
+      const now = await rateLimitPeek(`gw:${who.keyId}`, limits().rpm, 60);
+      sayRequestLimit(res, limits().rpm, now.remaining, now.retryAfter * 1000);
+      throw new CustomerRefused(429, "too_many_open", `this key already has ${limits().concurrency} calls open at once`, 2);
+    }
+    // Gone while the checks waited: the close event already fired, so the
+    // listener never will (Codex review, 10 Nov 2026).
+    if (gone || res.destroyed) await slot.release();
+    else res.on("close", () => void slot.release());
+    if (!share) return;
+    const look = await rateLimitPeek(`gw:${who.keyId}`, share(limits().rpm), 60);
+    if (!look.allowed) throw new CustomerRefused(429, "key_rate", `this key has reached its limit of ${limits().rpm} requests a minute`, look.retryAfter);
+  };
   let customer: string | null = null;
   const needsCustomer = method === "POST" && !batch?.[1];
   const rawCustomer = req.headers["x-foldrun-customer"];
@@ -2276,7 +2301,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     customer = v as string;
     try {
-      const held = await admitCustomerCall(who.tenant, customer, takeSlot, who.authenticatedAt);
+      const held = await admitCustomerCall(who.tenant, customer, takeSlot, who.authenticatedAt, { share, keySlot });
       res.on("close", () => void held.release());
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
@@ -2284,7 +2309,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
       if (queued && transientDatabaseError(err)) res.setHeader("retry-after", "5");
       return customerFail(res, err, customer as string);
     }
+  } else {
+    try {
+      await keySlot();
+    } catch (err) {
+      return customerFail(res, err, "");
+    }
   }
+  if (gone || res.destroyed) return;
 
   // Load limits, per key, on every route and every kind of key (login keys
   // and the free routes included — none of those are held by a dollar
@@ -2294,13 +2326,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // key's, or its organization's where that one is nearer. Never the
   // provider's: those headers do not pass (gateway-boundary.ts).
   sayRequestLimit(res, limits().rpm, rate.remaining, rate.retryAfter * 1000);
-  if (!rate.allowed) return fail(res, 429, `this key has reached its limit of ${limits().rpm} requests a minute`, { "retry-after": String(rate.retryAfter) });
-  const slot = await takeSlot(who.keyId, limits().concurrency);
-  if (!slot.ok) return fail(res, 429, `this key already has ${limits().concurrency} calls open at once`, { "retry-after": "2" }, "too_many_open");
-  res.on("close", () => void slot.release());
-  // Gone while the checks above waited: the close event already fired, so
-  // the listener above never will (Codex review, 10 Nov 2026).
-  if (gone || res.destroyed) return void (await slot.release());
+  if (!rate.allowed) return fail(res, 429, `this key has reached its limit of ${limits().rpm} requests a minute`, { "retry-after": String(rate.retryAfter) }, queued ? "key_rate" : undefined);
+  if (gone || res.destroyed) return;
 
   if (batch) return batchRoute(req, res, who, customer, method, batch[1], batch[2]);
   // Debit once at the door, outside provider retries and server tool rounds.

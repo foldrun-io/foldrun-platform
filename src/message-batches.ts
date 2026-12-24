@@ -17,7 +17,7 @@ type Json = Record<string, unknown>;
 type ToolExtras = [string, Json][];
 type Result = { type: "succeeded"; message: Json; toolExtras?: ToolExtras } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
 export interface BatchWork {
-  batch_id: string; custom_id: string; attempt: string; attempts: number; busyRetries: number; params: Json;
+  batch_id: string; custom_id: string; attempt: string; attempts: number; claimedAt: number; busyRetries: number; params: Json;
   toolExtras?: ToolExtras;
   continuation: ToolContinuation | null;
   loginRecordPending?: boolean;
@@ -364,6 +364,7 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
     // Only the capacity check and claim share this lock across workers.
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('message-batch-capacity', 0))`);
     if (stopped()) return;
+    const held = JSON.stringify([...heldBack].filter(([, h]) => h.until > Date.now()).map(([k]) => k));
     const selected = await t.execute(sql`WITH running AS MATERIALIZED (
       SELECT b.tenant FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id WHERE r.state = 'running'
     )
@@ -372,6 +373,8 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
       SELECT r.custom_id FROM message_batch_requests r WHERE r.batch_id = b.id AND r.state = 'pending'
         AND (r.retry_at IS NULL OR r.retry_at <= now()) ORDER BY r.custom_id LIMIT 1
     ) p WHERE b.status = 'in_progress' AND b.expires_at > clock_timestamp()
+      AND NOT jsonb_exists(${held}::jsonb, 'key:' || b.key_id)
+      AND (b.customer IS NULL OR NOT jsonb_exists(${held}::jsonb, 'customer:' || b.tenant || '/' || b.customer))
       AND (SELECT count(*) FROM running) < ${limit("concurrency")}
       AND (SELECT count(*) FROM running WHERE tenant = b.tenant) < ${limit("concurrency_per_team")}
     ORDER BY b.created_at, b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED`);
@@ -381,7 +384,7 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
     const [r] = await t.update(requests).set({ state: "running", attempt: sql`coalesce(attempt, ${newAttempt})`, attempts: sql`attempts + 1`, startedAt: sql`now()`, heartbeat: sql`now()` })
       .where(and(eq(requests.batchId, b.id), eq(requests.customId, b.custom_id), eq(requests.state, "pending")))
       .returning({ params: requests.params, toolExtras: requests.toolExtras, busyRetries: requests.busyRetries, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation, uses: requests.loginUsage });
-    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, busyRetries: r.busyRetries,
+    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, claimedAt: Date.now(), busyRetries: r.busyRetries,
       toolExtras: fromStorage(r.toolExtras) ?? undefined, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string),
       loginRecordPending: r.uses?.some(use => !use.receipt) };
   });
@@ -407,10 +410,12 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
     }
     const resume = retry ? continuation : null;
     const keepAttempt = !!retry && (!!resume || !!undispatched);
+    // `attempt` is what the item is charged under and may be kept; `attempts` is what this claim is told apart by, and
+    // is never given back: a repeat of this write that lands late (its first answer lost) must not match a later claim.
     const nextAttempt = retry ? (keepAttempt ? w.attempt : crypto.randomUUID()) : null;
     await t.update(requests).set({ state: retry ? "pending" : result.type, result: retry ? null : forStorage(result),
       ...(retry && opts.busyRetry ? { busyRetries: sql`busy_retries + 1` } : {}),
-      attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`clock_timestamp()` })
+      attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`clock_timestamp()` })
       .where(live);
     // A retry before the first model reply can already own a paid media read.
     // Carry that hold into the next attempt, including a close still in flight.
@@ -447,16 +452,16 @@ async function dispatch(w: BatchWork, call: Executor, signal: AbortSignal): Prom
 }
 
 /**
- * The door had no room for this item: the key's or its customer's own minute or open calls were full, often from the
- * customer's direct calls or polling. Nothing was sent, so the item waits for room, however often: it never spends a
- * retry and never comes back errored (the batch's own expiry is the bound). A provider's 429 is not this, and one that
- * is translated looks like the key's refusal but for its words (no `code` on either).
+ * Whose room was full, when the door turned this item away for that: its key's or its customer's own minute or open
+ * calls, often filled by their direct calls or polling. Nothing was sent, so the item waits for room, however often: it
+ * never spends a retry and never comes back errored (the batch's own expiry is the bound). A provider's 429 is not this,
+ * and has none of these codes.
  */
-export function doorHadNoRoom(reply: Pick<Reply, "status" | "body">): boolean {
-  if (reply.status !== 429) return false;
-  const e = (reply.body as { error?: { code?: unknown; message?: unknown } }).error;
-  if (typeof e?.code === "string") return ["too_many_open", "customer_rate", "customer_concurrency"].includes(e.code);
-  return typeof e?.message === "string" && /this key has reached its limit of \d+ requests a minute$/.test(e.message);
+export function doorHadNoRoom(reply: Pick<Reply, "status" | "body">): "key" | "customer" | null {
+  if (reply.status !== 429) return null;
+  const code = (reply.body as { error?: { code?: unknown } }).error?.code;
+  if (code === "too_many_open" || code === "key_rate") return "key";
+  return code === "customer_rate" || code === "customer_concurrency" ? "customer" : null;
 }
 
 async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
@@ -471,11 +476,13 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   let retryAt: Date | undefined;
   const busy = reply.retryable ?? (reply.status === 429 || reply.status === 529 || (reply.status === 503 && !!reply.retryAfter));
   const noRoom = doorHadNoRoom(reply);
+  if (!noRoom) letGo(w);
   if (w.loginRecordPending && reply.status === 503) retryAt = new Date(Date.now() + 60_000);
   else if (noRoom || (busy && w.busyRetries < limit("retries"))) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
-    retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));
+    if (noRoom) retryAt = holdBack(w, noRoom, ms || 0);
+    else retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));
   }
   // A lost commit acknowledgement retries only the result write. The claim fences the retry.
   await retrySettlement(async () => {
@@ -483,7 +490,7 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
       await w.settleLogin();
       w.settleLogin = undefined;
     }
-    try { await finish(w, result, { retryAt, continuation: w.continuation, undispatched: noRoom, busyRetry: !w.loginRecordPending && !noRoom }); }
+    try { await finish(w, result, { retryAt, continuation: w.continuation, undispatched: !!noRoom, busyRetry: !w.loginRecordPending && !noRoom }); }
     catch (e) { if (!(e instanceof BatchError && e.status === 404)) throw e; }
   });
 }
@@ -540,6 +547,31 @@ async function maintenance(staleMs: number, stopped: () => boolean) {
   }
   if (!stopped()) await settleBatchCalls(stopped);
   if (!stopped()) await settleBatchLogins(stopped);
+}
+
+/**
+ * The keys and customers the door had no room for, and until when none of their items is claimed, whichever batch it is
+ * in: tried again at once, a batch of thousands would take every claim to be refused, and leave none for the other
+ * organizations. Each refusal after a wait doubles the next one, up to a cap; an answer ends it. One process's own: a
+ * second worker learns it with one refusal, which costs no minute.
+ */
+export const heldBack = new Map<string, { until: number; wait: number; since: number }>();
+const HOLD_FIRST_MS = 2_000, HOLD_CAP_MS = 60_000;
+const holdKey = (w: Pick<BatchWork, "tenant" | "key_id" | "customer">, whose: "key" | "customer") => whose === "key" ? `key:${w.key_id}` : `customer:${w.tenant}/${w.customer}`;
+
+function holdBack(w: BatchWork, whose: "key" | "customer", hintMs: number): Date {
+  const now = Date.now(), k = holdKey(w, whose), last = heldBack.get(k);
+  // An item claimed before the hold began was refused by the same full room: the wait does not grow for it.
+  if (last && w.claimedAt <= last.since && last.until > now) return new Date(last.until);
+  const wait = Math.min(HOLD_CAP_MS, last && now < last.until + HOLD_CAP_MS ? last.wait * 2 : HOLD_FIRST_MS);
+  const until = now + Math.min(HOLD_CAP_MS, Math.max(wait, hintMs));
+  for (const [old, h] of heldBack) if (h.until + HOLD_CAP_MS <= now) heldBack.delete(old);
+  heldBack.set(k, { until, wait, since: now });
+  return new Date(until);
+}
+/** This item got in: there is room again. Not what an item claimed before the hold says. */
+function letGo(w: BatchWork) {
+  for (const k of [holdKey(w, "key"), holdKey(w, "customer")]) if ((heldBack.get(k)?.since ?? Infinity) < w.claimedAt) heldBack.delete(k);
 }
 
 const active = new Map<BatchWork, AbortController>();
