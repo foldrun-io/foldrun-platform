@@ -42,7 +42,7 @@ import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supp
 import { supplyKey } from "./model-keys.ts";
 import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { cloudPayerMark, cloudTopUpRefusal, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 
@@ -1796,7 +1796,7 @@ async function admit(
     if (refused) return { refuse: refused, directClaude };
   }
   const customerDailyUsd = who.customer ? (await customerLimits(who.tenant)).dailyModelUsd : null;
-  const dailyUsd = await dailyLimitUsd(who.tenant, standing);
+  const dailyUsd = standing.dailyUsd;
   const paygTopUp = subscribed && billing().planClaudeOnly?.() === true;
   const reasonOf = (covered: boolean, again: PlanCover | null): string =>
     walletOnlyCall ? WALLET_TOPUP_REASON : covered ? "plan" : paygTopUp ? PAYG_TOPUP_REASON : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
@@ -1817,7 +1817,6 @@ async function admit(
         ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
-        ...(standing.ownDaily ? { ownDaily: true } : {}),
       },
       // A period sold in credits has its own limits, and no other.
       covered && credits ? 0 : dailyUsd,
