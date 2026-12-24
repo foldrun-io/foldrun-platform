@@ -65,6 +65,7 @@ data/
 /tests/billing-hosted.test.ts
 /tests/admission-burst-billing.test.ts
 /tests/admission-load.test.ts
+/tests/admission-load.test.ts
 /tests/plan-caps.test.ts
 /tests/plan-claude-only.test.ts
 /tests/wallet-only-models.test.ts
