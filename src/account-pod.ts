@@ -846,8 +846,31 @@ function dropOwed(tenant: string, session: PodSession): void {
   }
 }
 
-/** The sessions whose charge has not landed, once the process that ended the
- *  pod has had its time. Housekeeping for the scheduler tick. */
+/** Pods made for one step or build: nothing else will end one. The others
+ *  (search, browser) are shared, and their reaper ends them. */
+const ONE_OFF_KINDS = new Set(["browse", "warm"]);
+
+/** A session's own pod as the cluster has it: when it stopped by itself (0:
+ *  it runs), or null when it is gone or going. Not one made later under the
+ *  same name, as a pool's are. Throws when the cluster does not answer. */
+async function podOfSession(session: PodSession): Promise<{ stoppedAt: number } | null> {
+  const r = await kc(["--request-timeout=20s", "get", "pod", session.podName, "-n", namespace(), "--ignore-not-found", "-o", `jsonpath={.metadata.creationTimestamp}{"\\t"}{.metadata.deletionTimestamp}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}`], undefined, { timeoutMs: 25_000 });
+  if (r.status !== 0) throw new Error(`the cluster did not say whether ${session.podName} is gone: ${r.err.trim().slice(0, 200)}`);
+  const [createdAt, deleting, phase, finishedAt] = r.out.trim().split("\t");
+  if (!createdAt || deleting || Date.parse(createdAt) > Date.parse(session.from)) return null;
+  const over = phase === "Succeeded" || phase === "Failed";
+  return { stoppedAt: over ? Date.parse(finishedAt ?? "") || Date.parse(session.from) + session.secs * 1000 : 0 };
+}
+
+/**
+ * The sessions whose charge has not landed, once the process that ended the
+ * pod has had its time. Housekeeping for the scheduler tick. That process
+ * may have died before it deleted the pod, so a pod still there is not
+ * charged as ended (the session's key would bar the rest of its life): a
+ * one-off is deleted now and charged for what it held; a shared one may be
+ * in use again, so it stays, written down as held until now, and is charged
+ * when its reaper ends it or it is found gone.
+ */
 export async function settleOwedPods(now = Date.now(), graceMs = 2 * 60_000): Promise<number> {
   if (!marksInDatabase()) return 0;
   let settled = 0;
@@ -855,6 +878,14 @@ export async function settleOwedPods(now = Date.now(), graceMs = 2 * 60_000): Pr
     const { at, ...session } = m.data;
     if (now - Date.parse(at) < graceMs) continue;
     try {
+      const pod = await podOfSession(session);
+      if (pod) {
+        session.secs = Math.max(session.secs, ((pod.stoppedAt || now) - Date.parse(session.from)) / 1000);
+        markPut(m.tenant, "pod-charge", m.key, { ...session, at });
+        if (!ONE_OFF_KINDS.has(session.kind)) continue;
+        const gone = await deletePod(session.podName);
+        if (gone.status !== 0) throw new Error(`could not delete ${session.podName}: ${gone.err.trim().slice(0, 200)}`);
+      }
       await settlePod(m.tenant, session);
       settled++;
     } catch (err) {
@@ -863,6 +894,8 @@ export async function settleOwedPods(now = Date.now(), graceMs = 2 * 60_000): Pr
   }
   return settled;
 }
+
+const deletePod = (name: string) => kc(["--request-timeout=20s", "delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"], undefined, { timeoutMs: 25_000 });
 
 /**
  * Every live pod of this kind made under the rule that plan credit pays

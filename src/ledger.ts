@@ -71,6 +71,10 @@ export interface LedgerEntry {
     /** The legs those credits paid. The legs above are top-up's, so they
      *  still sum to the charge; `agents` split both together. */
     covered?: { modelUsd: number; computeUsd: number; networkUsd: number };
+    /** One wallet: written after a period that renews had ended and before its
+     *  renewal, whose period begins at that end: what of this charge that
+     *  period pays instead, once it is there. */
+    awaits?: { closes: string; usd: number };
   };
   /** Legacy grant metadata, retained for statement replay and trial extensions. */
   carriedUsd?: number;
@@ -140,6 +144,10 @@ export interface LedgerEntry {
    *  database's clock (`landed_at`), whatever its statement date `t` says. */
   landedAt?: string;
 }
+
+/** The key of the line that gives top-up back what a renewed period paid of
+ *  the charges written before its renewal (split.awaits). */
+export const RENEWAL_PAID = "renewal-paid:";
 
 /** How long after its work a charge may land and still be dated by it. A
  *  top-up that ended meanwhile is kept open as long (foldrun-admin credits.ts). */
