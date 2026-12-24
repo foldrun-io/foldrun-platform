@@ -83,7 +83,7 @@ export function refusalText({ reason, status, retry_after }, browser, windowSett
   const open = browser ? ` If you have ${browser}, open the page there once.` : "";
   const again = ` Try again in ${retry_after ?? 10} seconds.`;
   switch (reason) {
-    case "bot_check": return `The site answered with a bot check${http}, not the page. ${browser ? `Some checks finish by themselves in a browser.${open}` : "It refuses automated readers."} ${ELSEWHERE}${windowSetting ? " For a site that needs a browser with a window, the agent's file has a setting, `headless: false` under `web.browse`." : ""}`;
+    case "bot_check": return `The site answered with a bot check${http}, not the page. ${browser ? `Some checks finish by themselves in a browser.${open}` : "It refuses automated readers."} ${ELSEWHERE}${windowSetting ? " Some sites only render in a browser with a window: the agent's file has a setting for that, `headless: false` under `web.browse`." : ""}`;
     case "access_denied": return `The site refused access${http}. It does not allow this reader. ${ELSEWHERE}`;
     case "http_status":
       if (status === 404 || status === 410) return `The site has no page at this address${http}. Do not repeat this call. Check the address, or search for the page.`;

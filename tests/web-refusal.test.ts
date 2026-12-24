@@ -436,7 +436,7 @@ test("the cloud browser: a check that stopped the steps is a plain failure, and 
 // ---- fetch climbs by itself (web/climb.mjs) ------------------------------
 
 const RSS = (site: string) => `<rss><channel><title>News</title><item><title>The story</title><link>${site}/story-1</link><description>Short</description><content:encoded><![CDATA[<p>The whole story, from the feed.</p>]]></content:encoded></item><item><title>Another</title><link>${site}/other</link><description>More</description></item></channel></rss>`;
-type Opened = { url: string; window: boolean; argv: string[] };
+type Opened = { url: string; window: boolean; argv: string[]; env: Record<string, string> };
 /** A site whose plain request meets `plain`, and a browse service that answers as `browser` says. */
 async function ladder(o: { plain: [number, string]; browser: (c: Opened) => { page: string } | { refused: Refusal } | { status: number; page: string }; feed?: boolean }, run: (l: { site: string; opened: Opened[]; hits: string[]; dir: string; fetchPage: (args: string[], env?: Json) => Promise<{ code: number | null; out: string; err: string }> }) => Promise<void>) {
   const opened: Opened[] = [];
@@ -447,7 +447,7 @@ async function ladder(o: { plain: [number, string]; browser: (c: Opened) => { pa
         const chunks: Buffer[] = [];
         for await (const c of q) chunks.push(c as Buffer);
         const body = JSON.parse(Buffer.concat(chunks).toString()) as { argv: string[]; env: Record<string, string> };
-        const c = { url: body.argv[body.argv.indexOf("--url") + 1], window: body.env.FOLDRUN_BROWSER_HEADLESS === "0", argv: body.argv };
+        const c = { url: body.argv[body.argv.indexOf("--url") + 1], window: body.env.FOLDRUN_BROWSER_HEADLESS === "0", argv: body.argv, env: body.env };
         opened.push(c);
         const a = o.browser(c);
         const ok = "page" in a;
@@ -554,7 +554,7 @@ test("fetch climbs: nothing works is one message; and what never climbs", async 
     assert.deepEqual(opened, []);
     assert.match((await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_ACTIONS: "search,fetch", FOLDRUN_RUN_ID: "r2" })).out, /from the site's feed/, "no browser for an agent that may not browse");
     assert.deepEqual(opened, []);
-    assert.match((await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_BROWSES_LEFT: "0", FOLDRUN_RUN_ID: "r3" })).out, /web\.browse limit is reached/);
+    assert.match((await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_BROWSES_DIR: "/no/such", FOLDRUN_WEB_BROWSES_LIMIT: "3", FOLDRUN_RUN_ID: "r3" })).out, /web\.browse limit is reached/);
     assert.deepEqual(opened, []);
   });
   // One's own 403 page: a browser is asked, and the page still comes back as the site sent it.
@@ -596,4 +596,54 @@ test("a site the step may not reach is not climbed for, and the plain fetch's wo
   const said = refusalText({ reason: "bot_check", status: 403 }, "a browser tool (web_browse)");
   assert.match(said, /web_browse[\s\S]*RSS or Atom feed/);
   assert.doesNotMatch(refusalText({ reason: "access_denied", status: 403 }, "a browser tool (web_browse)"), /web_browse/);
+});
+
+test("the feed's own entry is the same page, its query too, whatever tracking either carries", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "same-page-"));
+  try {
+    for (const f of ["climb.mjs", "feed.mjs", "refusal.mjs"]) fs.writeFileSync(path.join(dir, f), program(f));
+    const { samePage } = await import(path.join(dir, "climb.mjs")) as { samePage: (a: string, b: string) => boolean };
+    assert.equal(samePage("https://a.com/index.php?id=99", "https://a.com/index.php?id=5"), false);
+    assert.equal(samePage("https://www.a.com/s/?utm_source=rss&b=2&a=1", "https://a.com/s?a=1&b=2&fbclid=x"), true);
+    assert.equal(samePage("https://a.com/s?ref=2", "https://a.com/s"), false, "only what is known to be tracking");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fetches together share one web.browse limit, reserved before a browser starts", async () => {
+  await ladder({ plain: BOT, browser: () => bot }, async ({ site, dir, opened, fetchPage }) => {
+    const slots = path.join(dir, "slots");
+    fs.mkdirSync(slots);
+    const all = await Promise.all([1, 2, 3, 4].map((n) => fetchPage(["--url", `${site}/${n}`], { FOLDRUN_WEB_BROWSES_DIR: slots, FOLDRUN_WEB_BROWSES_LIMIT: "1", FOLDRUN_RUN_ID: `p${n}` })));
+    assert.equal(opened.length, 1);
+    assert.ok(all.every((r) => /web\.browse limit is reached/.test(r.err)));
+  });
+});
+
+test("a climbed read carries no sign-in, state, identity or vendor of the agent's own", async () => {
+  await ladder({ plain: BOT, browser: () => ({ page: "x" }) }, async ({ site, opened, fetchPage }) => {
+    const own = { VENDOR: "browserbase", SECRET: "V_KEY", COOKIES: "MY_COOKIES", COOKIE_DOMAIN: "a.com", STATE: "s.json", STATE_KEY: "K", STORAGE: "MY_STORE", SESSION: "me", IDENTITIES: "{}", USER_AGENT: "UA", DEVICE: "Pixel 7", LOCALE: "fa", TIMEZONE: "Asia/Tehran", EXTENSIONS: "x", INIT: "a.js", LIVE: "1", VIDEO: "1" };
+    const env = Object.fromEntries(Object.entries(own).map(([k, v]) => [`FOLDRUN_BROWSER_${k}`, v]));
+    const r = await fetchPage(["--url", `${site}/1`], { ...env, MY_COOKIES: "cookie-value", FOLDRUN_BROWSER_DENY: "eval" });
+    assert.match(r.out, /read with our browser/, r.err);
+    assert.deepEqual(Object.keys(own).filter((k) => `FOLDRUN_BROWSER_${k}` in opened[0].env), []);
+    assert.ok(!JSON.stringify(opened[0]).includes("cookie-value"));
+    assert.equal(opened[0].env.FOLDRUN_BROWSER_DENY, "eval", "its limits stay");
+  });
+});
+
+test("real Chromium: js and a live window's steps are held on a check too; a wait for a person is not", { skip: !PW && "set FOLDRUN_TEST_PLAYWRIGHT", timeout: 120_000 }, async () => {
+  await lab(async ({ site, dir, clicks, call }) => {
+    const env = { FOLDRUN_BROWSE_SERVICE_LOCAL: "1", FOLDRUN_BROWSER_ENGINE: "chromium", FOLDRUN_BROWSER_LIVE_ROOT: path.join(dir, "live") };
+    const js = await call("browse.mjs", ["--url", `${site}/never`, "--js", "fetch('/clicked').then(() => 'ran')"], env);
+    assert.equal(js.code, 1, js.out);
+    assert.match(js.err, /refused: bot_check/);
+    const after = await call("browse.mjs", ["--url", `${site}/slow`, "--js", "document.title"], env);
+    assert.match(after.out, /Real/, after.err);
+    try {
+      const live = await call("browse.mjs", ["--url", `${site}/never`, "--live", "true", "--actions", '[{"wait":300},{"click":"#go"}]'], env);
+      assert.equal(live.code, 1, live.out);
+      assert.match(live.err, /action 1: [\s\S]*still a bot check: stopped after action 1/);
+    } finally { await call("browse.mjs", ["--url", `${site}/never`, "--live", "end"], env); }
+    assert.deepEqual(clicks, []);
+  }, PW!);
 });
