@@ -53,6 +53,8 @@ export interface BrowseInput {
 export interface BrowseResult {
   browser?: BrowserLaunch;
   url: string;
+  /** The page's own HTTP status, when it was an error (400 and up). */
+  status?: number;
   /** The page as markdown or text (mode markdown | text). */
   text?: string;
   /** mode screenshot: the page as a PNG, base64. */
@@ -225,6 +227,8 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
     else if (o.t === "file" && o.d && typeof o.path === "string" && o.path.endsWith("outputs/page.png")) png = Buffer.from(o.d, "base64");
     else if (o.t === "exit") exit = typeof o.code === "number" ? o.code : 1;
   }
+  const said = [...Buffer.concat(err).toString("utf8").matchAll(/^status: HTTP ([45]\d\d)$/gm)].pop();
+  const status = said ? { status: Number(said[1]) } : {};
   // Only a pod's own refusal (or no connection at all) is known not to have
   // run; a call whose answer was lost before its start may have (Codex).
   if (!started) return refused ? { error: "unavailable", message: "the browser call did not start" } : { error: "outcome_unknown", message: "the browser call's answer was lost; what it did is not known" };
@@ -245,11 +249,11 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   if (input.mode === "screenshot") {
     if (!png) return after("url_not_accessible", "no screenshot came back");
     if (png.length > LIMITS.screenshotBytes) return after("screenshot_too_large", `the page's screenshot is ${png.length} bytes, over ${LIMITS.screenshotBytes}`);
-    return { result: { url: input.url, ...(browser ? { browser } : {}), screenshot: { media_type: "image/png", data: png.toString("base64") } } };
+    return { result: { url: input.url, ...status, ...(browser ? { browser } : {}), screenshot: { media_type: "image/png", data: png.toString("base64") } } };
   }
   let text = Buffer.concat(out).toString("utf8");
   if (text.length > LIMITS.textChars) text = text.slice(0, LIMITS.textChars);
-  return { result: { url: input.url, ...(browser ? { browser } : {}), text } };
+  return { result: { url: input.url, ...status, ...(browser ? { browser } : {}), text } };
 }
 
 // ---------------------------------------------------------------- the rows

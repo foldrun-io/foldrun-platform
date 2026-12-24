@@ -1,5 +1,5 @@
 // Why a page could not be read: the one place that recognises a refusal (a
-// bot check, a block page, a refusing status) and puts it in words.
+// bot check, a block page) and puts it in words.
 //
 // This file is the source. The gateway imports it, and the gallery's web tool
 // ships it as web/refusal.mjs (tests/web-refusal.test.ts holds the two equal;
@@ -14,48 +14,57 @@ export const REFUSALS = ["bot_check", "access_denied", "http_status", "timeout",
 /** A refusal page is short. A longer page is content, whatever it mentions. */
 const SHORT = 1500;
 /** Whole titles or opening lines, never words inside a sentence. */
+const HUMAN = /^(?:please |let's )?(?:verify|verifying|confirm)(?: that)? you(?:'re| are)(?: a)? human(?: by completing the action below)?(?:\. this may take a few seconds)?$/;
 const CHECK = [
   /^just a moment$/,
   /^performing security verification$/,
   /^vercel security checkpoint$/,
   /^we're verifying your browser$/,
   /^checking your browser before accessing\b.{0,100}$/,
-  /^(?:please |let's )?(?:verify|verifying|confirm)(?: that)? you(?:'re| are)(?: a)? human(?: by completing the action below)?(?:\. this may take a few seconds)?$/,
+  HUMAN,
 ];
 const DENIED = [/^access denied$/, /^attention required! \| cloudflare$/, /^sorry, you have been blocked$/];
-/** What only the vendors' own pages say beside the headline. */
-const CHECK_PROOF = /\bray id\b|\breference #|security (?:service to protect|of your connection)|malicious bots|unusual (?:traffic|activity)|enable javascript and cookies to continue|website owner\?/i;
-const DENIED_PROOF = /\bray id\b|\breference #\s*[\da-f]+\./i;
+/** What only the vendors' own pages carry: Cloudflare's Ray ID, Akamai's
+ *  reference, and the script of a challenge page (never of an ordinary page
+ *  behind the same vendor). Words alone, or a status alone, prove nothing:
+ *  one's own error page has those too. */
+const RAY = /\bray id:?\s*[\da-f]{16}\b/i;
+const REFERENCE = /\breference #\s*[\da-f]+(?:\.[\da-f]+){2,}/i;
+const CHALLENGE_SCRIPT = /\b_cf_chl_opt\b|\/cdn-cgi\/challenge-platform\/h\/|\/\.well-known\/vercel\/security\//;
+const HOST = /^[\w-]+(?:\.[\w-]+)+$/;
 
 const line = (s) => String(s ?? "").replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim().replace(/^#+ /, "").replace(/(?:\s*(?:\.|\u2026))+$/, "").toLowerCase();
 
 /**
- * The refusal a page is, or null when it is a page to read.
- * `header` reads one response header; `text` is the page's visible text.
+ * The refusal a page is, or null when it is a page to read: null too for a
+ * check in words or a language not known here.
+ * `header` reads one response header; `text` is the page's visible text;
+ * `html` its source, or its scripts, when there is one.
  */
-export function refusalOf({ status = null, header = () => null, title = "", text = "" }) {
+export function refusalOf({ status = null, header = () => null, title = "", text = "", html = "" }) {
   const body = String(text ?? "").trim();
   if (body.length > SHORT) return null;
   const said = (reason) => ({ reason, ...(status >= 400 ? { status } : {}) });
   const vercel = header("x-vercel-mitigated");
   if (header("cf-mitigated") === "challenge" || vercel === "challenge") return said("bot_check");
   if (vercel === "deny") return said("access_denied");
-  const refused = status === 403 || status === 429 || status === 503;
-  const lines = body.split("\n").map(line).filter(Boolean).slice(0, 2);
+  const lines = body.split("\n").map(line).filter(Boolean);
   // Cloudflare's page opens with the site's own host name.
-  const heads = [line(title), lines[0], ...(/^[\w-]+(?:\.[\w-]+)+$/.test(lines[0] ?? "") ? [lines[1]] : [])].filter(Boolean);
+  const heads = [line(title), HOST.test(lines[0] ?? "") ? lines[1] : lines[0]].filter(Boolean);
   const is = (list, h) => list.some((re) => re.test(h));
-  if (heads.some((h) => is(CHECK, h)) && (refused || CHECK_PROOF.test(body) || (body.length <= 40 && is(CHECK, line(title))))) return said("bot_check");
-  if (heads.some((h) => is(DENIED, h)) && (refused || DENIED_PROOF.test(body))) return said("access_denied");
-  if (status === 429) return said("site_rate_limit");
-  if (status === 403) return said("access_denied");
-  if (status >= 500) return said("http_status");
-  return null;
+  const vendor = RAY.test(body) || REFERENCE.test(body);
+  if (heads.some((h) => is(CHECK, h))) {
+    const nothingElse = is(CHECK, line(title)) && lines.every((l) => is(CHECK, l) || HOST.test(l) || l === "website owner? click here to fix");
+    // A human check behind a refusing status: some sites write their own.
+    const human = (status === 403 || status === 429) && heads.some((h) => HUMAN.test(h));
+    if (vendor || nothingElse || human || CHALLENGE_SCRIPT.test(html ?? "")) return said("bot_check");
+  }
+  return vendor && heads.some((h) => is(DENIED, h)) ? said("access_denied") : null;
 }
 
-/** The refusal of a plain request that failed with a status, page or not. */
+/** Why a plain request that failed with a status gave no page, when nothing shows who refused it. */
 export function statusRefusal(status) {
-  return { reason: status === 429 ? "site_rate_limit" : status === 403 ? "access_denied" : "http_status", status };
+  return { reason: status === 429 ? "site_rate_limit" : "http_status", status };
 }
 
 /** A request that threw: out of time, or no answer at all. */
@@ -74,10 +83,11 @@ export function refusalText({ reason, status, retry_after }, browser) {
   const again = ` Try again in ${retry_after ?? 10} seconds.`;
   switch (reason) {
     case "bot_check": return `The site answered with a bot check${http}, not the page. It refuses automated readers. ${ELSEWHERE}`;
-    case "access_denied": return `The site refused access${http}. It may not allow automated readers.${open} ${ELSEWHERE}`;
+    case "access_denied": return `The site refused access${http}. It does not allow this reader. ${ELSEWHERE}`;
     case "http_status":
       if (status === 404 || status === 410) return `The site has no page at this address${http}. Do not repeat this call. Check the address, or search for the page.`;
       if (status === 401) return `The page needs a sign-in${http}. ${ELSEWHERE}`;
+      if (status === 403) return `The site refused this request${http}.${open} ${ELSEWHERE}`;
       return `The site answered with an error${http}, not the page.${open} ${ELSEWHERE}`;
     case "timeout": return `The page did not answer in time.${open} ${ELSEWHERE}`;
     case "unreachable": return "The page could not be reached: the address did not answer, sent too many redirects, or is not public. Do not repeat this call. Check the address, or use another source.";

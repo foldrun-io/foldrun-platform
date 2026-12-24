@@ -1855,7 +1855,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       const r = got.result;
       const maxChars = Math.min(RESULT_TEXT_MAX, c.max_content_tokens ? c.max_content_tokens * 4 : RESULT_TEXT_MAX);
       const launch = browserLaunch(r.browser);
-      const page = r.url + (launch ? `\nBrowser: ${launch.engine} ${launch.version}${launch.fallbackReason ? ` (Chrome fallback: ${launch.fallbackReason})` : ""}` : "");
+      const page = r.url + (r.status ? `\nHTTP status: ${r.status}` : "") + (launch ? `\nBrowser: ${launch.engine} ${launch.version}${launch.fallbackReason ? ` (Chrome fallback: ${launch.fallbackReason})` : ""}` : "");
       const content: Block[] = [{ type: "text", text: page }];
       if (r.screenshot) content.push({ type: "image", source: { type: "base64", media_type: r.screenshot.media_type, data: r.screenshot.data } });
       else if (r.text) content.push({ type: "text", text: r.text.slice(0, maxChars) });

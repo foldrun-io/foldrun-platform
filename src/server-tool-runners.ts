@@ -429,13 +429,14 @@ export async function directFetch(
   if ("error" in got) return got;
   const { res, url: current } = got;
   const type = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-  const refusal = (title: string | null, text: string) => refusalOf({ status: res.status, header: (n) => res.headers.get(n), title, text });
+  const refusal = (title: string | null, text: string, html = "") => refusalOf({ status: res.status, header: (n) => res.headers.get(n), title, text, html });
   if (blocked(res) || !res.ok) {
     // The page beside the status says whether it is a bot check; one that cannot be read leaves the status.
     let said: Refusal | null = null;
     if (type === "text/html" || type === "application/xhtml+xml") {
-      const page = await res.text().then(htmlToText, () => null);
-      said = page && refusal(page.title, page.text);
+      const html = await res.text().catch(() => "");
+      const page = htmlToText(html);
+      said = refusal(page.title, page.text, html);
     } else await res.body?.cancel().catch(() => {});
     said ??= refusal(null, "") ?? statusRefusal(res.status);
     return { error: res.status === 429 ? "too_many_requests" : "url_not_accessible", why: said };
@@ -451,7 +452,7 @@ export async function directFetch(
   let text: string;
   if (type === "text/html" || type === "application/xhtml+xml" || (type === "" && /<html[\s>]/i.test(raw.slice(0, 2000)))) {
     ({ title, text } = htmlToText(raw));
-    const why = refusal(title, text);
+    const why = refusal(title, text, raw);
     if (why) return { error: "url_not_accessible", why };
   } else if (type.startsWith("text/") || type === "application/json" || type.endsWith("+json") || type === "application/xml" || type.endsWith("+xml")) {
     text = raw;
