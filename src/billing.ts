@@ -647,11 +647,20 @@ export interface Billing {
   boughtBalanceUsd?(tenant: string): Promise<number>;
   /** Spendable credits available to credits-only models and tools. */
   toppedUpUsd?(tenant: string): Promise<number>;
+  /** One wallet: what the subscription's credits may still pay for anything
+   *  but Claude, beside `toppedUpUsd`; 0 for any other organization. `limit`,
+   *  with nothing left: which limit is reached and when it resets. */
+  subscriptionLeft?(tenant: string): Promise<{ usd: number; limit?: string }>;
+  /** Write a charge that is not a Claude call, paid from the subscription's
+   *  credits first on one wallet, then top-up; `topUpOnlyUsd` of it from
+   *  top-up alone. The line as written, null when it is there already.
+   *  Absent: the ledger's own append. */
+  appendCharge?(tenant: string, entry: LedgerEntry, opts?: { topUpOnlyUsd?: number }): Promise<LedgerEntry | null>;
   /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
    *  the account's plan lock (model-gateway.ts admitCall). */
-  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<{ status: number; code: string; message: string } | null>;
+  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude"): Promise<{ status: number; code: string; message: string } | null>;
   /** Whether the account may store `addBytes` more now (FOL-784): once plan
    *  credit pays Claude only, storage past the plan is the top-ups', and a
    *  new upload waits while they cannot pay another day of what is stored
@@ -680,6 +689,10 @@ export interface Billing {
   /** Do the Claude logins serve only what this team's subscription credits
    *  pay (one wallet: owner, 24 Dec 2026)? Absent: no such rule. */
   loginsForCreditsOnly?(tenant: string): Promise<boolean>;
+  /** Does one wallet apply to this organization: a live period sold in
+   *  credits, or one wallet on sale? Then the platform-wide daily amount
+   *  holds none of its calls. Absent: no. */
+  oneWallet?(tenant: string): Promise<boolean>;
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a
    *  model the plan leaves out (Fable on Pro)? What the model catalogue

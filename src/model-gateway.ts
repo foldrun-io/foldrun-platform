@@ -42,7 +42,7 @@ import { claudeRouteOrder, walletBedrockEnabled, setting, supplyStanding } from 
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { cloudPayerMark, cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { cloudPayerMark, cloudTopUpRefusal, dailyLimitUsd, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -135,9 +135,11 @@ export interface GatewayDeps {
   /** What the account's wallet top-ups hold (wallet-only.ts), null where
    *  nothing is billed: what pays a wallet-only model, never plan credit. */
   toppedUp(tenant: string): Promise<number | null>;
+  /** What pays for anything but Claude (wallet-only.ts spendableUsd). */
+  spendable(tenant: string): Promise<number | null>;
   /** Whether a wallet-only call's charge fits the top-ups beside what is
    *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
-  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<Refusal | null>;
+  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude"): Promise<Refusal | null>;
   /** Whether the wallet and the monthly limit cover another `usd` beside holds. */
   /** `usage`: the account's extra usage as this admission already read it
    *  under the same lock — judged on that, not read a second time. */
@@ -222,6 +224,7 @@ const realDeps: GatewayDeps = {
   entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
+  spendable: (tenant) => spendableUsd(tenant),
   // A billing that cannot check the money is a wait, never a yes (Codex review).
   walletOnlyRoom: async (tenant, usd, what) => {
     const b = billing();
@@ -291,7 +294,7 @@ export function messageSpeed(provider: SupplyProviderName, model: string, speed:
 export function setGatewayDepsForTests(d: Partial<GatewayDeps> | null): void {
   // A test that gives a balance and no top-ups reads its balance as top-ups:
   // an install with one pot, as billing().toppedUpUsd absent is.
-  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance, walletOnlyRoom: async () => null } : {}), ...d } : realDeps;
+  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance, walletOnlyRoom: async () => null } : {}), ...((d.toppedUp ?? d.balance) ? { spendable: (d.toppedUp ?? d.balance)! } : {}), ...d } : realDeps;
   balances.clear();
 }
 
@@ -1269,7 +1272,7 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (who?.topUpsOnly === true || walletOnlyProvider(provider)) {
     let topped: number | null;
     try {
-      topped = await deps.toppedUp(tenant);
+      topped = await (isClaude(provider) ? deps.toppedUp : deps.spendable)(tenant);
     } catch {
       return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
     }
@@ -1317,7 +1320,7 @@ export async function toolCreditRefusal(who: CallWho, tool: string): Promise<Ref
     if (ent.kind === "exempt" && ent.reason === "operator") return null;
     const refused = await subscriptionRefusal(tenant, payerRunId(who), ent);
     if (refused) return refused;
-    const usd = await deps.toppedUp(tenant);
+    const usd = await deps.spendable(tenant);
     return usd !== null && usd > 0 ? null : toolTopUpRefusal(tool);
   } catch {
     return { status: 503, message: `foldrun's tools: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
@@ -1546,7 +1549,7 @@ export async function admitCall(...args: Parameters<typeof admit>): Promise<Admi
       // Only admission knows whether this call could spend subscription
       // credit. A customer's Claude call spends credits (owner, 16 Dec 2026).
       const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), result.directClaude);
-      if (error) result.refuse.creditError = result.refuse.limit ? { ...error, message: `${result.refuse.limit} ${error.message}` } : error;
+      if (error) result.refuse.creditError = result.refuse.limit && !error.message.includes(result.refuse.limit) ? { ...error, message: `${result.refuse.limit} ${error.message}` } : error;
     } catch {
       return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
     }
@@ -1596,11 +1599,14 @@ async function admit(
   const toolTopUp = !!fixed && toolUsesTopUps(who);
   const cloudCall = who.topUpsOnly === true;
   const walletOnlyCall = !!fast || cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
+  // Claude at the real price is top-up's alone; the rest may draw on a
+  // subscription's credits too.
+  const claudeCall = !fixed && isClaude(provider, readModelName(body));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
   let toppedUp: number | null = null;
   if (walletOnlyCall && !exemptAccount) {
     try {
-      toppedUp = await deps.toppedUp(who.tenant);
+      toppedUp = await (claudeCall ? deps.toppedUp : deps.spendable)(who.tenant);
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
@@ -1704,6 +1710,7 @@ async function admit(
     if (refused) return { refuse: refused, directClaude };
   }
   const customerDailyUsd = who.customer ? (await customerLimits(who.tenant)).dailyModelUsd : null;
+  const dailyUsd = await dailyLimitUsd(who.tenant, standing);
   const paygTopUp = subscribed && billing().planClaudeOnly?.() === true;
   const reasonOf = (covered: boolean, again: PlanCover | null): string =>
     walletOnlyCall ? WALLET_TOPUP_REASON : covered ? "plan" : paygTopUp ? PAYG_TOPUP_REASON : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
@@ -1724,8 +1731,10 @@ async function admit(
         ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
+        ...(standing.ownDaily ? { ownDaily: true } : {}),
       },
-      standing.dailyUsd,
+      // A period sold in credits has its own limits, and no other.
+      covered && credits ? 0 : dailyUsd,
     );
     return { ...result, covered };
   };
@@ -1828,7 +1837,7 @@ async function admit(
             const bound = fastHold?.bound ?? Math.max(walletBound, trueBound);
             let over: Refusal | null;
             try {
-              over = await deps.walletOnlyRoom(who.tenant, fastHold?.charge ?? chargeOf(bound), toolTopUp ? "tool" : undefined);
+              over = await deps.walletOnlyRoom(who.tenant, fastHold?.charge ?? chargeOf(bound), toolTopUp ? "tool" : claudeCall ? "claude" : undefined);
             } catch {
               // A read that failed: a wait, nothing sent or held (Codex review).
               return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
@@ -1839,7 +1848,7 @@ async function admit(
         : { held: await reserve(walletOnlyCall ? false : onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse, directClaude };
   const held = outcome.held;
-  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: "key_limit" }, directClaude };
+  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}`, code: held.organization ? "organization_daily_limit" : "key_limit" }, directClaude };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any

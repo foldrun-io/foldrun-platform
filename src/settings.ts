@@ -1259,7 +1259,7 @@ export function platformKeyAllowedFor(tenant: string, hosted: boolean, env: Node
  *  nothing is granted — a refusal or a switch-off must land within a poll
  *  even through an outage. Without a database (a test, a self-host) the
  *  snapshot is the settings file's and the levers are empty. */
-export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number } | { ok: false; reason: string; /** Passing: ask again. */ moment?: true } {
+export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number; /** Set by the operator for this organization. */ ownDaily?: true } | { ok: false; reason: string; /** Passing: ask again. */ moment?: true } {
   if (setting("models.supply.enabled") !== true) return { ok: false, reason: "foldrun's models are switched off on this platform" };
   const snap = reg.snap;
   if (!snap || (databaseEnabled() && now - snap.at > PLATFORM_KEY_MAX_AGE_MS)) {
@@ -1268,7 +1268,7 @@ export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: 
   if (snap.supplyDenied.has(tenant)) return { ok: false, reason: "foldrun's models are not available to this organization — contact support" };
   const own = snap.supplyDailyUsd.get(tenant);
   const global = setting("models.supply.daily_usd");
-  return { ok: true, dailyUsd: own ?? (typeof global === "number" ? global : 50) };
+  return own !== undefined ? { ok: true, dailyUsd: own, ownDaily: true } : { ok: true, dailyUsd: typeof global === "number" ? global : 50 };
 }
 
 /** For tests: the supply levers on the snapshot. */

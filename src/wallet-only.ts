@@ -48,6 +48,12 @@ export function walletOnlyProviders(): SupplyProviderName[] {
   return raw.split(",").map((x) => x.trim()).filter((p): p is SupplyProviderName => isSupplyProvider(p) && p !== "anthropic");
 }
 
+/** Claude, whichever credential serves it: subscription credits pay it only as
+ *  a covered call on the login pool, never at the real price. */
+export function isClaude(provider: string, model?: string | null): boolean {
+  return provider === "anthropic" || /(^|[./])claude/i.test(model ?? "");
+}
+
 /** Is this provider's every model paid from top-ups only? */
 export function walletOnlyProvider(provider: string): boolean {
   return walletOnlyProviders().includes(provider as SupplyProviderName);
@@ -55,7 +61,8 @@ export function walletOnlyProvider(provider: string): boolean {
 
 /** Why a wallet-only model cannot be used now: the reason the catalogue and
  *  a step's refusal show (no prefix). */
-export function walletOnlyReason(): string {
+export function walletOnlyReason(limit?: string): string {
+  if (limit) return `paid from credits. ${limit} Top up under Billing (\`foldrun billing top-up <usd>\`) to use it now`;
   return "paid from credits, and this organization has none left — top up under Billing (`foldrun billing top-up <usd>`) to use it";
 }
 
@@ -65,19 +72,43 @@ export function walletOnlyRefusal(provider: string, model?: string): { status: n
 }
 
 /** What may pay a wallet-only model, for the catalogue and a step's supply:
- *  the top-ups, or no limit for an account the operator charges nothing
+ *  the credits, or the top-ups alone for Claude, or no limit for an account the operator charges nothing
  *  (admitCall admits it the same way: Codex review). */
-export async function walletOnlyFunds(tenant: string): Promise<number | null> {
+export async function walletOnlyFunds(tenant: string, claude = false): Promise<number | null> {
+  return (await fundsOf(tenant, claude)).usd;
+}
+async function fundsOf(tenant: string, claude = false): Promise<Spendable> {
   // At the model door, as admitCall asks it (Codex review).
   const e = await entitlementOf(tenant, { door: "model" });
   // Unreadable is not a decision: thrown, so callers keep "not known" (Codex review).
   if (e.kind === "unreadable") throw new Error("the organization's billing could not be read");
-  if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
+  if (e.kind === "exempt" && e.reason === "operator") return { usd: Number.POSITIVE_INFINITY };
   // No plan or wallet standing: the door refuses before the money,
   // so nothing here is usable either (Codex review).
-  if (e.kind === "none") return 0;
-  return toppedUpUsd(tenant);
+  if (e.kind === "none") return { usd: 0 };
+  return claude ? { usd: await toppedUpUsd(tenant) } : spendable(tenant);
 }
+
+/** The day's amount that holds an organization's calls, but those its
+ *  subscription's credits pay (0: none): the operator's own for it, or the
+ *  platform-wide one where one wallet does not apply. An unread plan keeps it. */
+export async function dailyLimitUsd(tenant: string, standing: { dailyUsd: number; ownDaily?: true }): Promise<number> {
+  if (standing.ownDaily || !(standing.dailyUsd > 0)) return standing.dailyUsd;
+  const b = billing();
+  return b.enabled() && (await b.oneWallet?.(tenant).catch(() => false)) ? 0 : standing.dailyUsd;
+}
+
+interface Spendable { usd: number | null; limit?: string }
+/** What pays for anything but Claude: the top-ups, and on one wallet what the
+ *  subscription has left; with nothing left, `limit` says which limit is
+ *  reached and when it resets. */
+async function spendable(tenant: string): Promise<Spendable> {
+  const b = billing();
+  const left = b.enabled() && b.subscriptionLeft ? await b.subscriptionLeft(tenant) : { usd: 0 };
+  const topped = await toppedUpUsd(tenant);
+  return topped === null ? { usd: null } : { ...left, usd: left.usd + topped };
+}
+export const spendableUsd = async (tenant: string): Promise<number | null> => (await spendable(tenant)).usd;
 
 /** What the account's top-ups hold now, in dollars; null where nothing is
  *  billed. Read fresh: money is never decided on an old reading. */
@@ -153,14 +184,15 @@ export function toolRefusalCode(code?: string): string {
 // ---------------------------------------------- the runner's synchronous ask
 
 const FRESH_MS = 30_000;
-const known = new Map<string, { usd: number | null; at: number; reading: boolean }>();
+interface Reading extends Spendable { at: number; reading: boolean }
+const known = new Map<string, Reading>();
 let readerForTests: ((tenant: string) => Promise<number | null>) | null = null;
 
-function refresh(tenant: string, entry: { usd: number | null; at: number; reading: boolean }): void {
+function refresh(tenant: string, entry: Reading): void {
   if (entry.reading) return;
   entry.reading = true;
-  void (readerForTests ?? walletOnlyFunds)(tenant)
-    .then((usd) => Object.assign(entry, { usd, at: Date.now(), reading: false }))
+  void (readerForTests ? readerForTests(tenant).then((usd): Spendable => ({ usd })) : fundsOf(tenant))
+    .then((f) => Object.assign(entry, { usd: f.usd, limit: f.limit, at: Date.now(), reading: false }))
     // Unknown stays unknown: the gateway decides each call anyway.
     .catch(() => Object.assign(entry, { reading: false }));
 }
@@ -175,7 +207,7 @@ function refresh(tenant: string, entry: { usd: number | null; at: number; readin
  * model, so no account is read for nothing; no timer.
  */
 let swept = 0;
-function reading(tenant: string): { usd: number | null; at: number; reading: boolean } {
+function reading(tenant: string): Reading {
   // Bounded: accounts not asked about for half an hour are let go, looked
   // for at most once a minute (Codex review).
   if (known.size > 1000 && Date.now() - swept > 60_000) {
@@ -200,6 +232,9 @@ export function knownUnfunded(tenant: string): boolean {
   }
   return entry.usd !== null && !(entry.usd > 0);
 }
+
+/** The limit behind a known empty reading, for its refusal. */
+export const knownLimit = (tenant: string): string | undefined => known.get(tenant)?.limit;
 
 /** Is it known, from a fresh reading, that the account HAS top-ups? For a
  *  default the account did not choose: unknown is a no (Codex review). */

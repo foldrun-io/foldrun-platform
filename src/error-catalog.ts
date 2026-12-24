@@ -71,6 +71,7 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   plan_limit: { fix: "Check the organization limit and free a place or request more room", command: "foldrun organization limits", command_kind: "diagnose", docs: DOCS },
   // How fast
   key_limit: { fix: "This key has reached a limit set on it", command: "foldrun keys ls", command_kind: "diagnose", docs: DOCS },
+  organization_daily_limit: { fix: "Wait for the organization's daily limit to reset, or contact support to raise it", docs: DOCS },
   rate_limited: { fix: "Slow down and retry after the Retry-After seconds", docs: DOCS },
   too_many_open: { fix: "Wait for a call to finish, then retry", docs: DOCS },
   // What was asked

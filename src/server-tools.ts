@@ -246,6 +246,7 @@ export const SECOND_LIMITS = {
   extra_usage_cap: "this call would exceed the monthly spending cap",
   extra_usage_limit: "this call would exceed the extra usage limit",
   key_limit: "this call would exceed the key's spending limit",
+  organization_daily_limit: "this call would exceed the organization's daily limit",
   allowance_used: "this call exceeds the plan's allowance",
   model_not_in_plan: "the plan does not cover this model",
   model_unavailable: "this model is unavailable",
