@@ -180,7 +180,7 @@ test("a CloudAgent organization's Reconnect opens its own dashboard, and nothing
   withVault(async () => {
     const { setNewTeamBrand, mailFaceOf } = await import("../src/team-brand.ts");
     const { platform } = await import("../../foldrun-core/src/platform.ts");
-    const env = { FOLDRUN_PUBLIC_URL: "https://dash.install.test", FOLDRUN_CLOUDAGENT_PUBLIC_URL: "https://dash.persian.test", FOLDRUN_RESEND_API_KEY: "re_test", FOLDRUN_SECRET_KEY: process.env.FOLDRUN_SECRET_KEY ?? "oauth-mail-test-install-key-01234" };
+    const env = { FOLDRUN_PUBLIC_URL: "https://dash.install.test", FOLDRUN_CLOUDAGENT_PUBLIC_URL: "https://dash.persian.test", FOLDRUN_CLOUDAGENT_HOSTS: "dash.persian.test", FOLDRUN_RESEND_API_KEY: "re_test", FOLDRUN_SECRET_KEY: process.env.FOLDRUN_SECRET_KEY ?? "oauth-mail-test-install-key-01234" };
     const was = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
     Object.assign(process.env, env);
     const file = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/AGENTS.md");
@@ -196,6 +196,10 @@ test("a CloudAgent organization's Reconnect opens its own dashboard, and nothing
       assert.equal(sent.length, 1);
       assert.match(sent[0].html, /href="https:\/\/dash\.persian\.test\/dashboard\/settings\?reconnect=CRM[^>]*padding:10px 20px/);
       assert.doesNotMatch(sent[0].html + sent[0].text, /dash\.install\.test/);
+      // No address of its own set: no Reconnect button, and never the install's address.
+      delete process.env.FOLDRUN_CLOUDAGENT_PUBLIC_URL;
+      assert.equal(await noteOAuthRefresh({ tenant: "acme", workspace: "desk" }, "ERP", "invalid_grant: token revoked"), "/dashboard/settings?reconnect=ERP");
+      assert.doesNotMatch(sent[1].html, /dashboard\/settings\?reconnect|href="#"/);
     } finally {
       globalThis.fetch = real;
       if (face) platform.mailFace = face; else delete platform.mailFace;

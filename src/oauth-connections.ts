@@ -76,15 +76,16 @@ export function providerOf(tokenUrl: string): string | null {
 
 /** Where the one click lands: the settings page, opened on this secret. */
 export function reconnectUrl(name: string, workspace?: string, origin?: string | null): string {
-  const base = (origin || process.env.FOLDRUN_PUBLIC_URL || "").replace(/\/+$/, "");
+  const base = (origin ?? process.env.FOLDRUN_PUBLIC_URL ?? "").replace(/\/+$/, "");
   const q = new URLSearchParams({ reconnect: name, ...(workspace ? { workspace } : {}) });
   return `${base}${workspace ? `/dashboard/${workspace}/settings` : "/dashboard/settings"}?${q}`;
 }
 
-/** The same page on the organization's own brand's dashboard, for a message to its people. */
+/** The same page on the organization's own brand's dashboard, for a message to its people.
+ *  A brand with no address set, or one that cannot be read: a path alone, never another brand's address. */
 async function reconnectLink(tenant: string, name: string, workspace?: string): Promise<string> {
   const brand = await teamBrand(tenant).catch(() => null);
-  return reconnectUrl(name, workspace, brand && mailFaceOf(brand)?.origin);
+  return reconnectUrl(name, workspace, brand === "foldrun" ? undefined : (brand && mailFaceOf(brand)?.origin) || "");
 }
 /** The mail's button, when there is an address to open. */
 const reconnectAct = (url: string) => (/^https?:\/\//i.test(url) ? { act: { en: "Reconnect", fa: "اتصال دوباره", url } } : {});
