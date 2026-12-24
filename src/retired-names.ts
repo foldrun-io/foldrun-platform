@@ -8,8 +8,9 @@
 // install: sign-up and every way an account is made refuse it. A finished delete does not prove that every
 // request authorized before it has drained, so the name is not offered back (Codex).
 //
-// With a database, names are reused as before: its rows are removed in one transaction under the people
-// lock, and nothing here applies.
+// With a database, names are reused: its rows are removed in one transaction under the people lock, and
+// nothing here applies. What billing keeps on purpose (the ledger, the wallet) stays under the name, so one
+// that has any of it is not given out: its next owner would read it (billing().nameKeepsRecords).
 
 import fs from "node:fs";
 import path from "node:path";
