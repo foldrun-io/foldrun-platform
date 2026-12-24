@@ -80,10 +80,21 @@ test("the starter's flow runs end to end, twice, and says why when Telegram refu
   fs.mkdirSync(box);
   fs.symlinkSync(ws, path.join(box, "workspace"));
   fs.writeFileSync(path.join(box, "sitecustomize.py"), STUB);
-  setSecret("acme", "TELEGRAM_BOT_TOKEN", TOKEN, "desk");
   const { steps } = parseFlow("news.md", files[0].content);
-  const go = async () => (await waitForRun("acme", "desk", startFlowRun("acme", "desk", steps, "news").id, 60_000)).run!;
+  const go = async (test = false) => (await waitForRun("acme", "desk", startFlowRun("acme", "desk", steps, "news", null, [], null, null, { test }).id, 60_000)).run!;
   const why = (run: Awaited<ReturnType<typeof go>>) => JSON.stringify(run.steps.map((s) => [s.agent, s.status, s.result, s.events]));
+
+  // The dashboard's Preview: a test run before Telegram is set up at all. It
+  // completes with the digest on it and sends nothing.
+  const preview = await go(true);
+  assert.equal(preview.status, "completed", why(preview));
+  assert.deepEqual(preview.steps[1].data, { text: "AI wins a prize\nhttps://a.test/1" });
+  assert.match(preview.steps[2].result ?? "", /^Sent nothing: this is a test run/);
+  assert.ok(!fs.existsSync(path.join(root, "sent.txt")), "nothing reached Telegram");
+  fs.rmSync(path.join(ws, "state"), { recursive: true }); // a real sandbox's test run never writes it (divert)
+
+  setSecret("acme", "TELEGRAM_BOT_TOKEN", TOKEN, "desk");
+  lists.length = 0;
 
   const morning = await go();
   assert.equal(morning.status, "completed", why(morning));
