@@ -195,12 +195,13 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
   const q = on ?? orm();
   if (!q) return 0;
   const [row] = await q
-    .select({ sum: sql<string>`COALESCE(SUM(-${ledger.usd}), 0)::text` })
+    // With what a period's credits paid of it (ledger.ts spentUsd).
+    .select({ sum: sql<string>`COALESCE(SUM(-${ledger.usd} + CASE WHEN ${ledger.split}->>'subPeriod' IS NOT NULL THEN COALESCE((${ledger.split}->>'coveredUsd')::numeric, 0) ELSE 0 END), 0)::text` })
     .from(ledger)
     .where(
       workspace === null
-        ? sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} < 0 AND ${ledger.workspace} IS NOT NULL AND ${ledger.at} >= ${since}`
-        : sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} < 0 AND ${ledger.workspace} = ${workspace} AND ${ledger.at} >= ${since}`,
+        ? sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} <= 0 AND ${ledger.workspace} IS NOT NULL AND ${ledger.at} >= ${since}`
+        : sql`${ledger.tenant} = ${tenant} AND ${ledger.usd} <= 0 AND ${ledger.workspace} = ${workspace} AND ${ledger.at} >= ${since}`,
     );
   return Number(row?.sum ?? 0);
 }

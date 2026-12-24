@@ -1,0 +1,1 @@
+ALTER TABLE "model_usage" ADD COLUMN "sub_period" timestamp with time zone;

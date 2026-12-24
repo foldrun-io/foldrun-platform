@@ -65,6 +65,9 @@ export interface LedgerEntry {
      *  move only for a line that says so. A line without it was counted by
      *  the release before, or waived, and its calls are only marked. */
     planMove?: true;
+    /** One wallet: the period whose credits paid part of this line, counted
+     *  in its sums by the write that made the line. */
+    subPeriod?: string;
   };
   /** Legacy grant metadata, retained for statement replay and trial extensions. */
   carriedUsd?: number;
@@ -136,6 +139,10 @@ export interface LedgerEntry {
 }
 
 export type LedgerBucket = "plan" | "bought";
+
+/** What a line spent of a `budget:`: its charge, and the part a period's
+ *  credits paid. */
+export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => Math.max(0, -e.usd) + (e.split?.subPeriod ? e.split.coveredUsd ?? 0 : 0);
 
 /** A run's step booked on its own line before its final one (FOL-713
  *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
@@ -798,12 +805,14 @@ export async function recordRunCost(
         })()
       : {}),
   };
-  const landed = await append(tenant, entry);
+  // The model leg may be Claude, which this line cannot tell: top-up's.
+  const write = billing().appendCharge;
+  const landed = write ? await write(tenant, entry, { topUpOnlyUsd: price.modelUsd }) : (await append(tenant, entry)) ? entry : null;
   if (landed && !databaseEnabled()) {
     // Preserve the historical receipt even if an operator later rotates the ledger.
     writeFileWhole(path.join(accountDir(tenant), "billed", runId), runId, true);
   }
-  return landed ? entry : null;
+  return landed;
 }
 
 /**

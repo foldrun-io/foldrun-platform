@@ -50,6 +50,7 @@ data/
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
+/src/subscription-draw.ts
 /src/plan-limits-hosted.ts
 /src/settings-login-pool.ts
 /src/extra-usage.ts
@@ -95,6 +96,10 @@ data/
 /tests/dated-topups-suite.ts
 /tests/dated-topups.test.ts
 /tests/ultra-plan.test.ts
+/tests/one-wallet-terms.test.ts
+/tests/one-wallet-room.test.ts
+/tests/one-wallet-claude.test.ts
+/tests/one-wallet-draw.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
 /tests/tracked-customers-hosted.test.ts
