@@ -57,7 +57,7 @@ const chargeRun: Charge = async (tenant, workspace, runId, run) => {
     // was admitted under, when it was stamped with them.
     // And who pays (FOL-595): the member the run was admitted for.
     // The steps as the meter read them (saved goes a dead worker never wrote as rows included, FOL-713 B3b-4).
-    { flow: run.flow, steps: meteredSteps(run), pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
+    { flow: run.flow, steps: meteredSteps(run), pricing: run.pricing ?? null, endedAt: run.finishedAt, ...(run.payer ? { payer: run.payer } : {}) },
   );
 };
 
