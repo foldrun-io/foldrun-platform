@@ -160,6 +160,7 @@ test("the program is the gallery's, in a ConfigMap named by its content", () => 
   const cm = programConfigMap() as any;
   assert.equal(cm.data["engine.mjs"], program("web/engine.mjs"));
   assert.equal(cm.data["refusal.mjs"], program("web/refusal.mjs"));
+  for (const [, f] of cm.data["browse.mjs"].matchAll(/^import .* from "\.\/([a-z-]+\.mjs)";$/gm)) assert.equal(cm.data[f], program(`web/${f}`), `${f} is mounted beside it`);
   assert.equal(cm.data["browse.mjs"], galleryBrowseProgram());
   assert.equal(cm.data["browse.mjs"], program("web/browse.mjs"));
   assert.match(cm.data["service.mjs"], /FOLDRUN_BROWSE_LEASE_ID/);
@@ -588,7 +589,7 @@ test("real Playwright: the browse action suite through shim → door → service
   fs.writeFileSync(path.join(tools, "run.mjs"), program("web/run.mjs"));
   fs.writeFileSync(path.join(tools, "browse.mjs"), program("web/browse.mjs"));
   fs.writeFileSync(path.join(tools, "browse-remote.mjs"), program("web/browse-remote.mjs"));
-  for (const root of [tools, dir]) for (const f of ["engine.mjs", "refusal.mjs"]) fs.writeFileSync(path.join(root, f), program(`web/${f}`));
+  for (const root of [tools, dir]) for (const f of ["engine.mjs", "refusal.mjs", "feed.mjs"]) fs.writeFileSync(path.join(root, f), program(`web/${f}`));
   const svcProgram = path.join(dir, "svc-browse.mjs");
   fs.writeFileSync(svcProgram, program("web/browse.mjs"));
   const ws = path.join(dir, "ws");

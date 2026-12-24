@@ -17,6 +17,7 @@ process.env.FOLDRUN_DATA ??= fs.mkdtempSync(path.join(os.tmpdir(), "web-refusal-
 const st = await import("../src/server-tools.ts");
 const bj = await import("../src/browse-jobs.ts");
 const door = await import("../src/gateway-door.ts");
+const { checkBrowseInput, programCall, readCallStream } = bj;
 const { directFetch } = await import("../src/server-tool-runners.ts");
 const { withToolLimits } = await import("../src/tool-limits.ts");
 const direct = await import("../src/tool-direct.ts");
@@ -81,8 +82,8 @@ test("the words: what happened, no repeat, a next step, and never a way round th
       assert.doesNotMatch(text, /captcha|stealth|proxy|proxies|user.?agent|foldrun|cloudagent/i);
     }
   }
-  assert.match(refusalText({ reason: "bot_check" }, "web_browse"), /refuses automated readers.*Do not repeat this call.*RSS or Atom/);
-  assert.doesNotMatch(refusalText({ reason: "bot_check" }, "web_browse"), /web_browse/);
+  assert.match(refusalText({ reason: "bot_check" }), /refuses automated readers.*Do not repeat this call.*RSS or Atom/);
+  assert.match(refusalText({ reason: "bot_check" }, "web_browse"), /web_browse.*Do not repeat this call.*RSS or Atom/);
   assert.match(refusalText({ reason: "access_denied", status: 403 }, "web_browse"), /HTTP 403.*RSS or Atom/);
   assert.doesNotMatch(refusalText({ reason: "access_denied", status: 403 }, "web_browse"), /web_browse/);
   assert.match(refusalText({ reason: "http_status", status: 403 }, "web_browse"), /HTTP 403.*web_browse/);
@@ -245,9 +246,10 @@ test("/v1/messages: the stock SDK streams the block, the code is unchanged, the 
 const OWN = [["/bug", 500, "TypeError in checkout.js:42"], ["/maintenance", 503, "Back at 15:00"], ["/private", 403, "Password"]] as const;
 
 /** The web tool's folder and a site on this computer. */
-async function lab(run: (o: { dir: string; site: string; call: (file: string, args: string[], env?: Json) => Promise<{ code: number | null; out: string; err: string }> }) => Promise<void>, root = os.tmpdir()) {
+async function lab(run: (o: { dir: string; site: string; clicks: string[]; call: (file: string, args: string[], env?: Json) => Promise<{ code: number | null; out: string; err: string }> }) => Promise<void>, root = os.tmpdir()) {
   const dir = fs.mkdtempSync(path.join(root, "web-refusal-"));
   for (const f of web.extra!) fs.writeFileSync(path.join(dir, path.basename(f.file)), f.content as string);
+  fs.writeFileSync(path.join(dir, "run.mjs"), web.wrapper!.content);
   fs.writeFileSync(path.join(dir, "AGENTS.md"), "# t\n");
   const cwd = path.join(dir, "agents", "a");
   fs.mkdirSync(cwd, { recursive: true });
@@ -263,10 +265,19 @@ async function lab(run: (o: { dir: string; site: string; call: (file: string, ar
     "/missing": [404, html({ title: "Not found", text: "Nothing here" })],
   };
   let passes = 0;
+  // Checks that finish by themselves after 3 s, and one that never does; a click made on a check is counted.
+  const clicks: string[] = [];
+  const check = (script: string) => `${html(VERCEL)}<button id="go" style="width:9em;height:3em" onclick="fetch('/clicked')"></button><script>${script}</script>`;
+  const real = `${html({ title: "Real", text: "The real page" })}<button id="go" onclick="document.body.append(' and it was clicked')">Go</button>`;
   const server = http.createServer((q, r) => {
     // A check that lets the browser through and loads the page at the same address.
     const passing: typeof pages[string] | undefined = q.url === "/passes" ? (passes++ ? [200, html({ title: "Real", text: "The real page" })] : [403, `${html(CLOUDFLARE)}<script>setTimeout(()=>location.reload(),200)</script>`, { "cf-mitigated": "challenge" }]) : undefined;
-    const [status, body, extra] = passing ?? pages[q.url!] ?? [404, ""];
+    if (q.url === "/clicked") clicks.push(q.headers.referer ?? "");
+    const waited: typeof pages[string] | undefined = q.url === "/slow" ? [200, /ok=1/.test(q.headers.cookie ?? "") ? real : check("setTimeout(()=>{document.cookie='ok=1';location.reload()},3000)")]
+      : q.url === "/inplace" ? [200, check(`setTimeout(()=>{document.title="Real";document.body.innerHTML="<p>The real page</p>"},3000)`)]
+      : q.url === "/never" ? [200, check("")]
+      : q.url === "/to-slow" ? [200, html({ title: "Start", text: "Start here" })] : undefined;
+    const [status, body, extra] = passing ?? waited ?? pages[q.url!] ?? [404, ""];
     r.writeHead(status, { "content-type": "text/html", ...extra });
     r.end(body);
   });
@@ -274,7 +285,7 @@ async function lab(run: (o: { dir: string; site: string; call: (file: string, ar
   const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const env0 = { PATH: process.env.PATH, HOME: process.env.HOME, FOLDRUN_EGRESS: "", FOLDRUN_BROWSER_HEADLESS: "true" };
   try {
-    await run({ dir, site, call: (file, args, env = {}) => new Promise((resolve) => {
+    await run({ dir, site, clicks, call: (file, args, env = {}) => new Promise((resolve) => {
       const p = spawn(process.execPath, [path.join(dir, file), ...args], { cwd, env: { ...env0, ...env } as NodeJS.ProcessEnv });
       let out = "", err = "";
       p.stdout.on("data", (d) => (out += d));
@@ -319,7 +330,7 @@ test("web action=fetch in an agent: a refusal fails with why; a real page, a log
 const PW = process.env.FOLDRUN_TEST_PLAYWRIGHT;
 test("real Chromium: a refusal page fails the call with why; pages to read, and a check that lets the visitor through, are read", { skip: !PW && "set FOLDRUN_TEST_PLAYWRIGHT", timeout: 180_000 }, async () => {
   await lab(async ({ site, call }) => {
-    const go = (p: string, ...more: string[]) => call("browse.mjs", ["--url", site + p, "--engine", "chromium", ...more]);
+    const go = (p: string, ...more: string[]) => call("browse.mjs", ["--url", site + p, "--engine", "chromium", ...more], { FOLDRUN_WEB_BUDGET_MS: "16000" });
     for (const [p, reason] of [["/cf", "bot_check, HTTP 403"], ["/vercel", "bot_check"], ["/denied", "access_denied, HTTP 403"]] as const) {
       for (const mode of ["markdown", "screenshot"]) {
         const r = await go(p, "--mode", mode);
@@ -345,4 +356,244 @@ test("real Chromium: a refusal page fails the call with why; pages to read, and 
     assert.equal(down.code, 1);
     assert.deepEqual(refusalIn(down.err), { reason: "unreachable" });
   }, PW!);
+});
+
+test("real Chromium: a check that finishes by itself is waited for, before any step; one that does not is the bot_check error", { skip: !PW && "set FOLDRUN_TEST_PLAYWRIGHT", timeout: 180_000 }, async () => {
+  await lab(async ({ site, clicks, call }) => {
+    const go = (p: string, steps: Json[] = [], env: Json = {}) => call("browse.mjs", ["--url", site + p, "--engine", "chromium", "--mode", "text", ...(steps.length ? ["--actions", JSON.stringify(steps)] : [])], env);
+    for (const p of ["/slow", "/inplace"]) {
+      const r = await go(p);
+      assert.equal(r.code, 0, `${p}: ${r.err}`);
+      assert.match(r.out, /The real page/);
+      assert.doesNotMatch(r.err, /refused:/);
+    }
+    const stepped = await go("/slow", [{ click: "#go" }]);
+    assert.equal(stepped.code, 0, stepped.err);
+    assert.match(stepped.out, /The real page[\s\S]*it was clicked/, "the step acted on the real page");
+    const later = await go("/to-slow", [{ goto: `${site}/slow` }, { click: "#go" }]);
+    assert.match(later.out, /it was clicked/, later.err);
+    assert.deepEqual(clicks, [], "no step touched a check");
+
+    const from = Date.now();
+    const never = await go("/never", [{ click: "#go" }], { FOLDRUN_AGENT: "reader" });
+    assert.equal(never.code, 1);
+    assert.deepEqual(refusalIn(never.err), { reason: "bot_check" });
+    assert.match(never.err, /`headless: false`/, "the agent's setting is named");
+    assert.deepEqual(clicks, []);
+    assert.ok(Date.now() - from > 14_000 && Date.now() - from < 40_000, `${Date.now() - from} ms`);
+    const short = await go("/never", [], { FOLDRUN_WEB_BUDGET_MS: "16000" });
+    assert.deepEqual(refusalIn(short.err), { reason: "bot_check" }, "inside the call's own limit, still the check's error");
+    assert.doesNotMatch(short.err, /timed out|headless: false/, "no agent, no agent's setting");
+  }, PW!);
+});
+
+test("real Chromium: a finished read outlives a slow close; a file still due at the close does not pass as written", { skip: !PW && "set FOLDRUN_TEST_PLAYWRIGHT", timeout: 60_000 }, async () => {
+  await lab(async ({ dir, site, call }) => {
+    // The real Playwright, whose context never finishes closing.
+    const at = path.join(dir, "stuck", "node_modules", "playwright");
+    fs.mkdirSync(at, { recursive: true });
+    fs.writeFileSync(path.join(at, "index.js"), `const p = require(${JSON.stringify(path.join(PW!, "node_modules", "playwright"))});
+const launch = p.chromium.launch.bind(p.chromium);
+p.chromium.launch = async (...a) => { const b = await launch(...a); const make = b.newContext.bind(b); b.newContext = async (...c) => Object.assign(await make(...c), { close: () => new Promise(() => {}) }); return b; };
+module.exports = p;`);
+    const env = { FOLDRUN_BROWSER_MODULES: path.join(dir, "stuck"), FOLDRUN_WEB_BUDGET_MS: "30000" };
+    const args = ["--url", `${site}/login`, "--engine", "chromium", "--mode", "text"];
+    const r = await call("browse.mjs", args, env);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /Password/);
+    assert.match(r.err, /slow to close/);
+    const har = await call("browse.mjs", [...args, "--har", "outputs/x.har"], env);
+    assert.equal(har.code, 1);
+    assert.match(har.err, /during cleanup: the call timed out/);
+  }, PW!);
+});
+
+test("the cloud browser: a check that stopped the steps is a plain failure, and headless: false opens the window an agent's does", async () => {
+  const refused = (acted: boolean) => readCallStream([line({ t: "start" }), JSON.stringify({ t: "browser", event: { kind: "browse.phase", phase: "output", acted } }), line({ t: "err", d: b64(`${refusalLine({ reason: "bot_check" })}\n`) }), line({ t: "exit", code: 1 })], { url: "https://a.com/", steps: [{ click: "#go" }] });
+  assert.equal((refused(false) as Json).error, "url_not_accessible");
+  assert.equal((refused(true) as Json).error, "outcome_unknown");
+
+  assert.deepEqual(checkBrowseInput({ url: "https://a.com/", headless: false }), { input: { url: "https://a.com/", mode: "markdown", headless: false } });
+  assert.deepEqual(checkBrowseInput({ url: "https://a.com/", headless: true }), { input: { url: "https://a.com/", mode: "markdown" } });
+  assert.ok("error" in checkBrowseInput({ url: "https://a.com/", headless: "no" }));
+  assert.equal(programCall({ url: "https://a.com/", headless: false }).env.FOLDRUN_BROWSER_HEADLESS, "0");
+  assert.equal(programCall({ url: "https://a.com/" }).env.FOLDRUN_BROWSER_HEADLESS, "true");
+
+  // The developer's setting on the tool, never the model's.
+  const seen: Json[] = [];
+  const ask = async (tool: Json, input: Json) => {
+    const body = { model: "m", max_tokens: 10, tools: [tool], messages: [{ role: "user", content: "read https://a.com/" }] };
+    const answers = [[{ type: "tool_use", id: "t", name: "web_browse", input }], []];
+    await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ id: "m", type: "message", role: "assistant", model: "m", content: answers[0], stop_reason: answers.shift()!.length ? "tool_use" : "end_turn", usage: { input_tokens: 1, output_tokens: 1 } })) }), { ...runners, browse: async (i) => { seen.push(i as unknown as Json); return { result: { url: "https://a.com/", text: "x" }, via: "x" }; } });
+  };
+  await ask({ ...BROWSE, headless: false }, { url: "https://a.com/" });
+  await ask(BROWSE, { url: "https://a.com/", headless: false });
+  assert.deepEqual(seen.map((i) => i.headless), [false, undefined]);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...BROWSE, headless: "no" }] }), /headless/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_fetch_20250910", name: "web_fetch", headless: false }] }), /headless/);
+});
+
+// ---- fetch climbs by itself (web/climb.mjs) ------------------------------
+
+const RSS = (site: string) => `<rss><channel><title>News</title><item><title>The story</title><link>${site}/story-1</link><description>Short</description><content:encoded><![CDATA[<p>The whole story, from the feed.</p>]]></content:encoded></item><item><title>Another</title><link>${site}/other</link><description>More</description></item></channel></rss>`;
+type Opened = { url: string; window: boolean; argv: string[] };
+/** A site whose plain request meets `plain`, and a browse service that answers as `browser` says. */
+async function ladder(o: { plain: [number, string]; browser: (c: Opened) => { page: string } | { refused: Refusal } | { status: number; page: string }; feed?: boolean }, run: (l: { site: string; opened: Opened[]; hits: string[]; dir: string; fetchPage: (args: string[], env?: Json) => Promise<{ code: number | null; out: string; err: string }> }) => Promise<void>) {
+  const opened: Opened[] = [];
+  const hits: string[] = [];
+  await lab(async ({ dir, call }) => {
+    const server = http.createServer(async (q, r) => {
+      if (q.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of q) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as { argv: string[]; env: Record<string, string> };
+        const c = { url: body.argv[body.argv.indexOf("--url") + 1], window: body.env.FOLDRUN_BROWSER_HEADLESS === "0", argv: body.argv };
+        opened.push(c);
+        const a = o.browser(c);
+        const ok = "page" in a;
+        r.writeHead(200);
+        r.end([{ t: "start" }, ...(ok ? [{ t: "out", d: b64(a.page) }] : []), { t: "err", d: b64(`page: ${c.url}\n${ok ? ("status" in a ? `status: HTTP ${a.status}\n` : "") : `${refusalLine(a.refused)}\n`}`) }, { t: "exit", code: ok ? 0 : 1 }].map((x) => JSON.stringify(x)).join("\n"));
+        return;
+      }
+      hits.push(q.url!);
+      if (o.feed && q.url === "/rss.xml") { r.writeHead(200, { "content-type": "application/rss+xml" }); return r.end(RSS(site)); }
+      if (/feed|rss|atom|index\.xml/.test(q.url!)) { r.writeHead(404); return r.end(); }
+      r.writeHead(q.url === "/gone" ? 404 : o.plain[0], { "content-type": "text/html" });
+      r.end(q.url === "/gone" ? "<p>gone</p>" : o.plain[1]);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const run0 = `run-${Math.random()}`;
+    try {
+      await run({ site, opened, hits, dir, fetchPage: (args, env = {}) => call("run.mjs", ["--action", "fetch", ...args], { FOLDRUN_BROWSER_HEADLESS: "", FOLDRUN_BROWSE_SERVICE: `${site}/browse`, FOLDRUN_BROWSE_SERVICE_LOCAL: "1", FOLDRUN_AGENT: "a", FOLDRUN_RUN_ID: run0, FOLDRUN_WEB_BUDGET_MS: "120000", ...env }) });
+    } finally { server.close(); }
+  });
+}
+const BOT: [number, string] = [403, html(CLOUDFLARE)];
+const bot = { refused: { reason: "bot_check", status: 403 } as Refusal };
+
+test("fetch climbs: a plain page stays plain; a check goes to the browser, whose page is the result", async () => {
+  await ladder({ plain: [200, html({ title: "Real", text: "The plain page" })], browser: () => ({ page: "x" }) }, async ({ site, opened, fetchPage }) => {
+    const r = await fetchPage(["--url", `${site}/a`]);
+    assert.match(r.out, /The plain page/);
+    assert.deepEqual(opened, []);
+  });
+  await ladder({ plain: BOT, browser: () => ({ page: "The real page" }) }, async ({ site, opened, dir, fetchPage }) => {
+    fs.mkdirSync(path.join(dir, "agents", "a", "outputs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "agents", "a", "outputs", "page.md"), "mine");
+    const r = await fetchPage(["--url", `${site}/a`, "--save", "outputs/a.md"]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /read with our browser\. Tried first: plain request \(a bot check, HTTP 403\)[\s\S]*The real page/);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].window, false);
+    assert.ok(!opened[0].argv.includes("--actions"), "only a read");
+    assert.equal(fs.readFileSync(path.join(dir, "agents", "a", "outputs", "page.md"), "utf8"), "mine", "the agent's own file is left");
+    assert.match(fs.readFileSync(path.join(dir, "agents", "a", "outputs", "a.md"), "utf8"), /The real page/);
+  });
+  // A page that builds itself in the browser.
+  await ladder({ plain: [200, "<html><body><div id=app></div><script src=a.js></script></body></html>"], browser: () => ({ page: "Built page" }) }, async ({ site, fetchPage }) => {
+    assert.match((await fetchPage(["--url", `${site}/app`])).out, /the page needs JavaScript[\s\S]*Built page/);
+  });
+});
+
+test("fetch climbs: then the browser with a window, and the site's next pages start there", async () => {
+  await ladder({ plain: BOT, browser: (c) => (c.window ? { page: `Page ${c.url}` } : bot) }, async ({ site, opened, hits, fetchPage }) => {
+    const r = await fetchPage(["--url", `${site}/1`]);
+    assert.match(r.out, /read with our browser with a window\. Tried first: plain request \(a bot check, HTTP 403\); browser \(a bot check, HTTP 403\)/);
+    assert.deepEqual(opened.map((o) => o.window), [false, true]);
+    const more = await fetchPage(["--urls", [2, 3, 4].map((n) => `${site}/${n}`).join(",")]);
+    assert.match(more.out, /3 read, 0 failed/, more.err);
+    assert.deepEqual(opened.map((o) => o.window), [false, true, true, true, true], "one browser each, straight to the window");
+    assert.deepEqual(hits, ["/1"], "the plain request is not repeated");
+  });
+  await ladder({ plain: BOT, browser: (c) => (c.window ? { page: "x" } : bot) }, async ({ site, opened, fetchPage }) => {
+    const r = await fetchPage(["--urls", [1, 2, 3].map((n) => `${site}/${n}`).join(",")]);
+    assert.match(r.out, /3 read/);
+    assert.equal(opened.length, 4, "a batch of one site learns from its first page");
+  });
+  await ladder({ plain: BOT, browser: () => bot }, async ({ site, opened, fetchPage }) => {
+    await fetchPage(["--url", `${site}/1`], { FOLDRUN_BROWSER_HEADLESS: "0" });
+    assert.deepEqual(opened.map((o) => o.window), [true], "an agent already set to a window opens one browser");
+  });
+});
+
+test("fetch climbs: the site's feed last, labelled; access denied goes straight to it", async () => {
+  await ladder({ plain: BOT, browser: () => bot, feed: true }, async ({ site, opened, fetchPage }) => {
+    const r = await fetchPage(["--url", `${site}/story-1`]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /from the site's feed, not the page\. Tried first: plain request .*browser with a window/);
+    assert.match(r.out, /public feed \(.*\/rss\.xml\), not the page you asked for\. The feed's own entry[\s\S]*The whole story, from the feed\.[\s\S]*Another/);
+    assert.equal(opened.length, 2);
+    assert.match((await fetchPage(["--url", `${site}/story-2`])).out, /That page is not in it/);
+    assert.equal(opened.length, 2, "remembered: no browser for the second page");
+  });
+  await ladder({ plain: [403, html(AKAMAI)], browser: () => ({ page: "x" }), feed: true }, async ({ site, opened, fetchPage }) => {
+    assert.match((await fetchPage(["--url", `${site}/story-1`])).out, /Tried first: plain request \(access refused, HTTP 403\)[\s\S]*not the page you asked for/);
+    assert.deepEqual(opened, []);
+  });
+});
+
+test("fetch climbs: nothing works is one message; and what never climbs", async () => {
+  await ladder({ plain: BOT, browser: () => bot }, async ({ site, opened, fetchPage }) => {
+    const r = await fetchPage(["--url", `${site}/1`]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /could not be opened\. Tried: plain request \(a bot check, HTTP 403\); browser \(a bot check, HTTP 403\); browser with a window \(a bot check, HTTP 403\); the site's feed \(none found\)\. Do not repeat this call\. What is left: another source, through web action=search; or a person .*live=true.*; or the organization's own browser provider/);
+    assert.doesNotMatch(r.err, /captcha|proxy|stealth/i);
+    await fetchPage(["--url", `${site}/2`]);
+    assert.equal(opened.length, 2, "nor is a site that no way opened climbed again");
+  });
+  await ladder({ plain: BOT, browser: () => ({ page: "x" }), feed: true }, async ({ site, opened, fetchPage }) => {
+    const off = await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_FETCH_PLAIN: "1" });
+    assert.equal(off.code, 1);
+    assert.match(off.err, /bot check \(HTTP 403\)/, "web: {fetch: plain}");
+    assert.equal((await fetchPage(["--url", `${site}/1`], { FOLDRUN_AGENT: "" })).code, 1, "not an agent's work");
+    assert.equal((await fetchPage(["--url", `${site}/1`, "--headers", '{"x-a":"b"}'])).code, 1);
+    assert.match((await fetchPage(["--url", `${site}/1`, "--mode", "meta"])).out, /status: 403/);
+    assert.match((await fetchPage(["--url", `${site}/gone`])).out, /server answered 404/);
+    assert.equal((await fetchPage(["--url", `${site}/1`], { FOLDRUN_BROWSE_SERVICE_LOCAL: "" })).code, 1, "an address that is not public");
+    assert.deepEqual(opened, []);
+    assert.match((await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_ACTIONS: "search,fetch", FOLDRUN_RUN_ID: "r2" })).out, /from the site's feed/, "no browser for an agent that may not browse");
+    assert.deepEqual(opened, []);
+    assert.match((await fetchPage(["--url", `${site}/1`], { FOLDRUN_WEB_BROWSES_LEFT: "0", FOLDRUN_RUN_ID: "r3" })).out, /web\.browse limit is reached/);
+    assert.deepEqual(opened, []);
+  });
+  // One's own 403 page: a browser is asked, and the page still comes back as the site sent it.
+  await ladder({ plain: [403, html({ title: "Sign in", text: "Sign in\nPassword" })], browser: () => ({ status: 403, page: "Sign in" }), feed: true }, async ({ site, fetchPage }) => {
+    const r = await fetchPage(["--url", `${site}/private`]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /server answered 403[\s\S]*Password/);
+    assert.doesNotMatch(r.out, /public feed/);
+  });
+  // One's own 500 is just read.
+  await ladder({ plain: [500, html({ title: "Error", text: "TypeError in checkout.js:42" })], browser: () => ({ page: "x" }) }, async ({ site, opened, fetchPage }) => {
+    assert.match((await fetchPage(["--url", `${site}/bug`])).out, /server answered 500[\s\S]*checkout\.js:42/);
+    assert.deepEqual(opened, []);
+  });
+});
+
+test("real Chromium: fetch waits out a check in the browser", { skip: !PW && "set FOLDRUN_TEST_PLAYWRIGHT", timeout: 60_000 }, async () => {
+  await lab(async ({ site, call }) => {
+    const r = await call("run.mjs", ["--action", "fetch", "--url", `${site}/slow`], { FOLDRUN_AGENT: "a", FOLDRUN_BROWSE_SERVICE_LOCAL: "1", FOLDRUN_BROWSER_ENGINE: "chromium", FOLDRUN_RUN_ID: `r${Math.random()}` });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /read with our browser[\s\S]*The real page/);
+  }, PW!);
+});
+
+test("a site the step may not reach is not climbed for, and the plain fetch's words name the browser and the feed", async () => {
+  await ladder({ plain: BOT, browser: () => ({ page: "x" }), feed: true }, async ({ opened, fetchPage }) => {
+    const proxy = http.createServer((_q, r) => { r.writeHead(403, { "content-type": "application/json" }); r.end('{"error":{"type":"egress","message":"network: refused"}}'); });
+    proxy.on("connect", (_q, c) => c.end("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"));
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const at = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    try {
+      for (const u of ["https://example.com/a", "http://example.com/a"]) {
+        const r = await fetchPage(["--url", u], { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: at, HTTP_PROXY: at, NO_PROXY: "" });
+        assert.doesNotMatch(r.out + r.err, /Tried/, u);
+      }
+      assert.deepEqual(opened, []);
+    } finally { proxy.close(); }
+  });
+  const said = refusalText({ reason: "bot_check", status: 403 }, "a browser tool (web_browse)");
+  assert.match(said, /web_browse[\s\S]*RSS or Atom feed/);
+  assert.doesNotMatch(refusalText({ reason: "access_denied", status: 403 }, "a browser tool (web_browse)"), /web_browse/);
 });

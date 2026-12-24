@@ -35,7 +35,7 @@ function tmp() {
 function run(file: string, args: string[], cwd: string) {
   const p = path.join(cwd, "..", path.basename(file));
   fs.writeFileSync(p, program(file));
-  fs.writeFileSync(path.join(cwd, "..", "refusal.mjs"), program("web/refusal.mjs"));
+  for (const f of ["refusal.mjs", "feed.mjs", "climb.mjs"]) fs.writeFileSync(path.join(cwd, "..", f), program(`web/${f}`));
   return spawnSync(process.execPath, [p, ...args], { cwd, encoding: "utf8", timeout: 20_000, env: { ...process.env, FOLDRUN_EGRESS: "" } });
 }
 

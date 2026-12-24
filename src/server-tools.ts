@@ -204,6 +204,8 @@ export interface ServerToolConfig {
   user_location?: Json;
   citations?: { enabled?: boolean };
   use_cache?: boolean;
+  /** web_browse: false opens the browser with a window (browse-jobs.ts). */
+  headless?: false;
   max_content_tokens?: number;
   cache_control?: unknown;
   /** model_debate: the second model, `provider/model`. Absent: the
@@ -506,6 +508,7 @@ export function serverToolsOf(body: Json): ServerToolConfig[] | null {
       if (kind !== "fetch" || typeDate(type) < 20260309) throw new InvalidToolDeclaration(`${path}.use_cache: use_cache needs web_fetch_20260309 or later`);
       if (typeof t.use_cache !== "boolean") throw new InvalidToolDeclaration(`${path}.use_cache: use_cache is true or false`);
     }
+    if (t.headless !== undefined && (kind !== "browse" || typeof t.headless !== "boolean")) throw new InvalidToolDeclaration(`${path}.headless: ${kind === "browse" ? "headless is true or false" : "Extra inputs are not permitted"}`);
     const maxUses = t.max_uses ?? undefined;
     if (maxUses !== undefined && (typeof maxUses !== "number" || !Number.isInteger(maxUses) || maxUses < 1)) throw new InvalidToolDeclaration(`${path}.max_uses: max_uses must be a whole number of at least 1`);
     // A cap that is not a positive whole number would keep everything (a negative slice end) or nothing.
@@ -564,6 +567,7 @@ export function serverToolsOf(body: Json): ServerToolConfig[] | null {
       ...(allowed?.length ? { allowed_domains: allowed } : {}),
       ...(blocked?.length ? { blocked_domains: blocked } : {}),
       ...(typeof citations?.enabled === "boolean" ? { citations: { enabled: citations.enabled } } : {}),
+      ...(t.headless === false ? { headless: false as const } : {}),
       ...(typeof t.use_cache === "boolean" ? { use_cache: t.use_cache } : {}),
       ...(t.user_location && typeof t.user_location === "object" ? { user_location: t.user_location as Json } : {}),
       ...(typeof t.max_content_tokens === "number" ? { max_content_tokens: t.max_content_tokens } : {}),
@@ -1841,7 +1845,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       // The same provenance rule as web_fetch for the page it opens; what the
       // steps reach after it is held by the browse job's egress lease and
       // the domain lists, on every connection the browser makes.
-      const checked = checkBrowseInput({ ...input, ...(c.allowed_domains ? { allowed_domains: c.allowed_domains } : {}), ...(c.blocked_domains ? { blocked_domains: c.blocked_domains } : {}) });
+      const checked = checkBrowseInput({ ...input, headless: c.headless, ...(c.allowed_domains ? { allowed_domains: c.allowed_domains } : {}), ...(c.blocked_domains ? { blocked_domains: c.blocked_domains } : {}) });
       if ("error" in checked) return await err("invalid_tool_input");
       const raw = typeof input.url === "string" ? input.url.trim() : "";
       if (!st.allowedUrls.has(raw) && !st.allowedUrls.has(checked.input.url)) return await err("url_not_in_prior_context");

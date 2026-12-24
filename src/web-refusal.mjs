@@ -76,13 +76,14 @@ export function thrownRefusal(err, signal) {
 const ELSEWHERE = "Do not repeat this call. Try the site's public RSS or Atom feed, or another source.";
 
 /** The refusal in words a model can act on. `browser`: what to call the
- *  browser tool when this was a plain fetch; absent when it was the browser. */
-export function refusalText({ reason, status, retry_after }, browser) {
+ *  browser tool when this was a plain fetch; absent when it was the browser.
+ *  `windowSetting`: an agent's browser that ran without a window. */
+export function refusalText({ reason, status, retry_after }, browser, windowSetting = false) {
   const http = status ? ` (HTTP ${status})` : "";
   const open = browser ? ` If you have ${browser}, open the page there once.` : "";
   const again = ` Try again in ${retry_after ?? 10} seconds.`;
   switch (reason) {
-    case "bot_check": return `The site answered with a bot check${http}, not the page. It refuses automated readers. ${ELSEWHERE}`;
+    case "bot_check": return `The site answered with a bot check${http}, not the page. ${browser ? `Some checks finish by themselves in a browser.${open}` : "It refuses automated readers."} ${ELSEWHERE}${windowSetting ? " For a site that needs a browser with a window, the agent's file has a setting, `headless: false` under `web.browse`." : ""}`;
     case "access_denied": return `The site refused access${http}. It does not allow this reader. ${ELSEWHERE}`;
     case "http_status":
       if (status === 404 || status === 410) return `The site has no page at this address${http}. Do not repeat this call. Check the address, or search for the page.`;
@@ -100,7 +101,7 @@ export function refusalText({ reason, status, retry_after }, browser) {
 }
 
 /** One line for a program's stderr, read back by refusalIn (from a job's error too, after its code). */
-export const refusalLine = (r) => `refused: ${r.reason}${r.status ? `, HTTP ${r.status}` : ""}. ${refusalText(r)}`;
+export const refusalLine = (r, windowSetting) => `refused: ${r.reason}${r.status ? `, HTTP ${r.status}` : ""}. ${refusalText(r, undefined, windowSetting)}`;
 export function refusalIn(text) {
   const m = [...String(text ?? "").matchAll(/(?:^|\n)(?:[a-z_]+: )?refused: ([a-z_]+)(?:, HTTP (\d{3}))?\. /g)].pop();
   return m ? readRefusal({ reason: m[1], http_status: m[2] ? Number(m[2]) : undefined }) : null;

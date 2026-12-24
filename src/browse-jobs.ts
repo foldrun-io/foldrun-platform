@@ -44,6 +44,8 @@ export interface BrowseInput {
   mode?: BrowseMode;
   engine?: "chrome" | "chromium";
   version?: string;
+  /** false: the same browser with a window, as an agent's `web.browse.headless`. */
+  headless?: false;
   /** The tool's domain rule, held by the job's egress lease on every
    *  connection the browser makes (redirects and subresources too). */
   allowedDomains?: string[];
@@ -135,6 +137,7 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   if (engine !== undefined && engine !== "chrome" && engine !== "chromium") return bad("engine is chrome or chromium");
   const version = r.version;
   if (version !== undefined && (typeof version !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(version) || version.includes(".."))) return bad("version is a build label");
+  if (r.headless !== undefined && typeof r.headless !== "boolean") return bad("headless is true or false");
   const mode = r.mode ?? "markdown";
   if (mode !== "markdown" && mode !== "text" && mode !== "screenshot") return bad("mode is markdown, text or screenshot");
   let steps: BrowseStep[] | undefined;
@@ -161,7 +164,7 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   const allowed = domains(r.allowed_domains ?? r.allowedDomains);
   const blocked = domains(r.blocked_domains ?? r.blockedDomains);
   if (allowed === null || blocked === null) return bad("allowed_domains and blocked_domains are lists of host names");
-  return { input: { url, mode, ...(engine ? { engine } : {}), ...(version ? { version } : {}), ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
+  return { input: { url, mode, ...(engine ? { engine } : {}), ...(version ? { version } : {}), ...(r.headless === false ? { headless: false as const } : {}), ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
 }
 
 /** The browse job's egress grant: the open web, or only the allowed
@@ -193,7 +196,7 @@ export function programCall(input: BrowseInput): { argv: string[]; env: Record<s
   if (input.engine) argv.push("--engine", input.engine);
   if (input.steps?.length) argv.push("--actions", JSON.stringify(input.steps));
   // The domain rules are the lease's (leaseGrantOf), never a browser setting.
-  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: "true", ...(input.version ? { FOLDRUN_BROWSER_VERSION: input.version } : {}) } };
+  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: input.headless === false ? "0" : "true", ...(input.version ? { FOLDRUN_BROWSER_VERSION: input.version } : {}) } };
 }
 
 /** The most of the program's last line a failed job keeps. */
@@ -205,6 +208,8 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let started = false;
   let refused = false;
   let timedOut = false;
+  // Whether a step had begun, as the program last said; unsaid is yes.
+  let acted = true;
   let exit: number | null = null;
   const out: Buffer[] = [];
   const err: Buffer[] = [];
@@ -212,7 +217,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let png: Buffer | null = null;
   for (const line of lines) {
     if (!line.trim()) continue;
-    let o: { t?: string; d?: string; path?: string; code?: number; event?: { kind?: string } };
+    let o: { t?: string; d?: string; path?: string; code?: number; event?: { kind?: string; acted?: boolean } };
     try {
       o = JSON.parse(line);
     } catch {
@@ -222,6 +227,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
     else if (o.t === "browser" && o.event?.kind === "browser.launch") browser ??= browserLaunch(o.event);
     else if (o.t === "refused") refused = true;
     else if (o.t === "browser" && o.event?.kind === "browse.timeout") timedOut = true;
+    else if (o.t === "browser" && typeof o.event?.acted === "boolean") acted = o.event.acted;
     else if (o.t === "out" && o.d) out.push(Buffer.from(o.d, "base64"));
     else if (o.t === "err" && o.d) err.push(Buffer.from(o.d, "base64"));
     else if (o.t === "file" && o.d && typeof o.path === "string" && o.path.endsWith("outputs/page.png")) png = Buffer.from(o.d, "base64");
@@ -241,7 +247,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   const lastErr = refusedLine ?? (timedOut ? refusalLine({ reason: "timeout" }) : errLines.pop() ?? "");
   // A failure after steps ran may follow one that acted (a click that sent a
   // form): never an ordinary failure a caller would retry (Codex).
-  if (exit !== 0 && input.steps?.length) return { error: "outcome_unknown", message: `${lastErr.slice(0, MESSAGE_MAX) || "a step failed"} — earlier steps may have acted` };
+  if (exit !== 0 && input.steps?.length && (acted || !refusedLine)) return { error: "outcome_unknown", message: `${lastErr.slice(0, MESSAGE_MAX) || "a step failed"} — earlier steps may have acted` };
   if (exit !== 0 && timedOut) return { error: "timeout", message: lastErr.slice(0, MESSAGE_MAX) || "the browser call timed out" };
   if (exit !== 0) return { error: "url_not_accessible", message: lastErr.slice(0, MESSAGE_MAX) || "the page could not be read" };
   // After steps ran, any failure may follow an action: unknown, the detail kept.
