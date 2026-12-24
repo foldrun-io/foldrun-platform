@@ -22,7 +22,7 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { materialiseGallery } from "./gallery.ts";
 import { edition } from "./ledger.ts";
-import { bedrockOffer } from "./bedrock-catalogue.ts";
+import { bedrockCost } from "./bedrock-catalogue.ts";
 import { billing } from "./billing.ts";
 import { registerPlatform, hostUrlProblem } from "../../foldrun-core/src/platform.ts";
 import { teamMailFace } from "./team-brand.ts";
@@ -246,10 +246,8 @@ export function installPlatform(): void {
     modelPrice: (provider, model) => {
       // Before the margin: what is charged from it adds the margin once. An offer's
       // `price` is its selling rate, so its cost; Claude's only while the door uses it.
-      const offer = provider !== "anthropic" || walletBedrockEnabled() ? bedrockOffer(provider, model)?.approval : undefined;
-      const p = offer
-        ? { ...offer.cost, over: offer.over && { ...offer.over.cost, overPromptTokens: offer.over.overPromptTokens } }
-        : billing().modelPrice?.(provider, model);
+      const onBedrock = provider !== "anthropic" || walletBedrockEnabled();
+      const p = (onBedrock ? bedrockCost(provider, model) : null) ?? billing().modelPrice?.(provider, model);
       if (!p) return null;
       return {
         input: p.inputPerMTok / 1e6,
