@@ -383,6 +383,12 @@ export interface GatewayWho {
    *  gateway-only key never does: it opens the model door alone, and its
    *  holder (a delegated machine) is not shown the account's money (Codex). */
   wide?: true;
+  /** GET /v1/usage may show this key the plan and the balance: a `wide` key, and the key the setup gives Claude Code
+   *  (`keys create --model-access --claude-code`: an API key that opens no project and has no limit of its own). That
+   *  one may spend all there is, and a refusal names both balances to it already; without them its `/usage` could
+   *  only say percentages. A key made to be held (a cap, a daily or wallet limit, its own customers, some projects)
+   *  is not shown them. */
+  seesBalance?: true;
   tenant: string;
   grant: GatewayGrant;
   /** FOL-595: the member who pays for this key's calls (a user id): the
@@ -458,6 +464,15 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
   return authenticateRecord(record, now);
 }
 
+/** GatewayWho.seesBalance, from the key as it is stored. */
+function seesBalance(record: ApiKeyRow, grant: GatewayGrant): boolean {
+  if (record.purpose !== undefined || record.scope) return false;
+  if (record.workspaces == null) return true;
+  // A wallet budget of 0 is "the plan alone" (its answer says so); 100000 is how a key made without one may be stored.
+  const budget = grant.walletUsd ?? 0;
+  return record.workspaces.length === 0 && !record.requireCustomer && grant.capUsd == null && grant.dailyUsd == null && (budget === 0 || budget >= 100_000);
+}
+
 async function authenticateRecord(record: ApiKeyRow | null, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   if (!record) return { status: 401, message: "invalid API key", reason: "key_unknown" };
   if (record.revokedAt) return { status: 401, message: "API key revoked", reason: "key_revoked", tenant: record.tenant, keyId: record.id };
@@ -479,7 +494,7 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
   const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer", mayWrite: record.role !== "viewer" } : undefined;
-  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
+  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(seesBalance(record, grant) ? { seesBalance: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
 async function readBody(req: http.IncomingMessage, max = MAX_BODY): Promise<Buffer | "too-large"> {
@@ -665,7 +680,7 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
   const rate = creditsRate();
   const own = { ...(await keyUsageOf(who, now)), ...(rate ? { creditsPerUsd: rate } : {}) };
-  if (!who.wide) return own;
+  if (!who.seesBalance) return own;
   const acct = await accountLineOf(who.tenant, now.getTime());
   if (!acct) return own;
   // A key set to the plan alone (walletUsd 0) is not carried by the wallet:

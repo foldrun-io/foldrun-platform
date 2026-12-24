@@ -2694,6 +2694,33 @@ test("only an API key with no project scope is account-wide: a scoped key and a 
   assert.equal(await wide("mda_gw"), false, "a gateway-only key never reads the wallet");
 });
 
+test("the key the setup gives Claude Code (no projects, no limit of its own) is shown the plan and the balance; a key made to be held is not", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  const free = { capUsd: null, dailyUsd: null, credential: "account" as const };
+  const setup = { purpose: undefined, workspaces: [] as string[], role: "viewer" };
+  const cases: [string, Partial<ApiKeyRow>, boolean][] = [
+    ["setup", { gateway: free }, true],
+    ["planonly", { gateway: { ...free, walletUsd: 0 } }, true],
+    ["unlimited", { gateway: { ...free, walletUsd: 100_000 } }, true],
+    ["cap", { gateway: { ...free, capUsd: 20 } }, false],
+    ["daily", { gateway: { ...free, dailyUsd: 5 } }, false],
+    ["wallet", { gateway: { ...free, walletUsd: 20 } }, false],
+    ["customers", { gateway: free, requireCustomer: true }, false],
+    ["project", { gateway: free, workspaces: ["one"] }, false],
+    ["everything", { gateway: { ...free, capUsd: 20 }, workspaces: null }, true],
+    ["older", { purpose: "gateway", gateway: free }, false],
+  ];
+  for (const [id, more] of cases) add(table, `mda_${id}`, { id, ...setup, ...more } as Partial<ApiKeyRow>);
+  keys(table);
+  for (const [id, , sees] of cases) {
+    const got = await door.authenticate({ "x-api-key": `mda_${id}` });
+    assert.ok("who" in got, id);
+    assert.equal((got as { who: { seesBalance?: true } }).who.seesBalance === true, sees, id);
+  }
+  const who = (await door.authenticate({ "x-api-key": "mda_setup" })) as { who: { wide?: true } };
+  assert.equal(who.who.wide, undefined, "only what GET /v1/usage shows changes");
+});
+
 test("usage lines in credits: the plan, what is left and the caps for a key that sees the account", () => {
   const plan = { metered: false, capUsd: null, dailyUsd: null, spentUsd: 0, todayUsd: 0, day: "2026-12-11", creditsPerUsd: 100 };
   // The plan's credit and the top-ups, rounded down: never more than there is.
