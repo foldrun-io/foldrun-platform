@@ -1612,6 +1612,10 @@ export async function rerunFrom(
       // FOL-669: a budget gate's answer was the source run's; the new run's
       // budget is read afresh (tries and sideCostUsd are cleared below).
       budgetGate: undefined,
+      // FOL-793/794: and so was the opening a person answered, and their yes
+      // to its agent.before hooks: the new run's start is asked about again.
+      gate: undefined,
+      startApprovals: undefined,
       item: undefined,
       // A fresh loop budget, not none: the runner reads an unset
       // loopRemaining as zero, so `undefined` here exhausted every critic
@@ -2953,8 +2957,11 @@ export function startWorker() {
           // `queued` and (via boot recovery) `running` trivially qualify; a
           // parked run qualifies once no step is still asking — and if one
           // still is, dropping the job is right, because the decision that
-          // resolves it will enqueue a fresh one.
-          const stillAsking = run?.steps.some((s) => s.status === "awaiting-approval");
+          // resolves it will enqueue a fresh one. The run's own status is asked
+          // too: an agent held by a hook's question (FOL-794) waits while the
+          // run still works or waits for room for the others of its group, and
+          // that work has only this job.
+          const stillAsking = run?.status === "awaiting-approval" && run.steps.some((s) => s.status === "awaiting-approval");
           // The kill switch: a run lined up before its account or workspace
           // was paused, and not begun, waits out the pause instead of
           // starting (Codex review — a backlog drained past the switch).

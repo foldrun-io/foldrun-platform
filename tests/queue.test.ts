@@ -423,6 +423,8 @@ test("FOL-708: a re-run runs the flow's command as it reads now, and asks for it
       steps: [
         { agent: "builder", instruction: "build it", group: 1, optional: false, run: "npm run build:broken", approve: true,
           approvedAt: "2026-08-26T00:01:00.000Z", approvalNote: "use staging",
+          gate: { id: "hg-0000000000000001", openedAt: "2026-08-26T00:00:30.000Z", kind: "hook", answer: "c", decision: "approve", by: "by ana@example.com" },
+          startApprovals: [{ gate: "hg-0000000000000001", run: "run-source", hooks: [{ hook: "gate", digest: "d" }], by: "by ana@example.com", at: "2026-08-26T00:01:00.000Z" }],
           status: "failed", events: [], result: null, costUsd: 0 },
       ],
     } as unknown as RunRecord;
@@ -431,6 +433,9 @@ test("FOL-708: a re-run runs the flow's command as it reads now, and asks for it
     assert.equal(rerun.steps[0].run, "npm run build:fixed");
     assert.equal(rerun.steps[0].approvedAt, undefined);
     assert.equal((rerun.steps[0] as { approvalNote?: string }).approvalNote, undefined, "the old answer is not this run's");
+    // FOL-794: nor is a yes to its agent.before hooks; the new run asks again.
+    assert.equal((rerun.steps[0] as { gate?: unknown }).gate, undefined);
+    assert.equal((rerun.steps[0] as { startApprovals?: unknown }).startApprovals, undefined);
   }));
 
 test("a reshaped flow falls back to the recorded instructions", async () =>
