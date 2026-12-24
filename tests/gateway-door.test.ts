@@ -2707,7 +2707,7 @@ test("the key the setup gives Claude Code (no projects, no limit of its own) is 
     ["wallet", { gateway: { ...free, walletUsd: 20 } }, false],
     ["customers", { gateway: free, requireCustomer: true }, false],
     ["project", { gateway: free, workspaces: ["one"] }, false],
-    ["everything", { gateway: { ...free, capUsd: 20 }, workspaces: null }, true],
+    ["everything", { gateway: free, workspaces: null }, false], // `wide` says it already
     ["older", { purpose: "gateway", gateway: free }, false],
   ];
   for (const [id, more] of cases) add(table, `mda_${id}`, { id, ...setup, ...more } as Partial<ApiKeyRow>);

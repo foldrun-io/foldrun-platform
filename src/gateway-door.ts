@@ -383,7 +383,7 @@ export interface GatewayWho {
    *  gateway-only key never does: it opens the model door alone, and its
    *  holder (a delegated machine) is not shown the account's money (Codex). */
   wide?: true;
-  /** GET /v1/usage may show this key the plan and the balance: a `wide` key, and the key the setup gives Claude Code
+  /** GET /v1/usage may show this key the plan and the balance as it does a `wide` one: the key the setup gives Claude Code
    *  (`keys create --model-access --claude-code`: an API key that opens no project and has no limit of its own). That
    *  one may spend all there is, and a refusal names both balances to it already; without them its `/usage` could
    *  only say percentages. A key made to be held (a cap, a daily or wallet limit, its own customers, some projects)
@@ -466,8 +466,7 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
 
 /** GatewayWho.seesBalance, from the key as it is stored. */
 function seesBalance(record: ApiKeyRow, grant: GatewayGrant): boolean {
-  if (record.purpose !== undefined || record.scope) return false;
-  if (record.workspaces == null) return true;
+  if (record.purpose !== undefined || record.scope || record.workspaces == null) return false;
   // A wallet budget of 0 is "the plan alone" (its answer says so); 100000 is how a key made without one may be stored.
   const budget = grant.walletUsd ?? 0;
   return record.workspaces.length === 0 && !record.requireCustomer && grant.capUsd == null && grant.dailyUsd == null && (budget === 0 || budget >= 100_000);
@@ -680,7 +679,7 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
   const rate = creditsRate();
   const own = { ...(await keyUsageOf(who, now)), ...(rate ? { creditsPerUsd: rate } : {}) };
-  if (!who.seesBalance) return own;
+  if (!who.wide && !who.seesBalance) return own;
   const acct = await accountLineOf(who.tenant, now.getTime());
   if (!acct) return own;
   // A key set to the plan alone (walletUsd 0) is not carried by the wallet:
