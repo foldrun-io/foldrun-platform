@@ -20,6 +20,7 @@
 //     PASS_DEADLINE_MS a pass, resuming where the last pass stopped, and
 //     stopping the moment this pod is no longer the scheduler.
 
+import { faNum } from "../../foldrun-core/src/mail-layout.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { listTenants, listWorkspaces, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { SUBAGENT_IMPORT_DIRS } from "../../foldrun-core/src/kinds.ts";
@@ -157,6 +158,7 @@ async function deliver(tenant: string, workspace: string, notice: SecurityNotice
     event: "security",
     headline: `🔒 ${n} new security ${n === 1 ? "finding" : "findings"} in ${workspace}`,
     detail: notice.pending.slice(0, 10).map((f) => `${f.file}${f.line ? `:${f.line}` : ""} — ${f.message} [${f.rule}]`).join(" · ") + (n > 10 ? ` · and ${n - 10} more on the Checks page` : ""),
+    fa: { headline: `🔒 ${faNum(n)} یافتهٔ امنیتی جدید در ${workspace}`, detail: `${notice.pending.slice(0, 10).map((f) => `  ${f.file}${f.line ? `:${f.line}` : ""} [${f.rule}]`).join("\n")}\n\n${n > 10 ? `${faNum(n - 10)} مورد دیگر و توضیح` : "توضیح"} هر یافته در صفحهٔ بررسی‌های پروژه است.` },
   }).catch(() => ({ ok: false, retrying: false }));
   // Told, held for a retry, or not wanted by the workspace's own choice.
   // Kept while a subscription that should have it could not record it.

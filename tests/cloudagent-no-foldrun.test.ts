@@ -80,7 +80,7 @@ test("the webhook switched-off mails: nothing of foldrun for a CloudAgent team",
   for (const subId of ["sub_1", null]) {
     const m = switchedOffMail({ brand: "cloudagent", subId, ...common });
     assert.deepEqual(leaks(m.subject + m.text), [], `${subId ?? "notify"}: ${m.text}`);
-    assert.match(m.text, /`koder /);
+    assert.match(m.text, /^  koder /m);
     const f = switchedOffMail({ brand: "foldrun", subId, ...common, base: "https://dash.foldrun.io" });
     assert.match(f.text, /`foldrun /, "foldrun's mail still names its own CLI");
   }

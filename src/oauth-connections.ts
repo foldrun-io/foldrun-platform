@@ -12,6 +12,7 @@
 // platform.noteOAuthRefresh): the last failure, when it was emailed, and when
 // the refresh token runs out if the provider said (LinkedIn does, ~365 days).
 
+import { faNum, faWhen } from "../../foldrun-core/src/mail-layout.ts";
 import path from "node:path";
 import crypto from "node:crypto";
 import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
@@ -413,6 +414,8 @@ export async function noteOAuthRefresh(
         event: "failed",
         headline: `${name} needs reconnecting`,
         detail: `The provider refused to refresh ${name}: ${rec.lastError}. Every step that uses it fails until it is reconnected. Reconnect in one click (no client id needed): ${link}`,
+        fa: { headline: `${name} باید دوباره وصل شود`, detail: `سرویس‌دهنده، تمدید ${name} را نپذیرفت: ${rec.lastError}\n\nتا دوباره وصل نشود، هر مرحله‌ای که از آن استفاده می‌کند ناموفق می‌ماند.` },
+        act: { en: "Reconnect", fa: "اتصال دوباره", url: link },
       // The connection's owner decides, not the project that used it: an
       // account's connection is account-wide news (Codex review).
       }, { accountWide: !scope }).catch(() => false);
@@ -438,5 +441,7 @@ async function warnIfExpiring(tenant: string, rec: ConnectionRecord, workspace?:
     event: "failed",
     headline: `${rec.name} expires in ${Math.max(0, d)} days`,
     detail: `Its refresh token runs out on ${rec.refreshExpiresAt?.slice(0, 10)}. Reconnect before then in one click: ${reconnectUrl(rec.name, rec.workspace)}`,
+    fa: { headline: `اتصال ${rec.name} تا ${faNum(Math.max(0, d))} روز دیگر کار می‌کند`, detail: `این اتصال تا ${faWhen(rec.refreshExpiresAt!, false)} کار می‌کند. پیش از آن دوباره وصلش کنید.` },
+    act: { en: "Reconnect", fa: "اتصال دوباره", url: reconnectUrl(rec.name, rec.workspace) },
   }, { accountWide: !rec.workspace }).catch(() => false);
 }

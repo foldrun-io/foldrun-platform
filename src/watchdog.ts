@@ -15,6 +15,7 @@
 // It is called from the scheduler's tick as housekeeping: a failure here
 // must never stop a flow from firing.
 
+import { faNum, faUsd, faWhen } from "../../foldrun-core/src/mail-layout.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { getNotice, setNotice, pruneNotices, resetNotices } from "./notices.ts";
 import {
@@ -35,7 +36,7 @@ import path from "node:path";
 import { expireStaleGate } from "../../foldrun-core/src/approvals.ts";
 import { sendPlainNotification, sendPlainNotificationOutcome } from "../../foldrun-core/src/notify.ts";
 import { workspaceBudget, workspaceWindowSpendUsd, accountBudget, accountWindowSpendUsd, budgetCalendar } from "./limits.ts";
-import { windowStartMs, windowName, windowTurnsHint, formatBudget } from "../../foldrun-core/src/budget.ts";
+import { windowStartMs, windowName, windowNameFa, windowTurnsHint, formatBudget } from "../../foldrun-core/src/budget.ts";
 import { checkAccountProviders, type ProviderCheck } from "../../foldrun-core/src/provider-health.ts";
 import { parseAlerts, evaluateAlerts } from "../../foldrun-core/src/alerts.ts";
 import { readAgentsMd } from "../../foldrun-core/src/runner.ts";
@@ -170,7 +171,7 @@ async function warnOnAlerts(tenant: string, workspace: string, now: number): Pro
     // Remembered only once it arrived, or a webhook retry holds it: a send
     // that failed, or a notify: not set up yet, is tried again next sweep
     // rather than silenced for a day — or, for a slow run, for good (Codex review).
-    const outcome = await sendPlainNotificationOutcome(tenant, workspace, { event: "alert", headline: a.headline, detail: a.detail, ...(a.flow ? { flow: a.flow } : {}), ...(a.runId ? { runId: a.runId } : {}) }).catch(() => ({ ok: false, retrying: false }));
+    const outcome = await sendPlainNotificationOutcome(tenant, workspace, { event: "alert", headline: a.headline, detail: a.detail, fa: a.fa, ...(a.flow ? { flow: a.flow } : {}), ...(a.runId ? { runId: a.runId } : {}) }).catch(() => ({ ok: false, retrying: false }));
     // Not told while a subscription that should have it could not record it (FOL-683).
     if ((!outcome.ok && !outcome.retrying) || ("missed" in outcome && outcome.missed)) continue;
     await setNotice(tenant, "alert", scope, { at: now }, now);
@@ -240,6 +241,7 @@ export async function checkProvidersDaily(tenant: string, now = Date.now()): Pro
         detail: fresh
           .map((r) => `${r.provider} (${r.declaredIn}, model ${r.model}): ${r.detail}`)
           .join(" · "),
+        fa: { headline: fresh.length === 1 ? "⚠ یک سرویس‌دهندهٔ مدل پاسخ نمی‌دهد" : `⚠ ${faNum(fresh.length)} سرویس‌دهندهٔ مدل پاسخ نمی‌دهند`, detail: fresh.map((r) => `  ${r.provider} (${r.model}): ${r.detail}`).join("\n") },
       }, { accountWide: true }).catch(() => false);
     }
     for (const r of fresh) {
@@ -285,6 +287,7 @@ async function expireGate(tenant: string, workspace: string, run: RunRecord, now
     event: "failed",
     headline: `⏰ ${run.flow} was rejected — nobody answered its gate`,
     detail: `the flow's approve_within: expired at ${run.approveBy}; the run has failed rather than keep waiting`,
+    fa: { headline: `⏰ فلو «${run.flow}» رد شد: کسی به درخواست تأیید پاسخ نداد`, detail: `مهلت پاسخ (approve_within) ${run.approveBy ? `در ${faWhen(run.approveBy)} ` : ""}تمام شد و اجرا ناموفق ثبت شد.` },
     flow: run.flow,
     runId: run.id,
   }).catch(() => false);
@@ -319,6 +322,7 @@ async function reportSla(tenant: string, workspace: string, run: RunRecord, now:
     detail:
       `running ${Math.round(elapsed / 60)} minutes against an sla: of ${Math.round(sla / 60)}` +
       `${step ? `, currently at ${step.agent}` : ""}. It has not been stopped — $${runCost(run).toFixed(2)} so far.`,
+    fa: { headline: `⏳ فلو «${run.flow}» بیشتر از انتظار طول کشیده است`, detail: `${faNum(Math.round(elapsed / 60))} دقیقه از شروع گذشته است؛ زمان مورد انتظار (sla) ${faNum(Math.round(sla / 60))} دقیقه بود${step ? ` و اکنون در مرحلهٔ ${step.agent} است` : ""}. اجرا متوقف نشده و هزینهٔ آن تا اینجا ${faUsd(runCost(run))} است.` },
     flow: run.flow,
     runId: run.id,
   }).catch(() => false);
@@ -358,6 +362,7 @@ async function reportRoomWait(tenant: string, workspace: string, run: RunRecord,
       `${first.agent} has waited ${Math.round(waited / 60_000)} minutes — ${first.roomWait!.why}. ` +
       `It keeps its place in line and starts when there is room; nothing is charged while it waits. ` +
       `To start it sooner, ask for less with compute: or allow the organization more compute.`,
+    fa: { headline: `⏳ فلو «${run.flow}» منتظر ظرفیت برای شروع است`, detail: `ایجنت ${first.agent} به مدت ${faNum(Math.round(waited / 60_000))} دقیقه منتظر مانده است. نوبتش محفوظ است، با خالی شدن ظرفیت شروع می‌شود و برای انتظار هزینه‌ای ندارد. برای شروع زودتر، منابع کمتری در compute: بخواهید.` },
     flow: run.flow,
     runId: run.id,
   }).catch(() => ({ ok: false, retrying: false }));
@@ -398,6 +403,7 @@ async function warnOnBudget(tenant: string, workspace: string, now: number): Pro
     detail:
       `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the project AGENTS.md). ` +
       `At the cap, new runs are refused — raise it or ${windowTurnsHint(cap.period)}.`,
+    fa: { headline: `⚠ پروژهٔ «${workspace}» به ${faNum(Math.round(mark * 100))}٪ بودجهٔ ${windowNameFa(cap.period)} رسید`, detail: `${faUsd(spent)} از ${faUsd(cap.usd)} مصرف شده است. با رسیدن به سقف، اجرای جدیدی شروع نمی‌شود. سقف را در budget: پروژه بالا ببرید یا تا شروع دورهٔ بعد صبر کنید.` },
   }).catch(() => false);
   opsLog("info", "watchdog.budget", { tenant, workspace, percent: Math.round(fraction * 100) });
   return true;
@@ -436,6 +442,7 @@ async function warnOnAccountBudget(tenant: string, now: number): Promise<boolean
     detail:
       `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the organization AGENTS.md). ` +
       `At the cap, every project stops starting new runs — raise it or ${windowTurnsHint(cap.period)}.`,
+    fa: { headline: `⚠ سازمان شما ${faNum(Math.round(mark * 100))}٪ بودجهٔ ${windowNameFa(cap.period)} را مصرف کرد`, detail: `${faUsd(spent)} از ${faUsd(cap.usd)} مصرف شده است. با رسیدن به سقف، هیچ پروژه‌ای اجرای جدیدی شروع نمی‌کند. سقف را در budget: سازمان بالا ببرید یا تا شروع دورهٔ بعد صبر کنید.` },
   }, { accountWide: true }).catch(() => false);
   opsLog("info", "watchdog.account_budget", { tenant, percent: Math.round(fraction * 100) });
   return true;
