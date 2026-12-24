@@ -98,7 +98,7 @@ export function setEntitlementForTests(fn: ((tenant: string) => Entitlement | Pr
   forTests = fn;
 }
 
-export async function entitlementOf(tenant: string, opts: { fresh?: boolean; door?: "run" | "model" } = {}): Promise<Entitlement> {
+export async function entitlementOf(tenant: string, opts: { fresh?: boolean; door?: "run" | "model"; renew?: boolean } = {}): Promise<Entitlement> {
   const b = billing();
   if (forTests && b.enabled()) return forTests(tenant);
   if (!b.enabled() || !b.entitlement) return { kind: "exempt", reason: "self-hosted" };
@@ -125,7 +125,7 @@ export function refusalOf(e: Entitlement): BillingRefusal | null {
 /** Refuse new paid work for an account without a subscription. Fresh by
  *  default: admission must see a plan that ended a second ago. */
 export async function requireSubscription(tenant: string, opts: { fresh?: boolean; door?: "run" | "model" } = { fresh: true }): Promise<Entitlement> {
-  const e = await entitlementOf(tenant, opts);
+  const e = await entitlementOf(tenant, { ...opts, renew: true });
   const refused = refusalOf(e);
   if (refused && opts.door !== "run") return creditFailure(tenant, refused);
   if (refused) throw refused;
@@ -154,7 +154,7 @@ export async function requireCloudCredits(tenant: string, purpose: string): Prom
 export async function dispatchRefusal(tenant: string, _runId?: string, _pricing?: PriceSnapshot | null): Promise<BillingRefusal | "retry" | null> {
   const b = billing();
   if (!b.enabled()) return null;
-  const e = await entitlementOf(tenant, { fresh: true, door: "run" });
+  const e = await entitlementOf(tenant, { fresh: true, door: "run", renew: true });
   if (e.kind === "unreadable") return "retry";
   if (e.kind === "none") return refusalOf(e);
   if (e.kind !== "active") return null;

@@ -146,7 +146,7 @@ export interface GatewayDeps {
    *  the call held in one step (Codex review, 20 Nov 2026). */
   planLock<T>(tenant: string, fn: () => Promise<T>): Promise<T>;
   /** Whether the account may start new paid work. */
-  entitlement(tenant: string, door?: "model"): Promise<Entitlement>;
+  entitlement(tenant: string, door?: "model", fresh?: boolean): Promise<Entitlement>;
   /** The account's extra usage this period (limit, spent and held), or null. */
   extraUsage(tenant: string): Promise<ExtraUsage | null>;
   /** What the account's wallet top-ups hold (wallet-only.ts), null where
@@ -238,7 +238,7 @@ const realDeps: GatewayDeps = {
   claudeTerms: async (tenant) => (await billing().claudeTerms?.(tenant)) ?? "old",
   warmPrompt: (tenant, job, provider, model) => warmPromptTokens(tenant, job, provider, model),
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
-  entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
+  entitlement: (tenant, door, fresh) => entitlementOf(tenant, { ...(door ? { door } : {}), ...(fresh ? { fresh } : {}), renew: true }),
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
   spendable: (tenant) => spendableUsd(tenant),
@@ -1566,8 +1566,16 @@ type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: B
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
-export async function admitCall(...args: Parameters<typeof admit>): Promise<Admission> {
-  const result = await admit(...args);
+export async function admitCall(...args: AdmitArgs): Promise<Admission> {
+  const judgedOn: { ent?: Entitlement } = {};
+  let result = await admit(judgedOn, ...args);
+  // A plan bought or renewed by another process is up to ten seconds from
+  // this one's kept copy: a refusal for want of money, or of the plan, is
+  // looked at once more before it is said.
+  if ("refuse" in result && judgedOn.ent && (needsCredits(result.refuse.code) || result.refuse.code === BILLING_UNREADABLE)) {
+    const now = await entitlementNow(args[0].tenant).catch(() => null);
+    if (now && now.kind !== "unreadable" && !sameEntitlement(now, judgedOn.ent)) result = await admit(judgedOn, ...args);
+  }
   if (!("refuse" in result)) return result;
   if (result.refuse.status === 402 && needsCredits(result.refuse.code)) {
     const [who, , , , body, fixed] = args;
@@ -1583,7 +1591,27 @@ export async function admitCall(...args: Parameters<typeof admit>): Promise<Admi
   return { refuse: result.refuse };
 }
 
+/** Read past the kept copy, for a refusal: once a second for one
+ *  organization, however many calls it is refused. */
+const RECHECK_MS = 1_000;
+const rechecks = new Map<string, { at: number; ent: Promise<Entitlement> }>();
+function entitlementNow(tenant: string): Promise<Entitlement> {
+  const hit = rechecks.get(tenant);
+  if (hit && Math.abs(Date.now() - hit.at) < RECHECK_MS) return hit.ent;
+  const ent = deps.entitlement(tenant, "model", true);
+  if (rechecks.size > 10_000) rechecks.clear();
+  rechecks.set(tenant, { at: Date.now(), ent });
+  return ent;
+}
+const sameEntitlement = (a: Entitlement, b: Entitlement): boolean => {
+  const of = (e: Entitlement) => (e.kind === "active" ? `${e.source} ${e.plan} ${e.paidThrough}` : e.kind);
+  return of(a) === of(b);
+};
+
+type AdmitArgs = Parameters<typeof admit> extends [unknown, ...infer A] ? A : never;
 async function admit(
+  /** Out: the entitlement this admission was decided on. */
+  judgedOn: { ent?: Entitlement },
   who: CallWho,
   provider: SupplyProviderName,
   method: string,
@@ -1615,10 +1643,10 @@ async function admit(
   // A subscription before anything else (23 Nov 2026): a balance alone no
   // longer pays for a new call. Before the free routes too — a token count
   // reaches the provider as well.
-  const ent = await deps.entitlement(who.tenant, "model");
+  let ent = (judgedOn.ent = await deps.entitlement(who.tenant, "model"));
   const unsubscribed = await subscriptionRefusal(who.tenant, inRun, ent);
   if (unsubscribed) return { refuse: unsubscribed };
-  const subscribed = ent.kind === "active" && ent.source === "subscription";
+  let subscribed = ent.kind === "active" && ent.source === "subscription";
   // Who may pay for Claude, and so where it may go, is decided here: once one
   // wallet applies, a call that does not say who pays is refused.
   const claude = !fixed && provider === "anthropic";
@@ -1628,6 +1656,14 @@ async function admit(
       terms = await deps.claudeTerms(who.tenant);
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    }
+    // The terms were read now, the entitlement perhaps ten seconds ago. Where
+    // they disagree it is asked again: the read of the terms renewed its copy.
+    if (terms !== "old" && ent.kind === "active" && subscribed !== (terms === "credits")) {
+      ent = judgedOn.ent = await deps.entitlement(who.tenant, "model");
+      const gone = await subscriptionRefusal(who.tenant, inRun, ent);
+      if (gone) return { refuse: gone };
+      subscribed = ent.kind === "active" && ent.source === "subscription";
     }
     if (terms !== "old" && rule === "metered" && who.funding !== "direct" && who.funding !== "wallet") {
       opsLog("error", "gateway.claude_payer_unknown", { tenant: who.tenant, kind: who.kind });

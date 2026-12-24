@@ -769,8 +769,10 @@ export interface Billing {
   planStanding(tenant: string): Promise<PlanStanding | null>;
   /** Whether the account may start new paid work now (entitlement.ts). A
    *  build without it is a self-hosted one: exempt. `fresh` skips any kept
-   *  copy — for admission, where a plan that just ended must be seen. */
-  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" | "model" }): Promise<Entitlement>;
+   *  copy — for admission, where a plan that just ended must be seen.
+   *  `renew`: a plan whose period is over and set to renew is renewed first;
+   *  never asked with a lock or a transaction held. */
+  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" | "model"; renew?: boolean }): Promise<Entitlement>;
   /** The account's extra usage in its current period, or null without a
    *  live subscription. */
   extraUsage?(tenant: string): Promise<ExtraUsage | null>;

@@ -52,8 +52,8 @@ import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse
 import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
-import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
-import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
+import { billing, type ClaudeTerms, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
+import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
@@ -287,6 +287,8 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
     extra = { "retry-after": "5", ...extra };
   }
+  // A read that failed is worth a retry soon, whichever check it failed in.
+  if (status === 503 && reason === BILLING_UNREADABLE) extra = { "retry-after": String(BILLING_UNREADABLE_RETRY_AFTER), ...extra };
   if (res instanceof CaptureResponse) {
     if (extra["x-should-retry"] === "false" || reason === "not_claude_code") res.batchRetryable = false;
     else if (status === 503 && reason === "supply_busy") res.batchRetryable = true;
@@ -3410,6 +3412,23 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     cloudOnPool = true;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
+  // A count costs nothing, but it goes where the message would: top-up never
+  // reaches a login, so its counts are the estimate.
+  if (pathname === "/v1/messages/count_tokens" && provider === "anthropic" && who.grant.credential === "login" && billing().enabled() && !opts.operatorRun) {
+    let terms: ClaudeTerms;
+    try {
+      terms = (await billing().claudeTerms?.(who.tenant)) ?? "old";
+    } catch {
+      return fail(res, 503, BILLING_UNREADABLE_MESSAGE, { [UNSENT]: "1" }, BILLING_UNREADABLE);
+    }
+    if (terms === "top-up" || (terms === "credits" && (who.requireCustomer || customer))) {
+      const refused = await accountStands(who.tenant, provider, meterPaid);
+      if (refused?.status === 402 && needsCredits(refused.code)) return paymentFail(res, who.tenant, namedModel(mapped) ?? undefined, refused);
+      if (refused) return fail(res, refused.status, refused.message, {}, refused.code, refused.detail);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-foldrun-estimate": "1" });
+      return void res.end(JSON.stringify({ input_tokens: route.estimate ?? Math.ceil((mapped?.length ?? 0) / 4) }));
+    }
+  }
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
   // 2026): metered on the plan, then the wallet, with no dollar limit of
   // the key's own, as its Claude calls are — the plan read now (Codex).
@@ -6062,7 +6081,7 @@ export async function loginAllowedFor(tenant: string): Promise<boolean> {
 export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "unreadable"> {
   if (loginAllowedFn(tenant)) return "yes";
   if (!loginPoolFn()) return "no";
-  const e = await entitlementOf(tenant, { door: "model" });
+  const e = await entitlementOf(tenant, { door: "model", renew: true });
   if (e.kind === "unreadable") {
     opsError("gateway.login_allowed_not_read", new Error(`the subscription of ${tenant} could not be read`));
     return "unreadable";
