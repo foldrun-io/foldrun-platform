@@ -773,8 +773,7 @@ export interface Billing {
    *  "old"      any other, as before. Absent: old. */
   claudeTerms?(tenant: string): Promise<ClaudeTerms>;
   /** Does one wallet apply to this organization: a live period sold in
-   *  credits, or one wallet on sale? Then the platform-wide daily amount
-   *  holds none of its calls. Absent: no. */
+   *  credits, or one wallet on sale? Absent: no. */
   oneWallet?(tenant: string): Promise<boolean>;
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a

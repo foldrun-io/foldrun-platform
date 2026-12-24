@@ -73,7 +73,7 @@ export interface AdminState {
    *  them; absent or true leaves it to the platform-wide switch. */
   modelSupply?: boolean;
   /** This account's own cap on foldrun's models per UTC day, in USD at the
-   *  price list (0 = no cap). Absent: models.supply.daily_usd. */
+   *  price list (0 = no cap). Absent: no cap. */
   modelSupplyDailyUsd?: number;
   /** The customer's own kill switch: no new run starts in the account, or
    *  in the workspaces named. Not `suspended` — that is the platform's lever

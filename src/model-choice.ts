@@ -28,7 +28,7 @@ import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
-import { cloudPayerMark, dailyLimitUsd, isClaude, knownFunded, knownLimit, knownUnfunded, spendableUsd, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { cloudPayerMark, isClaude, knownFunded, knownLimit, knownUnfunded, spendableUsd, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 import { offers, claudePoolReady, claudePoolFirst, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
@@ -918,7 +918,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       api: { available: (apiPlan && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !apiBlocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(apiBlocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
-  const dailyUsd = standing.ok ? await dailyLimitUsd(tenant, standing) : 0;
+  const dailyUsd = standing.ok ? standing.dailyUsd : 0;
   const codeTiers: FoldrunModelsView["codeTiers"] = {};
   if (hosted) {
     for (const tier of ["fast", "default", "max"] as const) {

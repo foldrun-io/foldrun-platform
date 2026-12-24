@@ -89,15 +89,6 @@ async function fundsOf(tenant: string, claude = false): Promise<Spendable> {
   return claude ? { usd: await toppedUpUsd(tenant) } : spendable(tenant);
 }
 
-/** The day's amount that holds an organization's calls, but those its
- *  subscription's credits pay (0: none): the operator's own for it, or the
- *  platform-wide one where one wallet does not apply. An unread plan keeps it. */
-export async function dailyLimitUsd(tenant: string, standing: { dailyUsd: number; ownDaily?: true }): Promise<number> {
-  if (standing.ownDaily || !(standing.dailyUsd > 0)) return standing.dailyUsd;
-  const b = billing();
-  return b.enabled() && (await b.oneWallet?.(tenant).catch(() => false)) ? 0 : standing.dailyUsd;
-}
-
 interface Spendable { usd: number | null; limit?: string }
 /** What pays for anything but Claude: the top-ups, and on one wallet what the
  *  subscription has left; with nothing left, `limit` says which limit is

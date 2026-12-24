@@ -484,7 +484,6 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "models.second", env: "FOLDRUN_MODEL_SECOND", type: "string", pattern: SECOND_MODELS, maxLength: 900, default: null, group: "billing", label: "Second models", help: "Which model of another provider answers the debate tool when a request names none: <first model's provider>=<provider>/<model>, comma-separated, e.g. anthropic=openai/<model>,openai=anthropic/<model>. A pair that names the same provider on both sides is never used. Its calls are billed from the price list like any other. Empty: a request must name the model itself.", owner: true },
   { key: "models.supply.default_provider.plan", env: "FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN", type: "string", pattern: /^$|^[a-z]{2,20}$/, maxLength: 20, default: null, group: "billing", label: "Default provider for organizations with a plan", help: "A provider of foldrun's models (deepseek, moonshot, …). An organization with a live plan that holds no model key of its own and never chose a source runs its steps on this provider, metered from its bought credit. Where the provider cannot be had (no key, no tiers, foldrun's models off or refused to the organization, no bought credit) the organization runs as before. Empty: nothing changes.", owner: true },
   { key: "models.code.tiers", env: "FOLDRUN_MODEL_CODE_TIERS", type: "string", pattern: TIER_MAP, maxLength: 300, default: null, group: "billing", label: "foldrun code's tiers", help: "Which model each tier word means when foldrun code asks for it (foldrun/fast, foldrun/default, foldrun/max): fast=<provider/model>,default=<provider/model>,max=<provider/model>. On one wallet a subscription's credits pay for every model, Claude at the plan's discount; on the older terms subscription credit pays only for Claude tokens on /v1/messages, and credits pay the rest. Unset or a tier left out: the Claude model of that tier (claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5), as before.", owner: true },
-  { key: "models.supply.daily_usd", env: "FOLDRUN_MODEL_SUPPLY_DAILY_USD", type: "number", min: 0, max: 100000, default: 50, group: "limits", label: "foldrun's models per organization per day", help: "What one organization's calls on the platform's model keys may cost per UTC day, at the price list before margin. An organization's own lever overrides it. 0: no cap.", unit: "USD", confirm: "raise", zeroUnlimited: true, owner: true },
 
   { key: "models.supply.finish_grace_usd", env: "FOLDRUN_RUN_FINISH_GRACE_USD", type: "number", min: 0, max: 1000, default: 1, group: "limits", label: "Run finish allowance at zero credit", help: "How far past zero bought credit one run that is already using foldrun's models may go to finish. The calls are charged in full and the balance goes negative until the next purchase. A new run, or a run not yet on the platform's keys, is refused at zero. 0: every call stops at zero.", unit: "USD", confirm: "raise", owner: true },
 
@@ -1260,22 +1259,22 @@ export function platformKeyAllowedFor(tenant: string, hosted: boolean, env: Node
 }
 
 /** foldrun's models for one account, as the operator left them: off for
- *  everyone, refused to this account, or on with the day's cap (USD at the
- *  price list; 0 = no cap). Fail-closed like the platform key: with no
+ *  everyone, refused to this account, or on with the day's cap an operator set for it
+ *  (USD at the price list; 0 = none, as for everyone else). Fail-closed like the platform key: with no
  *  snapshot, or one the store has not confirmed for PLATFORM_KEY_MAX_AGE_MS,
  *  nothing is granted — a refusal or a switch-off must land within a poll
  *  even through an outage. Without a database (a test, a self-host) the
  *  snapshot is the settings file's and the levers are empty. */
-export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number; /** Set by the operator for this organization. */ ownDaily?: true } | { ok: false; reason: string; /** Passing: ask again. */ moment?: true } {
+export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number } | { ok: false; reason: string; /** Passing: ask again. */ moment?: true } {
   if (setting("models.supply.enabled") !== true) return { ok: false, reason: "foldrun's models are switched off on this platform" };
   const snap = reg.snap;
   if (!snap || (databaseEnabled() && now - snap.at > PLATFORM_KEY_MAX_AGE_MS)) {
     return { ok: false, reason: "models are unavailable for a moment. Try again in a few seconds", moment: true };
   }
   if (snap.supplyDenied.has(tenant)) return { ok: false, reason: "foldrun's models are not available to this organization — contact support" };
-  const own = snap.supplyDailyUsd.get(tenant);
-  const global = setting("models.supply.daily_usd");
-  return own !== undefined ? { ok: true, dailyUsd: own, ownDaily: true } : { ok: true, dailyUsd: typeof global === "number" ? global : 50 };
+  // No platform-wide daily amount (owner, 24 Dec 2026): only the operator's
+  // own for one organization. A stored models.supply.daily_usd is ignored.
+  return { ok: true, dailyUsd: snap.supplyDailyUsd.get(tenant) ?? 0 };
 }
 
 /** For tests: the supply levers on the snapshot. */

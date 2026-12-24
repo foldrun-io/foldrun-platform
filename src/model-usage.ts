@@ -137,8 +137,6 @@ export interface OpenCall {
   /** The subscription period whose credits pay (schema.ts subPeriod); with
    *  `covered` only. */
   subPeriod?: string;
-  /** The day's cap is one the operator set for this organization. */
-  ownDaily?: boolean;
 }
 
 export type Reserved = { ok: true; id: string } | { ok: false; /** The organization's own daily amount, not the key's. */ organization?: true; reason: string; spentUsd: number; capUsd: number };
@@ -187,7 +185,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     spentUsd: round6(spent),
     capUsd,
     organization: true,
-    reason: `${call.ownDaily ? "the daily limit on foldrun's models that foldrun set for this organization" : "this organization's daily limit on foldrun's models"} is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
+    reason: `the daily limit on foldrun's models that foldrun set for this organization is reached (${usdText(spent)} of ${usdText(capUsd)} today). It resets at 00:00 UTC; contact support to raise it`,
   });
   const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit is too low for this call. Raise it on the API keys page" });
   const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room left for this call. It resets at 00:00 UTC; you can raise it on the API keys page" });
