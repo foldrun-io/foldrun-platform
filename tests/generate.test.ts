@@ -14,6 +14,8 @@ test("Generate checks availability, input and stale ceilings", (t) => {
   assert.throws(() => quote("key"), /pptx/);
   assert.throws(() => prepareGenerate({ format: "pdf", markdown: "ok", max_usd: 0.011 }), /max_usd/);
   assert.throws(() => prepareGenerate({ format: "pdf", markdown: "ok", name: "../file.pdf" }), /filename/);
+  assert.throws(() => prepareGenerate({ format: "pdf", markdown: "ok", name: "file.docx" }), /filename/);
+  assert.equal(prepareGenerate({ format: "pdf", markdown: "ok", name: "Hello" }).name, "Hello.pdf");
   assert.throws(() => prepareGenerate({ format: "pdf", markdown: "ok", files: [] }), /exactly/);
 });
 
