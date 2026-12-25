@@ -418,7 +418,7 @@ export async function deleteRunPodsAsync(runId: string, scope?: { tenant: string
   if (got.status !== 0) throw new Error(`kubectl get pods failed (${got.status}): ${got.out.slice(0, 800)}`);
   const list = runPodsToKill(got.out, scope?.tenant);
   if (list.length) {
-    const deleted = await kc(["delete", ...list, "-n", ns, "--wait=false"], undefined, 10_000);
+    const deleted = await kc(["delete", ...list, "-n", ns, "--wait=false", "--ignore-not-found"], undefined, 10_000);
     if (deleted.status !== 0) throw new Error(`kubectl delete pods failed (${deleted.status}): ${deleted.out.slice(0, 800)}`);
   }
   return list.length;
@@ -3211,7 +3211,7 @@ async function runStepInK8sOnce(
     const browseToken = browseLease?.token ?? (browseServiceOn() ? leaseTokenOf(args.env.FOLDRUN_EGRESS) : null);
     if (browseToken && args.tenant && !lettingGo()) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
     if (created && !lettingGo()) {
-      const deleted = await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
+      const deleted = await kc(["delete", podRef, "-n", ns, "--wait=false", "--ignore-not-found"], undefined, 10_000);
       // Its room is free now, not when the reservation runs out. Not deleted: the row stays, and expires.
       if (deleted.status === 0 && args.tenant) await (await import("./code-jobs.ts")).dropFlowReservation(name).catch(() => undefined);
     }
