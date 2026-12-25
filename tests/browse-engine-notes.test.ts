@@ -59,10 +59,11 @@ test("a pinned user agent's Chrome major, against the browser's own", () => {
 });
 
 test("the default user agent names the system the browser runs on, and a window keeps Chrome's own", () => {
-  const ua = (platform: string) => new Function("process", `${slice("const UA_SYSTEM = ", "\nconst contextOptions")}\nreturn desktopUa("159.0.8154.112");`)({ platform }) as string;
+  const ua = (platform: string, browser = "chrome") => new Function("process", "values", `${slice("const UA_SYSTEM = ", "\nconst contextOptions")}\nreturn desktopUa("159.0.8154.112");`)({ platform }, { browser }) as string;
   assert.equal(ua("linux"), "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36");
   assert.match(ua("darwin"), /\(Macintosh; /);
   assert.match(ua("win32"), /\(Windows NT 10\.0; /);
+  assert.match(ua("win32", "edge"), / Edg\/159\.0\.0\.0$/, "real Edge names itself");
   // Every default override is for a browser with no window (a vendor's aside).
   const lines = src.split("\n").filter((l) => l.includes("contextOptions.userAgent = desktopUa("));
   assert.equal(lines.length, 5);
