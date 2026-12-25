@@ -323,7 +323,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
       return inTx(p(), async (c) => {
         if (target.workspace === undefined) await lock(c, "exclusive", "tn", target.tenant);
         else await lock(c, "exclusive", "ws", target.tenant, target.workspace);
-        return dropRows(c, target.tenant, target.workspace);
+        return dropRows(c, target.tenant, target.workspace, { keepFiles: target.keepFiles });
       });
     },
     async move(tenant, from, to, prepared) {
@@ -340,7 +340,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
             UNION ALL SELECT 1 FROM workspace_ops WHERE tenant=$1 AND workspace=$2 LIMIT 1`, [tenant, to]);
           if (dest.rowCount) throw Object.assign(new Error("Revision history exists under both project names. Reconcile the histories before retrying."), { status: 409 });
         } else {
-          await dropRows(c, tenant, to, { keepFiles: true });
+          await dropRows(c, tenant, to, { keepFiles: true, keepGit: true });
         }
         // Revision ids do not change, so the pins on their manifests stay valid.
         await c.query(`UPDATE workspace_heads SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
@@ -422,15 +422,15 @@ async function inTx<T>(pool: Pool, fn: (c: PoolClient) => Promise<T>): Promise<T
 
 /** Every row of one workspace (or of the whole account), and the pins its
  *  revisions held, in the caller's transaction. Returns the revisions removed. */
-async function dropRows(c: PoolClient, tenant: string, workspace: string | undefined, opts: { keepFiles?: boolean } = {}): Promise<number> {
+async function dropRows(c: PoolClient, tenant: string, workspace: string | undefined, opts: { keepFiles?: boolean; keepGit?: boolean } = {}): Promise<number> {
   const w = workspace ?? null;
   await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
   await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
-  if (w && !opts.keepFiles && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
+  if (w && !opts.keepGit && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
     SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
   // With the journal off a Project has no head rows; a move-away for a folder
   // main never had removes nothing.
-  else if (w && !opts.keepFiles) await c.query(GIT_GONE_SQL, [tenant, w]);
+  else if (w && !opts.keepGit) await c.query(GIT_GONE_SQL, [tenant, w]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
     AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions
