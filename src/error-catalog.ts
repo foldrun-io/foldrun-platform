@@ -98,6 +98,9 @@ export function foldrunError(code: string | undefined, status?: number): Foldrun
  *  is no entry. */
 export function actionFirst(message: string, e: FoldrunError | null): string {
   if (!e) return message;
+  // A limit reached is a whole sentence already, and the person reading it may be in an app with no terminal
+  // (Claude Desktop, 25 Dec 2026). The command stays in the error's own fields.
+  if (e.code === "plan_window_full" && message.trim()) return message.trim();
   const what = message.trim();
   const fix = `${e.fix}${e.command ? ` (run \`${e.command}\`)` : ""}`;
   return what ? `${fix}: ${what}` : fix;

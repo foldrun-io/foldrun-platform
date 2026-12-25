@@ -1449,3 +1449,11 @@ test("catalogue honors public Claude mappings and supports Bedrock alone", async
   }
   assert.equal((await request("/v1/messages/count_tokens", message)).status, 403);
 });
+
+test("a plan's limit is said as a sentence, with no terminal command in it (Claude Desktop, 25 Dec 2026)", async () => {
+  const { catalogError } = await import("../src/error-catalog.ts");
+  const e = catalogError("billing_error", LIMIT, "plan_window_full", 402, "cloudagent") as { message: string; foldrun: { command: string } };
+  assert.match(e.message, /^This request is too large/);
+  assert.doesNotMatch(e.message, /`|billing plans/);
+  assert.match(e.foldrun.command, /koder billing plans/);
+});
