@@ -41,19 +41,24 @@ export async function collectAnthropicMessage(body: ReadableStream<Uint8Array>, 
       controller.enqueue(chunk);
     },
   }));
+  // Auto mode's verdict on the reply's actions: in the last message_delta, and
+  // at the top level of a whole message. The SDK does not carry it over; a
+  // caller without it denies the action.
+  let verdict: unknown;
   const events = new Stream(async function* () {
     for await (const frame of Stream.rawEvents(new Response(counted))) {
       if (!frame.data || frame.event === "ping") continue;
       const data = JSON.parse(frame.data);
       if (data.type === "ping") continue;
       if (data.type === "error") throw new ProviderStreamError(data.error);
+      if (data.type === "message_delta") verdict = data.safeguard_results ?? data.delta?.safeguard_results ?? verdict;
       yield data;
     }
   }, new AbortController());
   const stream = BetaMessageStream.fromReadableStream(events.toReadableStream());
   try {
     const { parsed_output: _sdkField, ...message } = await stream.finalMessage();
-    return message;
+    return verdict === undefined ? message : { ...message, safeguard_results: verdict };
   } catch (err) {
     // The SDK wraps what the event source threw (AnthropicError, cause =
     // the original): hand the original back, so the caller still sees the

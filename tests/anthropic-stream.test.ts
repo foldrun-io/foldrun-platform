@@ -32,6 +32,14 @@ test("a non-streaming client gets one message including tool input and cumulativ
   assert.equal("parsed_output" in message, false);
 });
 
+test("auto mode's verdict in the last message_delta is on the whole message", async () => {
+  const end = (delta: object, event: object) => [start, { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null, ...delta }, ...event, usage: { output_tokens: 7 } }, { type: "message_stop" }].map(frame).join("");
+  const of = async (text: string) => await collectAnthropicMessage(new Response(text).body!, () => {}) as { safeguard_results?: unknown };
+  assert.deepEqual((await of(end({}, { safeguard_results: [1] }))).safeguard_results, [1]);
+  assert.deepEqual((await of(end({ safeguard_results: [2] }, {}))).safeguard_results, [2]);
+  assert.equal("safeguard_results" in await of(end({}, {})), false);
+});
+
 test("cut and failed streams do not become successful JSON replies", async () => {
   for (const tail of ["", 'event: error\ndata: {"type":"error"}\n\n']) {
     await assert.rejects(collectAnthropicMessage(new Response(frame(start) + tail).body!, () => {}));

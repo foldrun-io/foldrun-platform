@@ -81,6 +81,12 @@ export const ALLOWED_BETAS: ReadonlySet<string> = new Set([
   "tool-search-tool-2025-10-19",
 ]);
 
+/** Auto mode's review of each action, in any dated version. It travels with the
+ * body's `safeguards`, which is always sent on: held back, a new version would
+ * stop every Claude Code in auto mode until this list caught up (its own
+ * fallback check ends on 16 February 2027). */
+export const REVIEW_BETA = /^dangerous-tool-use-20\d{2}-\d{2}-\d{2}$/;
+
 /** Only a metered fast call may send the preview beta. */
 const FAST_BETA = "fast-mode-2026-02-01";
 
@@ -178,9 +184,10 @@ const one = (v: string | string[] | undefined): string => (Array.isArray(v) ? v.
  * (a feature only works when its beta is sent), so this changes no behaviour. */
 export function betasFor(incoming: IncomingHttpHeaders, fastMode = false): { kept: string[]; dropped: string[] } {
   const asked = [...new Set(one(incoming["anthropic-beta"]).split(",").map((b) => b.trim().toLowerCase()).filter(Boolean))];
-  const allowed = (b: string) => ALLOWED_BETAS.has(b) || (fastMode && b === FAST_BETA);
+  const allowed = (b: string) => ALLOWED_BETAS.has(b) || REVIEW_BETA.test(b) || (fastMode && b === FAST_BETA);
   const askedAllowed = new Set(asked.filter(allowed));
   const kept = [...ALLOWED_BETAS].filter((b) => askedAllowed.has(b));
+  kept.push(...[...askedAllowed].filter((b) => REVIEW_BETA.test(b) && !ALLOWED_BETAS.has(b)).sort());
   if (fastMode && askedAllowed.has(FAST_BETA)) kept.push(FAST_BETA);
   return { kept, dropped: asked.filter((b) => !allowed(b)).map((b) => b.slice(0, 80)) };
 }
@@ -267,11 +274,10 @@ export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | 
  * the next dated version is dropped the same way.
  * Messages keeps fast speed for pricing even when the beta date is unknown.
  *
- * Not here on purpose: auto mode's `safeguards`. It asks the provider to run
- * Claude Code's dangerous-tool-use classifier; dropped silently, the client
- * would take the answer as checked (Codex review). It stays refused, with
- * its cause logged, and Claude Code falls back to its own check (measured:
- * it retries without it). */
+ * Not here on purpose: auto mode's `safeguards`, which asks Claude to check
+ * each action. Dropped silently, the client would take the answer as checked
+ * (Codex review). To Claude it is sent on with its beta and the verdict
+ * (`safeguard_results`) comes back; for any other model it is refused. */
 const BETA_PARTS: readonly { family: RegExp; fields?: readonly string[]; tool?: RegExp; label: string }[] = [
   { family: /^fast-mode-/, fields: ["speed"], label: "speed" },
 ];

@@ -16,6 +16,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { REVIEW_BETA } from "./gateway-identity.ts";
 import { EventStreamDecoder, converseEventOf, converseSseLine } from "../../foldrun-core/src/converse.ts";
 import { SUPPLY_PROVIDERS } from "../../foldrun-core/src/model-supply.ts";
 
@@ -173,7 +174,7 @@ export function claudeBedrockRequest(body: Buffer, model: string, targets: reado
   delete json.service_tier;
   // Neither an OAuth beta nor an arbitrary body field can opt into AWS features.
   delete json.anthropic_beta;
-  const supported = betas.filter(b => b === "interleaved-thinking-2025-05-14" || b === "fine-grained-tool-streaming-2025-05-14");
+  const supported = betas.filter(b => b === "interleaved-thinking-2025-05-14" || b === "fine-grained-tool-streaming-2025-05-14" || REVIEW_BETA.test(b));
   if (supported.length) json.anthropic_beta = supported;
   json.anthropic_version = "bedrock-2023-05-31";
   return { url: `https://${host}/model/${rfc3986(target)}/${operation}`, model: target, body: Buffer.from(JSON.stringify(json)) };

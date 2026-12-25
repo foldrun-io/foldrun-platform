@@ -228,3 +228,14 @@ test("fragmented native output keeps cache usage and a late exception ends the s
   assert.match(text, /event: error/);
   assert.doesNotMatch(text, /private|internal/);
 });
+
+test("auto mode's check goes to Claude on Bedrock: the body field with its beta in anthropic_beta", async () => {
+  const { claudeBedrockRequest } = await import("../src/bedrock.ts");
+  const safeguards = [{ type: "dangerous_tool_use" }];
+  const got = claudeBedrockRequest(Buffer.from(JSON.stringify({ model: "claude-x", stream: true, max_tokens: 9, messages: [], safeguards })),
+    "claude-x", ["global.anthropic.claude-x"], "bedrock-runtime.us-east-2.amazonaws.com", ["claude-code-20250219", "dangerous-tool-use-2026-09-03"]);
+  assert.ok(got && typeof got !== "string");
+  const sent = JSON.parse(got.body.toString());
+  assert.deepEqual(sent.anthropic_beta, ["dangerous-tool-use-2026-09-03"]);
+  assert.deepEqual(sent.safeguards, safeguards);
+});

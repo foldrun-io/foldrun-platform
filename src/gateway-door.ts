@@ -68,7 +68,7 @@ import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
-import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
+import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -4907,7 +4907,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (told.noRetry) out["x-should-retry"] = "false";
       delete out["content-type"];
       res.writeHead(told.status, { ...out, "content-type": "application/json", ...(res instanceof CaptureResponse ? { [PROVIDER_SAID]: reason } : {}) });
-      res.end(JSON.stringify({ type: "error", error: { type: told.type, message: told.message }, request_id: requestIdOf(res) }));
+      const asItCame = provider === "anthropic" ? retiredCheckError(upstream.status, text) : null;
+      res.end(JSON.stringify({ type: "error", error: asItCame ?? { type: told.type, message: told.message }, request_id: requestIdOf(res) }));
     }
     return void (await tell());
   }
