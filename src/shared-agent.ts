@@ -957,6 +957,12 @@ export async function publishSharedRevision(
     }
     if (p.base !== row.revision) throw new SharedRevisionStale(row.revision);
     if (p.snapshot === row.snapshot) return { revision: row.revision, turn: null, from: null };
+    // Under the snapshots' own lock (deleteSnapshots, the sweep): one deleted since the caller found it is never made current.
+    await c.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, ["snapshots:" + tenant]);
+    if (!(await c.query(`SELECT 1 FROM snapshots WHERE tenant=$1 AND workspace=$2 AND sha256=$3`, [tenant, workspace, p.snapshot])).rows.length) {
+      const { SnapshotRefused } = await import("./snapshots.ts");
+      throw new SnapshotRefused(`no snapshot ${p.snapshot.slice(0, 12)}… in ${workspace} — send the folder again`);
+    }
     const next = row.revision + 1;
     const made = (
       await c.query<TurnRow>(
