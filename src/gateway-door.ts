@@ -32,6 +32,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
+import { keepBodyThroughEdge } from "./edge-status.ts";
 import { exactNumbers } from "../../foldrun-core/src/generate-input.ts";
 import { cloudPayerMark, toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
@@ -6398,6 +6399,7 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       return resolve({ port: typeof a === "object" && a ? a.port : listenPort, close: stopGatewayDoor });
     }
     const s = http.createServer((req, res) => {
+      keepBodyThroughEdge(req, res);
       // Draining: this response is the connection's last, said so, and the
       // CLIENT (nginx) retires the connection after it — no race (below).
       if (doorDraining) res.setHeader("connection", "close");
