@@ -2797,6 +2797,77 @@ export const feedback = pgTable(
   ],
 );
 
+/**
+ * Support cases (support-cases.ts, 26 Dec 2026): a member's question or problem and the answers both ways. `actor` is the
+ * credential that opened it (`user:<id>` or `key:<id>`), what anyone below an admin reads their own cases by; `assignee`
+ * is an operator's address. `answer_due_at` is the promised first answer, kept until a public answer sets `answered_at`.
+ */
+export const supportCases = pgTable(
+  "support_cases",
+  {
+    id: text("id").primaryKey(),
+    number: bigint("number", { mode: "number" }).generatedAlwaysAsIdentity({ startWith: 1001 }).unique(),
+    tenant: text("tenant").notNull(),
+    userId: text("user_id"),
+    person: text("person"),
+    actor: text("actor").notNull(),
+    subject: text("subject").notNull(),
+    category: text("category").notNull(),
+    severity: text("severity").notNull().default("normal"),
+    status: text("status").notNull().default("open"),
+    lastFrom: text("last_from").notNull().default("customer"),
+    assignee: text("assignee"),
+    answerDueAt: timestamp("answer_due_at", { withTimezone: true }),
+    answeredAt: timestamp("answered_at", { withTimezone: true }),
+    solved: boolean("solved"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("support_cases_tenant_idx").on(t.tenant, t.updatedAt),
+    index("support_cases_status_idx").on(t.status, t.updatedAt),
+    check("support_cases_severity_chk", sql`${t.severity} IN ('low', 'normal', 'high', 'urgent')`),
+    check("support_cases_status_chk", sql`${t.status} IN ('open', 'pending', 'closed')`),
+    check("support_cases_from_chk", sql`${t.lastFrom} IN ('customer', 'support')`),
+  ],
+);
+export const supportMessages = pgTable(
+  "support_messages",
+  {
+    id: text("id").primaryKey(),
+    caseId: text("case_id").notNull().references(() => supportCases.id, { onDelete: "cascade" }),
+    /** The order they were written in: two in one instant keep it. */
+    position: bigint("position", { mode: "number" }).generatedAlwaysAsIdentity(),
+    fromKind: text("from_kind").notNull(),
+    author: text("author"),
+    /** A note between operators: never read by a customer. */
+    internal: boolean("internal").notNull().default(false),
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [
+    index("support_messages_case_idx").on(t.caseId, t.position),
+    check("support_messages_from_chk", sql`${t.fromKind} IN ('customer', 'support')`),
+    check("support_messages_internal_chk", sql`NOT ${t.internal} OR ${t.fromKind} = 'support'`),
+  ],
+);
+const bytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" });
+/** A message's files, at most three of 2 MB, kept beside it so they are deleted with it. */
+export const supportFiles = pgTable(
+  "support_files",
+  {
+    id: text("id").primaryKey(),
+    messageId: text("message_id").notNull().references(() => supportMessages.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    name: text("name").notNull(),
+    type: text("type").notNull(),
+    size: integer("size").notNull(),
+    data: bytes("data").notNull(),
+  },
+  (t) => [uniqueIndex("support_files_message_idx").on(t.messageId, t.position)],
+);
+
 export type BatchCounts = { processing: number; succeeded: number; errored: number; canceled: number; expired: number };
 export const messageBatches = pgTable("message_batches", {
   id: text("id").primaryKey(),
