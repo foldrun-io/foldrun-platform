@@ -596,7 +596,7 @@ export function accountRoute(tenant: string, want?: { provider: SupplyProviderNa
   if (ownModelKeysOn() && accountModelBlock((n) => getSecret(tenant, n)?.value ?? null)) return { kind: "own" };
   if (platformKeyAllowedFor(tenant, edition() === "hosted")) return { kind: "operator" };
   // Own keys off: there is no key to add. Say what the account can do.
-  if (!ownModelKeysOn()) return { kind: "refused", reason: "this organization has no plan — pick one in Billing → Plans" };
+  if (!ownModelKeysOn()) return { kind: "refused", reason: "this organization has no credits — add some in Billing" };
   return { kind: "refused", reason: "this organization has no model key — add one in Settings → Models, or choose foldrun's models there" };
 }
 
