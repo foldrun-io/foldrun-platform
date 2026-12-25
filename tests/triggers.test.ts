@@ -286,3 +286,34 @@ test("foldrun check names a trigger that can never fire", async () => {
   assert.ok(msgs("---\ntrigger: webhook\nsignature: github\n---\n1. [[a]] — x\n").some((m) => /signing_secret/.test(m)));
   assert.deepEqual(msgs("---\ntrigger: webhook\nsignature: github\nsigning_secret: ${X}\n---\n1. [[a]] — x\n").filter((m) => /signature|signing/.test(m)), []);
 });
+
+test("a watched page that does not open is told once in the flow's trigger log, and tried again at its own interval", async (t) => {
+  const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
+  const w = workspace({ w: "---\ntrigger: watch\nurl: https://example.com/p?token=abc\nevery: 60\n---\n\n1. [[a]] — go\n" });
+  t.after(() => w.done());
+  const t0 = new Date("2026-12-25T07:00:00Z"), at = (s: number) => new Date(t0.getTime() + s * 1000);
+  const state = { lastFired: {}, watches: {} };
+  let answer: string | { unreadable: string } = { unreadable: "the site answered 404" }, reads = 0;
+  const read = async (url: string) => (url.includes("example.com/p") ? (reads++, answer) : null);
+  const said = () => readTriggerEvents("acme", "desk").filter((e) => e.flow === "w");
+  await checkWatches(t0, state, ["acme"], read);
+  assert.equal(said().length, 1);
+  assert.equal(said()[0].outcome, "failed");
+  assert.match(said()[0].detail!, /https:\/\/example\.com\/p could not be read \(the site answered 404\)/);
+  assert.doesNotMatch(said()[0].detail!, /token/);
+  await checkWatches(at(30), state, ["acme"], read);
+  assert.equal(reads, 1, "not before its interval");
+  await checkWatches(at(61), state, ["acme"], read);
+  assert.deepEqual([reads, said().length], [2, 1], "said once");
+  answer = "one";
+  await checkWatches(at(122), state, ["acme"], read);
+  // Read once, then down: a moment's outage says nothing, a third miss does.
+  answer = { unreadable: "no answer within 8 seconds" };
+  for (const s of [183, 244]) await checkWatches(at(s), state, ["acme"], read);
+  assert.equal(said().length, 1);
+  await checkWatches(at(305), state, ["acme"], read);
+  assert.equal(said().length, 2);
+  // And a change after it comes back still fires.
+  answer = "two";
+  assert.equal((await checkWatches(at(366), state, ["acme"], read)).length, 1);
+});
