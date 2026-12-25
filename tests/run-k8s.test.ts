@@ -1818,6 +1818,14 @@ echo "delete interrupted" >&2
 kill -KILL $$
 `);
     await assert.rejects(deleteRunPodsAsync("run-ended"), /delete pods failed \(null\).*delete interrupted/);
+    // The step's own delete took the pod between the list and this one (every run on production, 25 Dec 2026): gone is done.
+    fs.writeFileSync(fake, `#!/bin/sh
+if [ "$1" = get ]; then echo pod/foldrun-run-orphan; exit 0; fi
+case "$*" in *--ignore-not-found*) exit 0 ;; esac
+echo 'pods "foldrun-run-orphan" not found' >&2
+exit 1
+`);
+    assert.equal(await deleteRunPodsAsync("run-ended"), 1);
   } finally {
     stub.done();
   }
