@@ -62,6 +62,9 @@ export interface ModelPrice {
    *  cache read and cache write together), FOL-604: Claude Haiku 5.5. The
    *  whole call, output too, is priced on the card its prompt falls on. */
   over?: PromptTier;
+  /** A new Claude model at its family's newest price until it has its own
+   *  (hosted: new-claude.ts): for the login pool only (supplyKeyOf). */
+  provisional?: true;
 }
 
 /** A longer prompt's prices, USD per million tokens. */
@@ -405,9 +408,17 @@ export function offeredProviders(): SupplyProviderName[] {
     .filter(isSupplyProvider);
 }
 
-/** The platform's key for a supply grant's provider, for the proxy's fill. */
-export function supplyKeyOf(provider: string): string | null {
-  return isSupplyProvider(provider) ? deps.key(provider) : null;
+/** Whether a Claude model is sold at a borrowed price (ModelPrice.provisional):
+ *  it costs the platform nothing more on a login, and an unknown amount
+ *  anywhere it is paid by the call. */
+export function provisionalModel(provider: string, model: unknown): boolean {
+  return provider === "anthropic" && typeof model === "string" && deps.price("anthropic", model.trim())?.provisional === true;
+}
+
+/** The platform's key for a provider, for a call on `model`. Null for a model
+ *  whose price is borrowed: it never goes on the key. */
+export function supplyKeyOf(provider: string, model?: string | null): string | null {
+  return isSupplyProvider(provider) && !provisionalModel(provider, model) ? deps.key(provider) : null;
 }
 
 /** Whether a target URL may carry the platform's key: https only (Codex
@@ -1828,7 +1839,7 @@ async function admit(
   const poolFirst = paidRoutes ? paidRoutes.includes("pool") : claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
-  const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
+  const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic", named);
   const missingWalletSupply = managed && !offer && !poolFirst && !apiRoute;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;

@@ -310,6 +310,8 @@ export function resolveCatalogueFamily(
   provider: SupplyProviderName,
   name: string,
   prices?: readonly CustomerModelPrice[],
+  /** Models at a borrowed price too: only for a call that goes on a login. */
+  borrowed = false,
 ): string | undefined {
   const family = name.toLowerCase();
   const approved = offers().find(o => o.provider === provider && (o.approval.aliases?.includes(name) || (o.approval.familyDefault && o.approval.family === name)));
@@ -320,8 +322,8 @@ export function resolveCatalogueFamily(
   }
   if (MODEL_FAMILY_PROVIDERS.get(family) !== provider || !offeredProviders().includes(provider)) return undefined;
   let newest: { model: string; version: string } | undefined;
-  for (const { provider: listedProvider, model } of prices ?? billing().modelPriceList?.() ?? []) {
-    if (listedProvider !== provider || isFastPriceRow(provider, model)) continue;
+  for (const { provider: listedProvider, model, provisional } of prices ?? billing().modelPriceList?.() ?? []) {
+    if (listedProvider !== provider || (provisional && !borrowed) || isFastPriceRow(provider, model)) continue;
     const words = model.toLowerCase().split(/[^a-z0-9]+/);
     const at = words.indexOf(family);
     if (at < 0) continue;
@@ -333,6 +335,13 @@ export function resolveCatalogueFamily(
     newest = { model, version };
   }
   return newest?.model;
+}
+
+/** The model a bare Claude family word means on a subscription, where it is a
+ *  new one still at a borrowed price; undefined: the one every payer gets. */
+export function newestOpenClaude(family: string, prices?: readonly CustomerModelPrice[]): string | undefined {
+  const newest = resolveCatalogueFamily("anthropic", family, prices, true);
+  return newest === resolveCatalogueFamily("anthropic", family, prices) ? undefined : newest;
 }
 
 /** The provider and model a foldrun code tier is served by, or null. */
@@ -736,6 +745,8 @@ export interface CatalogModel {
   cacheWritePerMTok: number | null;
   /** A longer prompt's prices, where the model has them (FOL-604). */
   over?: CustomerModelPrice["over"];
+  /** The prices are its family's newest model's until it has its own. */
+  provisional?: true;
   /** On the account's cloud steps (a subscriber's Claude goes on its logins). */
   available: boolean;
   covered: boolean;
@@ -850,7 +861,9 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   for (const p of providers) if (p.available && cloudOf(p.name).unfunded) Object.assign(p, { available: false, reason: cloudOf(p.name).whyNot, tiers: {} });
   const aliasesById = new Map<string, string[]>();
   for (const [family, provider] of MODEL_FAMILY_PROVIDERS) {
-    const model = resolveCatalogueFamily(provider, family, prices);
+    // As the door reads the word: the newest where the subscription pays it.
+    const newest = provider === "anthropic" ? newestOpenClaude(family, prices) : undefined;
+    const model = newest && apiPlan && apiCovers[prices.findIndex((p) => p.provider === provider && p.model === newest)] ? newest : resolveCatalogueFamily(provider, family, prices);
     if (!model) continue;
     const id = `${provider}/${model}`;
     aliasesById.set(id, [...(aliasesById.get(id) ?? []), family]);
@@ -876,11 +889,11 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     const supply = walletSupplyFor(tenant, p.provider, offer, () => {
       const price = listedPrice("anthropic", p.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS.anthropic, price) === null;
-    }, p.provider === "anthropic" ? apiRoute : undefined, p.provider === "anthropic" && poolFirst);
+    }, p.provider === "anthropic" && !p.provisional ? apiRoute : undefined, p.provider === "anthropic" && poolFirst);
     // A step the subscription's credits may pay goes on a login, whatever
     // top-up could reach.
     const onCredits = claudeTerms === "credits" && p.provider === "anthropic" && apiCovers[i] === true;
-    const walletReady = !managed || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
+    const walletReady = (!managed && !p.provisional) || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
     // A pool-first organization outside the managed rule (the lever's) pays
@@ -907,6 +920,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
+      ...(p.provisional ? { provisional: true as const } : {}),
       available: (walletReady || (onCredits && claudePoolReady())) && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
       covered: onCredits || (stepTopUps ? false : (covers[i] ?? false)),
       ...(stepTopUps ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER }
@@ -990,6 +1004,7 @@ export async function apiCatalogueModels(tenant: string) {
         price: { inputPerMTok: m.inputPerMTok, outputPerMTok: m.outputPerMTok,
           cacheReadPerMTok: m.cacheReadPerMTok, cacheWritePerMTok: m.cacheWritePerMTok, over: m.over },
       } : {}),
+      ...(m.provisional ? { price_provisional: true as const } : {}),
       ...(m.aliases ? { aliases: m.aliases } : {}),
     }));
 }

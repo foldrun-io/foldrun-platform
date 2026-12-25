@@ -57,6 +57,9 @@ data/
 /src/settings-login-pool.ts
 /src/extra-usage.ts
 /src/codex-logins.ts
+/src/claude-discovery.ts
+/src/new-claude.ts
+/tests/new-claude.test.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
 /tests/subscription-runs-credits.test.ts

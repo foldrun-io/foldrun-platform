@@ -28,6 +28,7 @@ import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./
 import { pruneGatewayTrace } from "./gateway-trace.ts";
 import { drainDirectTools, startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
 import { sweepToolCalls } from "./tool-calls.ts";
+import { billing } from "./billing.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
 const DRAIN_MS = Number(process.env.FOLDRUN_GATEWAY_DRAIN_MS) || 10 * 60_000;
@@ -85,6 +86,11 @@ async function main(): Promise<void> {
     // The direct tool calls a dead replica left (FOL-520): ended unknown and their holds given back, inside the
     // fifteen minutes before model-usage's own sweep would charge an open hold at its price.
     setInterval(() => void sweepToolCalls().catch((err) => opsError("gateway.tool_call_sweep_failed", err)), 60_000).unref();
+    // New Claude models (26 Dec 2026): looked for a minute after the start, then asked every half hour whether it is
+    // time again. One pod looks, a few times a day.
+    const discover = () => void billing().discoverModels?.().catch((err) => opsError("gateway.claude_models_failed", err));
+    setTimeout(discover, 60_000 + Math.random() * 60_000).unref();
+    setInterval(discover, 1_800_000).unref();
     opsLog("info", "gateway.ready", { port });
   } catch (err) {
     opsError("gateway.boot_failed", err);

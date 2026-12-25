@@ -1102,6 +1102,12 @@ export function settingsEnv(): NodeJS.ProcessEnv {
   });
 }
 
+/** A row as read, with no setting behind it: what the platform wrote down for
+ *  itself beside the operator's settings (hosted: new-claude.ts). */
+export function settingsRow(key: string): SettingRow | undefined {
+  return reg.snap?.rows.get(key);
+}
+
 /** One key, typed: the row, else the environment as the code reads it, else
  *  the registry's default. */
 export function setting(key: string): SettingValue | null {
