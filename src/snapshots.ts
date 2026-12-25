@@ -483,7 +483,7 @@ export interface DeletedSnapshots {
 }
 
 /** The most one call deletes: the account's lock is held meanwhile. */
-export const SNAPSHOT_DELETE_MAX = 500;
+export const SNAPSHOT_DELETE_MAX = 100;
 const DELETES_AT_ONCE = 10;
 
 /** A run record in files: has this run not ended? A run with no record is gone (its record is written before the pin). */
@@ -504,7 +504,18 @@ function runLiveInFiles(tenant: string, workspace: string, runId: string): boole
  * unknown id answers with nothing deleted and nothing kept.
  */
 export async function deleteSnapshots(tenant: string, workspace: string, which: { id: string } | { before: Date }): Promise<DeletedSnapshots> {
-  return withTenantLock(tenant, async (t) => {
+  const { projectLockName } = await import("./session-messages.ts");
+  // The project's lock first, shared (a rename holds it alone and copies the shared code's row to the new name),
+  // then the account's: the order a publish takes them in.
+  const underLocks = (fn: (t: Db | null) => Promise<DeletedSnapshots>) =>
+    databaseEnabled()
+      ? tx(async (t) => {
+          await t.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLockName(tenant, workspace)}, 0))`);
+          await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"snapshots:" + tenant}))`);
+          return fn(t);
+        })
+      : withTenantLock(tenant, fn);
+  return underLocks(async (t) => {
     // Last sent, not first sent: each send gives it a full term from then.
     const asked = (r: { sha256: string; expiresAt: string }) =>
       "id" in which ? r.sha256 === which.id : Date.parse(r.expiresAt) - SNAPSHOT_TTL_MS < which.before.getTime();
@@ -523,6 +534,9 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
     let shared = new Set<string>();
     let busy: Set<string>;
     if (t) {
+      // A running shared turn saves what it left, then names it: until it has, anything just sent may be that.
+      // Asked BEFORE what is named: a turn that ends in between has made its code current by the next read.
+      const turn = await t.execute(sql`SELECT 1 FROM shared_turns WHERE tenant=${tenant} AND workspace=${workspace} AND status='running' LIMIT 1`);
       shared = new Set(
         ((await t.execute(sql`
           SELECT snapshot AS sha FROM shared_agents WHERE tenant=${tenant} AND workspace=${workspace} AND snapshot IS NOT NULL
@@ -533,8 +547,6 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
           SELECT s.sha256 AS sha FROM snapshots s WHERE s.tenant=${tenant} AND s.workspace=${workspace} AND EXISTS (
             SELECT 1 FROM run_records r WHERE r.tenant=s.tenant AND r.workspace=s.workspace AND r.live AND r.run_id = ANY(s.run_ids))`)).rows as { sha: string }[]).map((r) => r.sha),
       );
-      // A running shared turn saves what it left, then names it: until it has, anything just sent may be that.
-      const turn = await t.execute(sql`SELECT 1 FROM shared_turns WHERE tenant=${tenant} AND workspace=${workspace} AND status='running' LIMIT 1`);
       if (turn.rows.length)
         for (const r of matched) if (Date.parse(r.expiresAt) - SNAPSHOT_TTL_MS > Date.now() - SUPERSEDED_AFTER_MS) shared.add(r.sha256);
     } else {
@@ -564,6 +576,11 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
           keep(r, "delete_failed");
         }
       }));
+      // A store that is not answering is not asked for the rest with the lock held.
+      if (out.kept.some((k) => k.reason === "delete_failed")) {
+        out.more ||= i + DELETES_AT_ONCE < goes.length;
+        break;
+      }
     }
     if (!out.deleted.length) return out;
     if (t) {

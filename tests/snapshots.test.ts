@@ -373,7 +373,7 @@ test(`[${mode}] delete: an archive the store does not delete keeps its record, a
   assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: stuck.sha256 })).deleted, [stuck.sha256], "asked again, it goes");
 });
 
-test("[postgres] delete: the shared session's code, what a running shared turn left, and everything during a project move are kept", { skip: !url }, async () => {
+test("[postgres] delete: the shared session's code, and what a running shared turn left, are kept", { skip: !url }, async () => {
   const { db } = await import("../src/db.ts");
   const q = db()!;
   const t = `${tenant}h`;
@@ -408,4 +408,69 @@ test("[postgres] delete: a live run whose record is still in files keeps its sna
   fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, t, "workspaces", "desk"), { recursive: true });
   writeRun(t, "desk", { id: "run-file", flow: "f", status: "running", startedAt: "2026-11-01T00:00:00.000Z", steps: [], tags: [] } as never);
   assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: one.sha256 })).kept, [{ snapshotId: one.sha256, reason: "in_use" }]);
+});
+
+test("[postgres] delete: nothing goes while a project of the organization is being moved", { skip: !url }, async () => {
+  const { db } = await import("../src/db.ts");
+  const t = `${tenant}m`;
+  const one = packSnapshot([f("a.txt", "moving")]);
+  await snaps.saveSnapshot(t, "desk", one.archive);
+  const c = await db()!.connect();
+  try {
+    // Only its status and ends matter here, so its other columns' rules and triggers are set aside for this row.
+    await c.query("SET session_replication_role = replica");
+    const cols = (await c.query(`SELECT column_name AS n, data_type AS d FROM information_schema.columns WHERE table_name='project_moves' AND is_nullable='NO' AND column_default IS NULL AND column_name NOT IN ('status','source','target')`)).rows as { n: string; d: string }[];
+    const value = (d: string) => (/json/.test(d) ? "'{}'" : /int|numeric/.test(d) ? "1" : /time/.test(d) ? "now()" : /bool/.test(d) ? "false" : `'${t}'`);
+    await c.query(`INSERT INTO project_moves (status, source, target${cols.map((x) => `, "${x.n}"`).join("")}) VALUES ('moving', $1, 'elsewhere'${cols.map((x) => `, ${value(x.d)}`).join("")})`, [t]);
+    assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: one.sha256 })).kept, [{ snapshotId: one.sha256, reason: "moving" }]);
+    await c.query("DELETE FROM project_moves WHERE source=$1", [t]);
+    assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: one.sha256 })).deleted, [one.sha256]);
+  } finally {
+    await c.query("SET session_replication_role = DEFAULT");
+    c.release();
+  }
+});
+
+test("[postgres] delete: a shared turn that ends while it runs keeps its code, and a rename waits its turn (review)", { skip: !url }, async () => {
+  const { db } = await import("../src/db.ts");
+  const { projectLockName } = await import("../src/session-messages.ts");
+  const t = `${tenant}w`;
+  const left = packSnapshot([f("a.txt", "just left")]);
+  await snaps.saveSnapshot(t, "desk", left.archive);
+  const c = await db()!.connect();
+  const waiting = async (type: string) => {
+    for (let i = 0; i < 200; i++) {
+      if ((await c.query("SELECT 1 FROM pg_locks WHERE NOT granted AND locktype=$1", [type])).rows.length) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail(`the delete never waited on a ${type} lock`);
+  };
+  try {
+    await c.query(`INSERT INTO shared_agents (tenant, workspace, revision) VALUES ($1,'desk',0)`, [t]);
+    await c.query(`INSERT INTO shared_turns (id, tenant, workspace, kind, author, status, base_revision) VALUES ($1,$2,'desk','turn','ana','running',0)`, [`st-${t}`, t]);
+    // Hold the delete at its look at the runs, and end the turn there.
+    await c.query("BEGIN");
+    await c.query("LOCK TABLE run_records IN ACCESS EXCLUSIVE MODE");
+    const during = snaps.deleteSnapshots(t, "desk", { id: left.sha256 });
+    await waiting("relation");
+    await c.query(`UPDATE shared_turns SET status='done', after_snapshot=$2 WHERE id=$1`, [`st-${t}`, left.sha256]);
+    await c.query(`UPDATE shared_agents SET revision=1, snapshot=$2 WHERE tenant=$1`, [t, left.sha256]);
+    await c.query("COMMIT");
+    assert.deepEqual((await during).kept, [{ snapshotId: left.sha256, reason: "shared_current" }]);
+    assert.ok(fs.existsSync(archiveFile(t, left.sha256)));
+
+    // A rename holds the project's lock alone: the delete looks only once it is done.
+    await c.query("BEGIN");
+    await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [projectLockName(t, "desk")]);
+    const after = snaps.deleteSnapshots(t, "desk", { id: left.sha256 });
+    await waiting("advisory");
+    await c.query(`UPDATE snapshots SET workspace='new' WHERE tenant=$1`, [t]);
+    await c.query(`UPDATE shared_agents SET workspace='new' WHERE tenant=$1`, [t]);
+    await c.query("COMMIT");
+    assert.deepEqual(await after, { deleted: [], kept: [], more: false });
+    assert.ok(fs.existsSync(archiveFile(t, left.sha256)));
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
 });
