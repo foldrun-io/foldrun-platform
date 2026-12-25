@@ -155,8 +155,8 @@ export const SIGNIN_CLIENT_ID = /^$|^[A-Za-z0-9._-]{1,100}$/;
 export const GITHUB_APP_SLUG = /^$|^[a-z0-9][a-z0-9-]{0,99}$/;
 export const GITHUB_APP_ID = /^$|^[0-9]{1,20}$/;
 
-/** A Kavenegar verify template's name, as its panel allows (FOL-531). */
-const SMS_TEMPLATE = /^$|^[A-Za-z0-9_-]{1,60}$/;
+/** An approved Melipayamak template's number, its bodyId (FOL-531). */
+const SMS_TEMPLATE = /^$|^\d{1,12}$/;
 /** A Twilio Messaging Service SID or a sender number in E.164 (FOL-531). */
 const TWILIO_SENDER = /^$|^(MG[0-9a-f]{32}|\+[1-9][0-9]{6,14})$/;
 
@@ -305,13 +305,14 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "auth.github_app_slug_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_SLUG", type: "string", pattern: GITHUB_APP_SLUG, maxLength: 100, default: null, group: "access", label: "GitHub App name in its address (CloudAgent)", help: "The slug of CloudAgent's GitHub App (github.com/apps/<slug>). Needs auth.github_app_id_cloudagent, CloudAgent's client id and FOLDRUN_CLOUDAGENT_GITHUB_APP_PRIVATE_KEY and FOLDRUN_CLOUDAGENT_GITHUB_WEBHOOK_SECRET in the environment. Empty: no GitHub repositories there.", confirm: "always", owner: true },
   { key: "auth.github_app_id", env: "FOLDRUN_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (foldrun)", help: "The numeric App ID of foldrun's GitHub App (its settings page), the issuer of the tokens that read an organization's repositories. Empty: no GitHub repositories.", confirm: "always", owner: true },
   { key: "auth.github_app_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (CloudAgent)", help: "The numeric App ID of CloudAgent's GitHub App. Empty: no GitHub repositories there.", confirm: "always", owner: true },
-  // Sign-in by mobile number (FOL-531, owner 8 Dec 2026: CloudAgent through
-  // Kavenegar as cloudhost, foldrun through Twilio). Which provider is the
+  // Sign-in by mobile number (FOL-531, owner 8 Dec 2026: a provider per brand;
+  // 25 Dec 2026: CloudAgent through Melipayamak, as the whole family in Iran,
+  // foldrun through Twilio). Which provider is the
   // host's brand's, never the other's. Each needs its secret in the
-  // environment too (FOLDRUN_CLOUDAGENT_KAVENEGAR_API_KEY;
+  // environment too (FOLDRUN_CLOUDAGENT_MELIPAYAMAK_KEY;
   // FOLDRUN_TWILIO_ACCOUNT_SID and FOLDRUN_TWILIO_AUTH_TOKEN); a brand missing
   // either offers no mobile number anywhere (sign-in, sign-up, profile).
-  { key: "sms.kavenegar_template_cloudagent", env: "FOLDRUN_CLOUDAGENT_KAVENEGAR_TEMPLATE", type: "string", pattern: SMS_TEMPLATE, maxLength: 60, default: null, group: "access", label: "Kavenegar code template (CloudAgent)", help: "The name of the verify template on CloudAgent's Kavenegar organization that carries a sign-in code (its %token is the code). With FOLDRUN_CLOUDAGENT_KAVENEGAR_API_KEY in the environment, CloudAgent's hosts sign in and sign up by Iranian mobile number. Empty: no mobile number on CloudAgent.", confirm: "always", owner: true },
+  { key: "sms.melipayamak_template_cloudagent", env: "FOLDRUN_CLOUDAGENT_MELIPAYAMAK_TEMPLATE", type: "string", pattern: SMS_TEMPLATE, maxLength: 12, default: null, group: "access", label: "Melipayamak code template (CloudAgent)", help: "The number (bodyId) of the approved template on CloudAgent's Melipayamak account that carries a sign-in code (its {0} is the code). With FOLDRUN_CLOUDAGENT_MELIPAYAMAK_KEY (username:API key) in the environment, CloudAgent's hosts sign in and sign up by Iranian mobile number. Empty: no mobile number on CloudAgent.", confirm: "always", owner: true },
   { key: "sms.twilio_sender", env: "FOLDRUN_TWILIO_SENDER", type: "string", pattern: TWILIO_SENDER, maxLength: 40, default: null, group: "access", label: "Twilio sender (foldrun)", help: "Who foldrun's code texts come from: a Twilio Messaging Service SID (MG…) or a Twilio number in E.164 (+1…). With FOLDRUN_TWILIO_ACCOUNT_SID and FOLDRUN_TWILIO_AUTH_TOKEN in the environment, foldrun's hosts sign in and sign up by mobile number. Empty: no mobile number on foldrun.", confirm: "always", owner: true },
   // CloudAgent runbook rollback (7 Dec 2026): refuse NEW teams on CloudAgent's
   // hosts while sign-in, invites and the links already sent keep working.
@@ -342,6 +343,11 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "git.push_bytes", env: "FOLDRUN_GIT_PUSH_BYTES", type: "integer", min: 1, default: 16777216, group: "limits", label: "Git push bytes", help: "Maximum decoded Git request size in bytes." },
   { key: "git.request_ms", env: "FOLDRUN_GIT_REQUEST_MS", type: "integer", min: 1, default: 120000, group: "limits", label: "Git request ms", help: "Maximum duration of a Git request in milliseconds." },
   { key: "git.concurrency", env: "FOLDRUN_GIT_CONCURRENCY", type: "integer", min: 1, default: 4, group: "limits", label: "Git concurrency", help: "Maximum simultaneous Git operations on one web pod." },
+  // Support cases (support-cases.ts, 26 Dec 2026): nothing is promised until the owner sets the hours.
+  { key: "support.answer_hours_low", env: "FOLDRUN_SUPPORT_ANSWER_HOURS_LOW", type: "integer", min: 0, max: 720, default: null, group: "limits", label: "Support: first answer, low severity", help: "Hours in which a low-severity support case is promised its first answer; the person reads the time on the case, and the console lists cases past it first. Read when a case begins to wait or changes severity. Empty or 0: no time is promised.", unit: "hours", owner: true },
+  { key: "support.answer_hours_normal", env: "FOLDRUN_SUPPORT_ANSWER_HOURS_NORMAL", type: "integer", min: 0, max: 720, default: null, group: "limits", label: "Support: first answer, normal severity", help: "Hours in which a normal-severity support case is promised its first answer; the person reads the time on the case, and the console lists cases past it first. Read when a case begins to wait or changes severity. Empty or 0: no time is promised.", unit: "hours", owner: true },
+  { key: "support.answer_hours_high", env: "FOLDRUN_SUPPORT_ANSWER_HOURS_HIGH", type: "integer", min: 0, max: 720, default: null, group: "limits", label: "Support: first answer, high severity", help: "Hours in which a high-severity support case is promised its first answer; the person reads the time on the case, and the console lists cases past it first. Read when a case begins to wait or changes severity. Empty or 0: no time is promised.", unit: "hours", owner: true },
+  { key: "support.answer_hours_urgent", env: "FOLDRUN_SUPPORT_ANSWER_HOURS_URGENT", type: "integer", min: 0, max: 720, default: null, group: "limits", label: "Support: first answer, urgent severity", help: "Hours in which an urgent-severity support case is promised its first answer; the person reads the time on the case, and the console lists cases past it first. Read when a case begins to wait or changes severity. Empty or 0: no time is promised.", unit: "hours", owner: true },
   { key: "plan.concurrency", env: "FOLDRUN_PLAN_CONCURRENCY", type: "integer", min: 0, max: 1000, default: null, group: "limits", label: "Runs at once (no plan)", help: "Runs one organization drives at once when its plan says nothing. 0: no cap.", unit: "runs" },
   { key: "plan.workspaces", env: "FOLDRUN_PLAN_WORKSPACES", type: "integer", min: 0, max: 10000, default: null, group: "limits", label: "Projects (no plan)", help: "Projects an organization may create when its plan says nothing. 0: no cap.", unit: "workspaces" },
   { key: "account.concurrency", env: "FOLDRUN_ACCOUNT_CONCURRENCY", type: "integer", min: 0, max: 1000, default: null, group: "limits", label: "Fleet share per organization", help: "Runs one organization may have in flight across every worker, unless its plan gives more. 0: no cap.", unit: "runs" },
