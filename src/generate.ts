@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
-import { GENERATE_TEMPLATES, generateName } from "../../foldrun-core/src/generate-input.ts";
+import { GENERATE_TEMPLATES, generateName, withFormat } from "../../foldrun-core/src/generate-input.ts";
 import { apiFilePath, newFileId } from "../../foldrun-core/src/api-files.ts";
 import { putFile } from "../../foldrun-core/src/storage.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -56,7 +56,8 @@ export function quote(format: string) {
 
 export function prepareGenerate(input: Input) {
   if (!input || typeof input.format !== "string") throw new GenerateError(400, "Choose a format.");
-  const { format, name = "output." + format, template, markdown, spec, files } = input;
+  const { format, template, markdown, spec, files } = input;
+  const name = withFormat(input.name ?? "output." + format, format);
   const usd = quote(format);
   if (!generateName(name, format)) throw new GenerateError(400, "Use a filename with the chosen extension.");
   // A deck takes every template, whichever file it comes out as; Word and Excel have the one.
