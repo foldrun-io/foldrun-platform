@@ -1,5 +1,9 @@
 // What has been backed up, and what a customer has asked to have restored.
 //
+// The hosted platform makes no archive: its database and object store are
+// backed up as they are written (backupPolicy, mode "continuous"). What
+// follows is the other mode, a server that archives itself once a night.
+//
 // The backup itself is the operator's: a nightly host job (foldrun-infra
 // dev/backup.sh) archives the whole data volume and a pg_dump, verifies
 // both, and ships them off the box. It is not per-account — one archive
@@ -67,18 +71,78 @@ export interface RestoreRequest {
   notified: boolean;
 }
 
+/** How this install is backed up. FOLDRUN_BACKUP_MODE says which:
+ *
+ *  nightly     (the default, and every self-hosted install) a host job archives
+ *              the data volume and the database once a night: backup.sh and the
+ *              FOLDRUN_BACKUP_* settings below.
+ *  continuous  the hosted platform: no archive. The database keeps point-in-time
+ *              recovery and the object store keeps every replaced or deleted
+ *              object for a while (foldrun-infra modules/platform datastores.tf
+ *              and storage.tf, modules/organization-git-storage;
+ *              dev/ci/backup-mode.test.sh there holds the days to these). */
+export type BackupMode = "nightly" | "continuous";
+export const CONTINUOUS_RESTORE_DAYS = 14;
+export const CONTINUOUS_OBJECT_DAYS = 30;
+
+export function backupMode(): BackupMode {
+  return process.env.FOLDRUN_BACKUP_MODE === "continuous" ? "continuous" : "nightly";
+}
+
+export interface BackupPolicy {
+  mode: BackupMode;
+  schedule: string;
+  /** Archives kept on the server. 0 where nothing makes archives. */
+  keepLocal: number;
+  keepOffsiteDays: number | null;
+  /** Continuous: the database goes back to any moment of this many days. */
+  restoreDays: number | null;
+  /** Continuous: a replaced or deleted file's bytes are kept this many days. */
+  objectDays: number | null;
+  encrypted: boolean;
+  covers: string[];
+  excludes: string[];
+}
+
+const NEVER_COVERED = ["anything only inside a sandbox while a step runs", "data held by model providers and connected services"];
+
 /**
- * What the backup job is configured to do, for a page that has to say it.
- * The defaults are what dev/backup.sh and its timer do on the box; an
- * install that changes them says so through the environment.
+ * What is backed up, for a page that has to say it. The nightly defaults are
+ * what dev/backup.sh and its timer do; an install that changes them says so
+ * through the environment.
  */
-export function backupPolicy(): { schedule: string; keepLocal: number; keepOffsiteDays: number | null; encrypted: boolean; covers: string[]; excludes: string[] } {
+export function backupPolicy(): BackupPolicy {
+  if (backupMode() === "continuous") {
+    return {
+      mode: "continuous",
+      schedule: `all the time: the database can be put back to any moment of the last ${CONTINUOUS_RESTORE_DAYS} days`,
+      keepLocal: 0,
+      keepOffsiteDays: null,
+      restoreDays: CONTINUOUS_RESTORE_DAYS,
+      objectDays: CONTINUOUS_OBJECT_DAYS,
+      encrypted: true,
+      // Rows in the database, or objects in the versioned buckets that a row
+      // names: nothing here lives on a server's own disk.
+      covers: [
+        "the database: people, keys, sessions, the ledger and balances, the queue, the audit log",
+        "every project's source: agents, flows, knowledge, skills, tools, memory",
+        "each project's git history",
+        "state/ and run records",
+        "storage/ files",
+        "the organization's encrypted secrets (the vault)",
+      ],
+      excludes: [...NEVER_COVERED],
+    };
+  }
   const s3 = process.env.FOLDRUN_STORAGE_DRIVER === "s3";
   const n = (v: string | undefined, d: number) => (v && /^\d+$/.test(v) ? Number(v) : d);
   return {
+    mode: "nightly",
     schedule: process.env.FOLDRUN_BACKUP_SCHEDULE || "nightly at 03:30, the server's time",
     keepLocal: n(process.env.FOLDRUN_BACKUP_KEEP, 14),
     keepOffsiteDays: process.env.FOLDRUN_BACKUP_OFFSITE_DAYS === "0" ? null : n(process.env.FOLDRUN_BACKUP_OFFSITE_DAYS, 15),
+    restoreDays: null,
+    objectDays: null,
     // backup.sh seals every file with age before it leaves the server and
     // refuses to run without a recipient, so this is the job's rule, not a
     // setting. Each archive's own row says whether IT was sealed — the ones
@@ -94,8 +158,7 @@ export function backupPolicy(): { schedule: string; keepLocal: number; keepOffsi
     ],
     excludes: [
       ...(s3 ? ["storage file bytes, which live in object storage (S3/R2) and are not copied by the nightly job"] : []),
-      "anything only inside a sandbox while a step runs",
-      "data held by model providers and connected services",
+      ...NEVER_COVERED,
     ],
   };
 }

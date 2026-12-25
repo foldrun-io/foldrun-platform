@@ -110,6 +110,32 @@ test("the policy says storage bytes are not in the archive when they live in S3"
   }
 });
 
+test("the policy: nightly archives unless the install says it is backed up continuously", () => {
+  const prev = { mode: process.env.FOLDRUN_BACKUP_MODE, driver: process.env.FOLDRUN_STORAGE_DRIVER };
+  try {
+    process.env.FOLDRUN_STORAGE_DRIVER = "s3";
+    for (const v of [undefined, "", "nightly", "yes"]) {
+      if (v === undefined) delete process.env.FOLDRUN_BACKUP_MODE;
+      else process.env.FOLDRUN_BACKUP_MODE = v;
+      const p = backupPolicy();
+      assert.deepEqual([p.mode, p.keepLocal, p.keepOffsiteDays, p.restoreDays, p.objectDays], ["nightly", 14, 15, null, null], String(v));
+      assert.match(p.schedule, /^nightly at 03:30/);
+    }
+    process.env.FOLDRUN_BACKUP_MODE = "continuous";
+    const p = backupPolicy();
+    assert.deepEqual([p.mode, p.keepLocal, p.keepOffsiteDays, p.restoreDays, p.objectDays, p.encrypted], ["continuous", 0, null, 14, 30, true]);
+    const said = JSON.stringify(p);
+    assert.doesNotMatch(said, /night|server|region/i, "no archive, no server, no second place");
+    assert.ok(p.covers.includes("storage/ files"), "the bytes are kept too, so they are covered");
+    assert.ok(!p.excludes.some((e) => /storage/.test(e)));
+  } finally {
+    for (const [k, v] of [["FOLDRUN_BACKUP_MODE", prev.mode], ["FOLDRUN_STORAGE_DRIVER", prev.driver]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 test("a restore request created during notification remains on the list", async (t) => {
   await inTempData(async (root) => {
     const input = { tenant: "acme", target: "yesterday", what: "runs", by: "a@b.c" };
