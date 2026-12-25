@@ -751,7 +751,7 @@ const FLOW_RESERVATION_S = 120;
  *  every reservation read again on this lock's connection — code jobs admitted, other steps' pods admitted on any
  *  worker — and, if `blocked` still finds room, a row written for this pod before it is made. `pods` is the list the
  *  caller's check read. A wait answers why; room answers a release that drops the row when the create FAILED (on
- *  success the row stays until it expires: the pod is counted by its listing from then on). */
+ *  success the row stays until the step's pod is deleted, dropFlowReservation, or it expires). */
 export async function reserveFlowPod(o: { tenant: string; pod: string; vcpu: number; memGiB: number; diskGiB: number; pods: PodLike[]; blocked: (reserved: { gib: number; cpu: number; disk: number; count: number }) => string | null }): Promise<{ wait: string } | { release: (created: boolean) => Promise<void> }> {
   if (!databaseEnabled()) return { release: async () => {} };
   const out = await ormRequired().transaction(async (t) => {
@@ -771,6 +771,13 @@ export async function reserveFlowPod(o: { tenant: string; pod: string; vcpu: num
       await ormRequired().execute(sql`DELETE FROM pod_reservations WHERE pod = ${o.pod}`).catch(() => undefined);
     },
   };
+}
+
+/** A step's pod is deleted: its row goes with it. Kept to its expiry instead, a step of five seconds held its
+ *  account's room for two minutes, and the next steps waited for nobody (dev, 25 Dec 2026). */
+export async function dropFlowReservation(pod: string): Promise<void> {
+  if (!databaseEnabled()) return;
+  await ormRequired().execute(sql`DELETE FROM pod_reservations WHERE pod = ${pod}`);
 }
 
 // ---------------------------------------------------------------- the worker

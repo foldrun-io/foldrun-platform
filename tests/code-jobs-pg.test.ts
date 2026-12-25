@@ -157,6 +157,8 @@ if (!url) {
     const third = await cj.reserveFlowPod({ tenant: t, pod: `${pod}-c`, vcpu: 1, memGiB: 1, diskGiB: 2, pods: [], blocked: blocked(5) });
     await (third as { release: (c: boolean) => Promise<void> }).release(false);
     assert.equal((await cj.codeReservations(t, [])).cpu, 1, "a failed create's row is dropped");
+    await cj.dropFlowReservation(pod);
+    assert.equal((await cj.codeReservations(t, [])).cpu, 0, "a deleted pod's room is free at once, not when its row expires");
     await orm().execute(sql`DELETE FROM pod_reservations WHERE tenant = ${t}`);
   });
 }

@@ -3210,7 +3210,11 @@ async function runStepInK8sOnce(
     // keeps it: its next driver browses through the same lease.
     const browseToken = browseLease?.token ?? (browseServiceOn() ? leaseTokenOf(args.env.FOLDRUN_EGRESS) : null);
     if (browseToken && args.tenant && !lettingGo()) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
-    if (created && !lettingGo()) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
+    if (created && !lettingGo()) {
+      const deleted = await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
+      // Its room is free now, not when the reservation runs out. Not deleted: the row stays, and expires.
+      if (deleted.status === 0 && args.tenant) await (await import("./code-jobs.ts")).dropFlowReservation(name).catch(() => undefined);
+    }
     // A detached step is finished by the next driver, which pins its base again.
     if (!lettingGo()) await pinned?.release();
     fs.rmSync(staging, { recursive: true, force: true });
