@@ -247,7 +247,10 @@ function whyText(label: string, cj: Json | undefined): string | undefined {
 function errLine(label: string, cj: Json | undefined): string {
   const code = String(cj?.error_code ?? "unavailable");
   if (code === "wallet_only_unfunded") return `${label} error: ${code} — ${WALLET_REFUSAL_TEXT}`;
-  const why = whyText(label, cj);
+  // What was wrong with a file's input, or the model can only guess and try again (dev, 25 Dec 2026: three tries at
+  // a request that named no project). Only for wrong input: a payment's sentence can carry amounts.
+  const wrong = (label === "file_generate" || label === "generate") && code === "invalid_tool_input" && typeof cj?.message === "string" ? cj.message.replace(/\s+/g, " ").slice(0, 400) : undefined;
+  const why = wrong ?? whyText(label, cj);
   return `${label} error: ${code}${why ? ` — ${why}` : ""}`;
 }
 export type SearchError = "too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long" | "unavailable";
@@ -309,7 +312,7 @@ export interface ToolRunners {
   /** file_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
-  generate?(input: Json, ctx: { signal?: AbortSignal; outputProject?: string; payer?: import("./generate.ts").GeneratePayer | null; /** The file itself comes back and no project keeps it (POST /v1/generate). */ inline?: boolean }): Promise<{file_id:string; name:string; usd:number; bytes?: Buffer} | {error:string; message:string; refusal?: import("./generate.ts").GenerateError["refusal"]}>;
+  generate?(input: Json, ctx: { signal?: AbortSignal; outputProject?: string; saveFile?: import("./gateway-file-save.ts").SaveFile; payer?: import("./generate.ts").GeneratePayer | null; /** The file itself comes back and no project keeps it (POST /v1/generate). */ inline?: boolean }): Promise<{file_id:string; name:string; usd:number; bytes?: Buffer} | {error:string; message:string; refusal?: import("./generate.ts").GenerateError["refusal"]}>;
   extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal>;
   /** docs_read (FOL-303): a library's docs from Context7, the text at most
    *  `maxChars`. Absent: refused as unavailable. */

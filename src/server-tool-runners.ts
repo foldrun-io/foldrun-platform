@@ -22,6 +22,7 @@
 // vendor key (owner, 25 Nov 2026; a customer wires their own vendor through
 // apis:, mcpServers:, scripts: or tools/). A key never leaves this process.
 
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
@@ -724,7 +725,7 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
       return directFetch(url, opts);
     },
     async generate(input, ctx) {
-      if (!ctx.outputProject && !ctx.inline) return {error:"invalid_tool_input",message:"Select a writable project with anthropic-workspace-id."};
+      if (!ctx.outputProject && !ctx.inline) return {error:"invalid_tool_input",message:"The request names no project to save the file in, so trying again will not help: the app that sent it must add the anthropic-workspace-id header, with a project its key can write to."};
       if (!ctx.payer || ctx.payer.who.tenant !== tenant) return {error:"unavailable",message:"Generate needs a payer."};
       const {generate, generateApiFile, GenerateError} = await import("./generate.ts");
       const {GENERATE_INLINE_MAX} = await import("../../foldrun-core/src/generate-input.ts");
@@ -734,10 +735,13 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
           ctx.signal?.throwIfAborted();
           return {file_id:"", name, usd, bytes};
         }, ctx.signal, GENERATE_INLINE_MAX);
-        return await generateApiFile(input, ctx.payer, ctx.outputProject!, keyId, ctx.signal);
+        return await generateApiFile(input, ctx.payer, ctx.outputProject!, keyId, ctx.signal, ctx.saveFile);
       } catch (e) {
         if (e instanceof BillingRefusal) return {error:e.status === 402 ? "payment_required" : "unavailable", message:e.message};
-        if (!(e instanceof GenerateError)) return {error:"unavailable", message:"Generate failed."};
+        if (!(e instanceof GenerateError)) {
+          if (!ctx.signal?.aborted) opsError("generate.failed", e, { tenant });
+          return {error:"unavailable", message:"Generate failed."};
+        }
         return {error:e.status === 402 ? "payment_required" : e.status === 429 ? "too_many_requests" : e.status >= 500 ? "unavailable" : "invalid_tool_input",message:e.message,...(e.refusal ? {refusal:e.refusal} : {})};
       }
     },
