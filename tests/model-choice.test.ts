@@ -458,7 +458,7 @@ test(
 );
 
 test(
-  "accountRoute with own keys off tells an account with no way to run to get a plan, never to add a key",
+  "accountRoute with own keys off tells an account with no way to run to add credits, never to add a key",
   env({ ...ON, FOLDRUN_BYOK: undefined, FOLDRUN_PLATFORM_KEY_ACCOUNTS: "someone-else" }, async () => {
     const { setPlatformKeyAccountsForTest } = await import("../src/settings.ts");
     mc.resetModelChoicesForTests();
@@ -468,7 +468,7 @@ test(
     try {
       const r = mc.accountRoute("route-nokey", { provider: "anthropic" });
       assert.ok(r.kind === "refused", JSON.stringify(r));
-      assert.match(r.reason, /no plan.*Billing → Plans/);
+      assert.match(r.reason, /no credits.*Billing/);
       assert.doesNotMatch(r.reason, /model key|Settings → Models/);
     } finally {
       setPlatformKeyAccountsForTest([]);
