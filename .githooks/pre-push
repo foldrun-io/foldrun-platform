@@ -213,6 +213,9 @@ unset $(git rev-parse --local-env-vars)
 # own, gone when this hook ends. Short, and in /tmp: a Unix socket path holds
 # about 100 bytes, and some tests bind one inside a temp folder.
 HOOK_TMP=$(mktemp -d /tmp/fh.XXXXXX) || { say "could not make a temp folder in /tmp"; exit 1; }
+# Its real name: on a Mac /tmp is a link, and tesseract cannot open a picture
+# under /tmp once TMPDIR is set (26 Dec 2026).
+HOOK_TMP=$(cd -P "$HOOK_TMP" && pwd)
 export TMPDIR=$HOOK_TMP
 
 HOME_ROOT=$ROOT
