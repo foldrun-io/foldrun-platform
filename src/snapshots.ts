@@ -29,6 +29,7 @@ import { uploadSecretFindings } from "../../foldrun-core/src/scan.ts";
 import { blobStore } from "../../foldrun-core/src/blob-store.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { readRun } from "../../foldrun-core/src/store.ts";
+import { records } from "../../foldrun-core/src/records.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { snapshots } from "./schema.ts";
@@ -485,7 +486,7 @@ export interface DeletedSnapshots {
 export const SNAPSHOT_DELETE_MAX = 500;
 const DELETES_AT_ONCE = 10;
 
-/** File mode: has this run not ended? A run with no record is gone (its record is written before the pin). */
+/** A run record in files: has this run not ended? A run with no record is gone (its record is written before the pin). */
 function runLiveInFiles(tenant: string, workspace: string, runId: string): boolean {
   try {
     const run = readRun(tenant, workspace, runId);
@@ -532,9 +533,16 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
           SELECT s.sha256 AS sha FROM snapshots s WHERE s.tenant=${tenant} AND s.workspace=${workspace} AND EXISTS (
             SELECT 1 FROM run_records r WHERE r.tenant=s.tenant AND r.workspace=s.workspace AND r.live AND r.run_id = ANY(s.run_ids))`)).rows as { sha: string }[]).map((r) => r.sha),
       );
+      // A running shared turn saves what it left, then names it: until it has, anything just sent may be that.
+      const turn = await t.execute(sql`SELECT 1 FROM shared_turns WHERE tenant=${tenant} AND workspace=${workspace} AND status='running' LIMIT 1`);
+      if (turn.rows.length)
+        for (const r of matched) if (Date.parse(r.expiresAt) - SNAPSHOT_TTL_MS > Date.now() - SUPERSEDED_AFTER_MS) shared.add(r.sha256);
     } else {
-      busy = new Set(matched.filter((r) => (r.runIds ?? []).some((id) => runLiveInFiles(tenant, workspace, id))).map((r) => r.sha256));
+      busy = new Set();
     }
+    // No database, or one this project's run records are not in yet (an import pending, or routed to files).
+    if (!t || records(tenant, workspace) === null)
+      for (const r of matched) if (!busy.has(r.sha256) && (r.runIds ?? []).some((id) => runLiveInFiles(tenant, workspace, id))) busy.add(r.sha256);
     const free = matched.filter((r) => {
       if (shared.has(r.sha256)) keep(r, "shared_current");
       else if (busy.has(r.sha256)) keep(r, "in_use");

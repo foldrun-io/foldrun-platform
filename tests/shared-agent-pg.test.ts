@@ -21,6 +21,11 @@ if (!url) {
   process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
   const T = `sa-${Date.now().toString(36)}`;
   const SHA = (n: number) => n.toString(16).padStart(64, "0");
+  /** A folder this project was sent: a publish names only one that is there. */
+  const sent = async (workspace: string, ...ids: string[]) => {
+    for (const id of ids)
+      await (await import("../src/db.ts")).db()!.query(`INSERT INTO snapshots (tenant, workspace, sha256, files, bytes, compressed_bytes, expires_at) VALUES ($1,$2,$3,1,1,1,now()+interval '7 days') ON CONFLICT DO NOTHING`, [T, workspace, id]);
+  };
   before(async () => {
     const { migrate } = await import("../src/db.ts");
     await migrate();
@@ -283,6 +288,7 @@ if (!url) {
     await releaseSharedTurn(T, W, run.turn.id, "pw-0", "test");
     await assert.rejects(publishSharedRevision(T, W, { author: "cy", snapshot: SHA(50), base: 0 }), (e: unknown) => e instanceof SharedAgentBusy && e.waiting === 1 && e.busy.runId === "");
     await cancelWaitingTurn(T, W, b.turn.id, { author: "ben", admin: false });
+    await sent(W, SHA(50));
     assert.equal((await publishSharedRevision(T, W, { author: "cy", snapshot: SHA(50), base: 0 })).revision, 1);
   });
 
@@ -1155,6 +1161,7 @@ if (!url) {
   test("a revision published from a person's copy: only on the revision it started from, never while a turn runs", async () => {
     const { reserveSharedTurn, publishSharedRevision, recordSharedAfter, finishSharedTurns, SharedRevisionStale, SharedAgentBusy, readSharedAgent } = await sa();
     const W = "publish";
+    await sent(W, SHA(10), SHA(11));
     const first = await publishSharedRevision(T, W, { author: "ana", snapshot: SHA(10), base: 0, note: "the start" });
     assert.equal(first.revision, 1);
     // The same code again: nothing new.

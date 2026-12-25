@@ -386,6 +386,26 @@ test("[postgres] delete: the shared session's code, what a running shared turn l
   assert.deepEqual(kept.deleted, []);
   assert.deepEqual(new Set(kept.kept.map((k) => `${k.snapshotId} ${k.reason}`)), new Set([`${cur.sha256} shared_current`, `${left.sha256} shared_current`]));
   assert.equal((await snaps.listSnapshots(t, "desk")).snapshots.find((s) => s.sha256 === cur.sha256)!.current, true);
+  // Saved by the running turn, not named by it yet.
+  const unnamed = packSnapshot([f("a.txt", "unnamed")]);
+  await snaps.saveSnapshot(t, "desk", unnamed.archive);
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: unnamed.sha256 })).kept, [{ snapshotId: unnamed.sha256, reason: "shared_current" }]);
   await q.query(`UPDATE shared_turns SET status='done' WHERE id=$1`, [`st-${t}`]);
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: unnamed.sha256 })).deleted, [unnamed.sha256]);
+  // Deleted between a publish's look and its write: refused, and the shared code does not move.
+  const { publishSharedRevision } = await import("../src/shared-agent.ts");
+  await assert.rejects(publishSharedRevision(t, "desk", { author: "ana", snapshot: unnamed.sha256, base: 1 }), (e: unknown) => e instanceof snaps.SnapshotRefused);
+  assert.equal((await q.query(`SELECT snapshot FROM shared_agents WHERE tenant=$1`, [t])).rows[0].snapshot, cur.sha256);
   assert.deepEqual((await snaps.deleteSnapshots(t, "desk", all)).deleted, [left.sha256]);
+});
+
+test("[postgres] delete: a live run whose record is still in files keeps its snapshot", { skip: !url }, async () => {
+  const t = `${tenant}i`;
+  const one = packSnapshot([f("a.txt", "on files")]);
+  await snaps.saveSnapshot(t, "desk", one.archive);
+  await snaps.pinSnapshotToRun(t, "desk", one.sha256, "run-file");
+  const { writeRun } = await import("../../foldrun-core/src/store.ts");
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, t, "workspaces", "desk"), { recursive: true });
+  writeRun(t, "desk", { id: "run-file", flow: "f", status: "running", startedAt: "2026-11-01T00:00:00.000Z", steps: [], tags: [] } as never);
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: one.sha256 })).kept, [{ snapshotId: one.sha256, reason: "in_use" }]);
 });
