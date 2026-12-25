@@ -13,11 +13,12 @@
 //
 // Unattached snapshots expire after SNAPSHOT_TTL_MS; one a run uses is kept
 // with that run (pinSnapshotToRun) and goes when the run does (the sweep, in
-// the scheduler's housekeeping pass). deleteTenantSnapshots at account delete.
+// the scheduler's housekeeping pass), or when a person deletes it once no run
+// is working on it (deleteSnapshots). deleteTenantSnapshots at account delete.
 
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   unpackSnapshot,
   SnapshotRefused,
@@ -263,9 +264,9 @@ export async function saveSnapshot(
         const held = await liveOf(tenant, now, t);
         const use = await quotaUse(tenant, without ? held.filter((r) => !without.has(`${r.workspace}/${r.sha256}`)) : held, t);
         if (use.loose + 1 > SNAPSHOT_QUOTA.count)
-          return `this organization has ${use.loose} snapshots no run has used yet — the most is ${SNAPSHOT_QUOTA.count}; each goes ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
+          return `this organization has ${use.loose} snapshots no run has used yet — the most is ${SNAPSHOT_QUOTA.count}; delete ones you no longer need (DELETE …/snapshots), or wait: each goes ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
         if (use.bytes + bytes > SNAPSHOT_QUOTA.bytes)
-          return `this organization's snapshots would hold ${use.bytes + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}; one goes with the runs that used it (delete a run you no longer need), or ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
+          return `this organization's snapshots would hold ${use.bytes + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}; delete ones you no longer need (DELETE …/snapshots), or wait: one no run uses goes ${SNAPSHOT_TTL_MS / 86_400_000} days after it was last sent`;
         return null;
       };
       let why = await problem();
@@ -425,6 +426,145 @@ export async function pinSnapshotToRun(
       r.runIds.push(runId);
       writeFileIndex(tenant, rows);
     }
+  });
+}
+
+// ------------------------------------------------------------ list, delete
+
+export interface ListedSnapshot extends SnapshotRecord {
+  /** The shared session's code now: never deleted while it is. */
+  current: boolean;
+}
+
+export interface SnapshotList {
+  /** Newest first. */
+  snapshots: ListedSnapshot[];
+  /** How many the project has, past `limit` too. */
+  total: number;
+  /** What the organization's quota counts, in every project. */
+  organization: { unused: number; maxUnused: number; bytes: number; maxBytes: number };
+}
+
+/** This project's live snapshots, and how full the organization is. */
+export async function listSnapshots(tenant: string, workspace: string, opts: { limit?: number; now?: Date } = {}): Promise<SnapshotList> {
+  const t = databaseEnabled() ? ormRequired() : null;
+  const live = await liveOf(tenant, opts.now ?? new Date(), t);
+  const use = await quotaUse(tenant, live, t);
+  const current = t
+    ? ((await t.execute(sql`SELECT snapshot FROM shared_agents WHERE tenant=${tenant} AND workspace=${workspace}`)).rows as { snapshot: string | null }[])[0]?.snapshot ?? null
+    : null;
+  const mine = live
+    .filter((r) => r.workspace === workspace)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || (a.sha256 < b.sha256 ? -1 : 1));
+  return {
+    snapshots: mine.slice(0, opts.limit ?? 100).map((r) => ({ ...r, current: r.sha256 === current })),
+    total: mine.length,
+    organization: { unused: use.loose, maxUnused: SNAPSHOT_QUOTA.count, bytes: use.bytes, maxBytes: SNAPSHOT_QUOTA.bytes },
+  };
+}
+
+/** Why a snapshot asked to go was kept. */
+export type KeptReason =
+  /** A run that has not ended works on it (queued, running or waiting for a person). */
+  | "in_use"
+  /** It is the shared session's code, or what a shared turn just left. */
+  | "shared_current"
+  /** A project of the organization is being moved: nothing goes until that is done. */
+  | "moving"
+  /** The store did not delete the archive: its record stays, so asking again works. */
+  | "delete_failed";
+
+export interface DeletedSnapshots {
+  deleted: string[];
+  kept: { snapshotId: string; reason: KeptReason }[];
+  /** `before` only: more match than one call deletes. Ask again. */
+  more: boolean;
+}
+
+/** The most one call deletes: the account's lock is held meanwhile. */
+export const SNAPSHOT_DELETE_MAX = 500;
+const DELETES_AT_ONCE = 10;
+
+/** File mode: has this run not ended? A run with no record is gone (its record is written before the pin). */
+function runLiveInFiles(tenant: string, workspace: string, runId: string): boolean {
+  try {
+    const run = readRun(tenant, workspace, runId);
+    return run !== null && run.status !== "completed" && run.status !== "failed";
+  } catch {
+    return true; // cannot tell: keep it
+  }
+}
+
+/**
+ * Delete one of this project's snapshots, or those last sent before a moment.
+ * A run that ENDED does not keep one from a person who asks: its record,
+ * outputs and patch stay, and it can no longer be run again on that folder.
+ * Under the account's lock, archive first and record after, as the sweep. An
+ * unknown id answers with nothing deleted and nothing kept.
+ */
+export async function deleteSnapshots(tenant: string, workspace: string, which: { id: string } | { before: Date }): Promise<DeletedSnapshots> {
+  return withTenantLock(tenant, async (t) => {
+    // Last sent, not first sent: each send gives it a full term from then.
+    const asked = (r: { sha256: string; expiresAt: string }) =>
+      "id" in which ? r.sha256 === which.id : Date.parse(r.expiresAt) - SNAPSHOT_TTL_MS < which.before.getTime();
+    const all = t ? (await t.select().from(snapshots).where(eq(snapshots.tenant, tenant))).map(rowOf) : readFileIndex(tenant);
+    const matched = all
+      .filter((r) => r.workspace === workspace && asked(r))
+      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+    const out: DeletedSnapshots = { deleted: [], kept: [], more: false };
+    if (!matched.length) return out;
+    const keep = (r: SnapshotRecord, reason: KeptReason) => void out.kept.push({ snapshotId: r.sha256, reason });
+    if (t && (await snapshotsStaging(t, tenant))) {
+      for (const r of matched) keep(r, "moving");
+      return out;
+    }
+
+    let shared = new Set<string>();
+    let busy: Set<string>;
+    if (t) {
+      shared = new Set(
+        ((await t.execute(sql`
+          SELECT snapshot AS sha FROM shared_agents WHERE tenant=${tenant} AND workspace=${workspace} AND snapshot IS NOT NULL
+          UNION SELECT after_snapshot FROM shared_turns WHERE tenant=${tenant} AND workspace=${workspace} AND status='running' AND after_snapshot IS NOT NULL`)).rows as { sha: string }[]).map((r) => r.sha),
+      );
+      busy = new Set(
+        ((await t.execute(sql`
+          SELECT s.sha256 AS sha FROM snapshots s WHERE s.tenant=${tenant} AND s.workspace=${workspace} AND EXISTS (
+            SELECT 1 FROM run_records r WHERE r.tenant=s.tenant AND r.workspace=s.workspace AND r.live AND r.run_id = ANY(s.run_ids))`)).rows as { sha: string }[]).map((r) => r.sha),
+      );
+    } else {
+      busy = new Set(matched.filter((r) => (r.runIds ?? []).some((id) => runLiveInFiles(tenant, workspace, id))).map((r) => r.sha256));
+    }
+    const free = matched.filter((r) => {
+      if (shared.has(r.sha256)) keep(r, "shared_current");
+      else if (busy.has(r.sha256)) keep(r, "in_use");
+      else return true;
+      return false;
+    });
+    const goes = free.slice(0, SNAPSHOT_DELETE_MAX);
+    out.more = free.length > goes.length;
+
+    // The archive is the organization's, once per hash: it stays while another project names it.
+    const elsewhere = new Set(all.filter((r) => r.workspace !== workspace).map((r) => r.sha256));
+    for (let i = 0; i < goes.length; i += DELETES_AT_ONCE) {
+      await Promise.all(goes.slice(i, i + DELETES_AT_ONCE).map(async (r) => {
+        try {
+          if (!elsewhere.has(r.sha256)) await blobStore().delete(blobKey(tenant, r.sha256));
+          out.deleted.push(r.sha256);
+        } catch (err) {
+          opsError("snapshots.delete_failed", err, { tenant }, "warn");
+          keep(r, "delete_failed");
+        }
+      }));
+    }
+    if (!out.deleted.length) return out;
+    if (t) {
+      await t.delete(snapshots).where(and(eq(snapshots.tenant, tenant), eq(snapshots.workspace, workspace), inArray(snapshots.sha256, out.deleted)));
+    } else {
+      const gone = new Set(out.deleted);
+      writeFileIndex(tenant, all.filter((r) => r.workspace !== workspace || !gone.has(r.sha256)));
+    }
+    return out;
   });
 }
 

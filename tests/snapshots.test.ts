@@ -272,3 +272,120 @@ test(`[${mode}] a real tar archive, GNU or pax, made with tar -C dir .: saved, t
     await snaps.deleteTenantSnapshots(realTenant);
   }
 });
+
+/** A run's record, as the run store keeps it in this mode. */
+async function runRecord(t: string, id: string, status: "running" | "awaiting-approval" | "completed" | "failed"): Promise<void> {
+  const run = { id, flow: "f", status, startedAt: "2026-11-01T00:00:00.000Z", steps: [], tags: [] };
+  if (url) {
+    const live = status === "running" || status === "awaiting-approval";
+    const { db } = await import("../src/db.ts");
+    await db()!.query(
+      `INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, summary, record) VALUES ($1,'desk',$2,'f',$3,$4,$5,'{}',$6)
+       ON CONFLICT (tenant, workspace, run_id) DO UPDATE SET status=EXCLUDED.status, live=EXCLUDED.live, record=EXCLUDED.record`,
+      [t, id, status, live, run.startedAt, JSON.stringify(run)],
+    );
+    return;
+  }
+  const { writeRun } = await import("../../foldrun-core/src/store.ts");
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, t, "workspaces", "desk"), { recursive: true });
+  writeRun(t, "desk", run as never);
+}
+
+test(`[${mode}] list: this project's own, newest first, with the organization's use in numbers`, async () => {
+  const t = `${tenant}l`;
+  const at = (h: number) => new Date(Date.now() - h * 3_600_000);
+  const [a, b, c] = ["1", "2", "3"].map((x) => packSnapshot([f("a.txt", x)])) as [ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>];
+  await snaps.saveSnapshot(t, "desk", a.archive, at(3));
+  await snaps.saveSnapshot(t, "desk", b.archive, at(1));
+  await snaps.saveSnapshot(t, "other", c.archive, at(2));
+  await snaps.pinSnapshotToRun(t, "desk", a.sha256, "run-1");
+  const l = await snaps.listSnapshots(t, "desk");
+  assert.equal(l.total, 2);
+  assert.deepEqual(new Set(l.snapshots.map((s) => s.sha256)), new Set([a.sha256, b.sha256]), "never another project's");
+  assert.deepEqual(l.snapshots.find((s) => s.sha256 === a.sha256)!.runIds, ["run-1"]);
+  assert.equal(l.organization.unused, 2, "b and the other project's c");
+  assert.equal(l.organization.bytes, 3);
+  assert.equal(l.organization.maxUnused, snaps.SNAPSHOT_QUOTA.count);
+  const one = await snaps.listSnapshots(t, "desk", { limit: 1 });
+  assert.equal(one.snapshots.length, 1);
+  assert.equal(one.total, 2, "the total is past the limit");
+});
+
+test(`[${mode}] delete: a run that ended does not keep one, a live one does; another project's and its archive are left alone`, async () => {
+  const t = `${tenant}d`;
+  const same = packSnapshot([f("a.txt", "same")]);
+  await snaps.saveSnapshot(t, "desk", same.archive);
+  await snaps.saveSnapshot(t, "other", same.archive);
+  assert.deepEqual(await snaps.deleteSnapshots(t, "desk", { id: "b".repeat(64) }), { deleted: [], kept: [], more: false }, "unknown: nothing");
+  assert.deepEqual((await snaps.deleteSnapshots(`${t}x`, "desk", { id: same.sha256 })).deleted, [], "nor another organization's");
+
+  for (const status of ["running", "awaiting-approval"] as const) {
+    await runRecord(t, "run-1", status);
+    await snaps.pinSnapshotToRun(t, "desk", same.sha256, "run-1");
+    assert.deepEqual(await snaps.deleteSnapshots(t, "desk", { id: same.sha256 }), { deleted: [], kept: [{ snapshotId: same.sha256, reason: "in_use" }], more: false }, status);
+    assert.ok(await snaps.getSnapshot(t, "desk", same.sha256));
+  }
+  await runRecord(t, "run-1", "completed");
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: same.sha256 })).deleted, [same.sha256]);
+  assert.equal(await snaps.getSnapshot(t, "desk", same.sha256), null);
+  assert.ok(fs.existsSync(archiveFile(t, same.sha256)), "the other project still names the archive");
+  assert.equal((await snaps.snapshotEntries(t, "other", same.sha256)).length, 1);
+  assert.deepEqual((await snaps.deleteSnapshots(t, "other", { id: same.sha256 })).deleted, [same.sha256]);
+  assert.equal(fs.existsSync(archiveFile(t, same.sha256)), false, "the last record gone, so is the archive");
+});
+
+test(`[${mode}] delete before: by when it was last sent, a pin of a run that is gone keeps nothing, and the room is there again`, async () => {
+  const q = { ...snaps.SNAPSHOT_QUOTA };
+  const t = `${tenant}b`;
+  const day = 24 * 3_600_000;
+  const ago = (d: number) => new Date(Date.now() - d * day);
+  const [old, resent, pinned, live] = ["old", "resent", "pinned", "live"].map((x) => packSnapshot([f("a.txt", x)])) as ReturnType<typeof packSnapshot>[] as [ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>];
+  for (const s of [old, resent, pinned, live]) await snaps.saveSnapshot(t, "desk", s.archive, ago(5));
+  await snaps.saveSnapshot(t, "desk", resent.archive, ago(1));
+  await snaps.pinSnapshotToRun(t, "desk", pinned.sha256, "run-deleted");
+  await runRecord(t, "run-live", "running");
+  await snaps.pinSnapshotToRun(t, "desk", live.sha256, "run-live");
+  try {
+    snaps.SNAPSHOT_QUOTA.count = 2;
+    const next = packSnapshot([f("a.txt", "next")]);
+    await assert.rejects(snaps.saveSnapshot(t, "desk", next.archive), /the most is 2/);
+    const out = await snaps.deleteSnapshots(t, "desk", { before: ago(3) });
+    assert.deepEqual(new Set(out.deleted), new Set([old.sha256, pinned.sha256]));
+    assert.deepEqual(out.kept, [{ snapshotId: live.sha256, reason: "in_use" }]);
+    assert.ok(await snaps.getSnapshot(t, "desk", resent.sha256), "sent again since: kept");
+    assert.equal((await snaps.saveSnapshot(t, "desk", next.archive)).reused, false, "there is room again");
+  } finally {
+    Object.assign(snaps.SNAPSHOT_QUOTA, q);
+  }
+});
+
+test(`[${mode}] delete: an archive the store does not delete keeps its record, and is said`, async () => {
+  const t = `${tenant}k`;
+  const stuck = packSnapshot([f("a.txt", "stuck")]);
+  await snaps.saveSnapshot(t, "desk", stuck.archive);
+  const dir = path.dirname(archiveFile(t, stuck.sha256));
+  fs.chmodSync(dir, 0o555);
+  try {
+    assert.deepEqual(await snaps.deleteSnapshots(t, "desk", { id: stuck.sha256 }), { deleted: [], kept: [{ snapshotId: stuck.sha256, reason: "delete_failed" }], more: false });
+  } finally {
+    fs.chmodSync(dir, 0o755);
+  }
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", { id: stuck.sha256 })).deleted, [stuck.sha256], "asked again, it goes");
+});
+
+test("[postgres] delete: the shared session's code, what a running shared turn left, and everything during a project move are kept", { skip: !url }, async () => {
+  const { db } = await import("../src/db.ts");
+  const q = db()!;
+  const t = `${tenant}h`;
+  const [cur, left] = ["current", "left"].map((x) => packSnapshot([f("a.txt", x)])) as [ReturnType<typeof packSnapshot>, ReturnType<typeof packSnapshot>];
+  for (const s of [cur, left]) await snaps.saveSnapshot(t, "desk", s.archive);
+  await q.query(`INSERT INTO shared_agents (tenant, workspace, revision, snapshot) VALUES ($1,'desk',1,$2)`, [t, cur.sha256]);
+  await q.query(`INSERT INTO shared_turns (id, tenant, workspace, kind, author, status, base_revision, after_snapshot) VALUES ($1,$2,'desk','turn','ana','running',1,$3)`, [`st-${t}`, t, left.sha256]);
+  const all = { before: new Date(Date.now() + 60_000) };
+  const kept = await snaps.deleteSnapshots(t, "desk", all);
+  assert.deepEqual(kept.deleted, []);
+  assert.deepEqual(new Set(kept.kept.map((k) => `${k.snapshotId} ${k.reason}`)), new Set([`${cur.sha256} shared_current`, `${left.sha256} shared_current`]));
+  assert.equal((await snaps.listSnapshots(t, "desk")).snapshots.find((s) => s.sha256 === cur.sha256)!.current, true);
+  await q.query(`UPDATE shared_turns SET status='done' WHERE id=$1`, [`st-${t}`]);
+  assert.deepEqual((await snaps.deleteSnapshots(t, "desk", all)).deleted, [left.sha256]);
+});
