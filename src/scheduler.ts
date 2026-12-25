@@ -131,6 +131,16 @@ const WATCH_MAX_BYTES = 200_000;
  *  are kept: a large page is still watched, an endless one is not read. */
 const WATCH_FETCH_MAX_BYTES = 8 * 1024 * 1024;
 
+/** A watched page that could not be read, and why, in words for the flow's trigger log. */
+export type Unreadable = { unreadable: string };
+
+/** Watched pages that did not open, by flow: until when each is left alone, and whether its trigger log says so.
+ *  In this process only: after a restart a page still down is read again and said once more. */
+const unread = new Map<string, { url: string; tries: number; nextAt: number; said: boolean }>();
+
+/** A page read before may be down for a moment: it is said from this many misses in a row. One never read, at once. */
+const WATCH_MISSES_SAID = 3;
+
 /**
  * `trigger: watch` — read the URL when it is due and say whether it changed.
  * Exported for the test; the tick calls it with a real fetch.
@@ -139,7 +149,7 @@ export async function checkWatches(
   now: Date,
   state: ScheduleState,
   tenants: string[],
-  read: (url: string) => Promise<string | null> = fetchText,
+  read: (url: string) => Promise<string | null | Unreadable> = fetchText,
   source: FlowSource = scanSource,
 ): Promise<{ tenant: string; workspace: string; flow: FlowInfo; body: string; key?: string; prev?: { checkedAt: string; hash: string } }[]> {
   state.watches ??= {};
@@ -154,6 +164,8 @@ export async function checkWatches(
         const every = (flow.every ?? WATCH_DEFAULT_SECS) * 1000;
         const prev = watches[key];
         if (prev && now.getTime() - new Date(prev.checkedAt).getTime() < every) continue;
+        const missed = unread.get(key);
+        if (missed?.url === flow.url && now.getTime() < missed.nextAt) continue;
         todo.push({ tenant, workspace: workspace.workspace, flow, key });
       }
     }
@@ -168,7 +180,21 @@ export async function checkWatches(
       const t = todo[i];
       const prev = watches[t.key];
       const body = await read(t.flow.url!);
-      if (body === null) continue; // unreachable this time; try again next interval
+      if (body === null || typeof body === "object") {
+        // Unreachable this time; try again next interval, and tell the flow's log once.
+        const before = unread.get(t.key);
+        const same = before?.url === t.flow.url ? before : undefined;
+        const every = t.flow.every ?? WATCH_DEFAULT_SECS;
+        const missed = { url: t.flow.url!, tries: (same?.tries ?? 0) + 1, nextAt: now.getTime() + every * 1000, said: same?.said ?? false };
+        unread.set(t.key, missed);
+        if (!missed.said && (!prev || missed.tries >= WATCH_MISSES_SAID)) {
+          missed.said = true;
+          recordTriggerEvent(t.tenant, t.workspace, { t: now.toISOString(), flow: t.flow.name, trigger: "watch", outcome: "failed",
+            detail: `url: ${t.flow.url!.split(/[?#]/)[0].slice(0, 200)} could not be read (${body?.unreadable ?? "no answer"}), so a change there starts nothing. It is tried again every ${every} seconds.` });
+        }
+        continue;
+      }
+      unread.delete(t.key);
       const hash = crypto.createHash("sha256").update(body).digest("hex");
       watches[t.key] = { checkedAt: now.toISOString(), hash };
       // First sighting records, never fires: "it exists" is not a change.
@@ -198,14 +224,14 @@ export function scheduleSpreadMs(key: string, env = settingsEnv()): number {
   return h % window;
 }
 
-async function fetchText(url: string): Promise<string | null> {
+async function fetchText(url: string): Promise<string | Unreadable> {
   try {
     const res = await fetchPublic(url, { signal: AbortSignal.timeout(8000), headers: { "user-agent": "foldrun-watch" } }, { maxBytes: WATCH_FETCH_MAX_BYTES });
-    if (!res.ok) return null;
+    if (!res.ok) return { unreadable: `the site answered ${res.status}` };
     const text = await res.text();
     return text.slice(0, WATCH_MAX_BYTES);
-  } catch {
-    return null;
+  } catch (err) {
+    return { unreadable: (err as Error)?.name === "TimeoutError" ? "no answer within 8 seconds" : "the site could not be reached" };
   }
 }
 
@@ -938,8 +964,8 @@ export function setAutoHookBudgetForTests(ms: number | null): void {
 }
 
 /** Tests: how a watched page is read (null: the real fetch). */
-let watchReadForTests: ((url: string) => Promise<string | null>) | null = null;
-export function setWatchReadForTests(read: ((url: string) => Promise<string | null>) | null): void {
+let watchReadForTests: ((url: string) => Promise<string | null | Unreadable>) | null = null;
+export function setWatchReadForTests(read: ((url: string) => Promise<string | null | Unreadable>) | null): void {
   watchReadForTests = read;
 }
 
