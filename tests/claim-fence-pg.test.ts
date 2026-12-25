@@ -260,8 +260,10 @@ test("the worker drives under its own claim: taken over mid-step, it writes noth
   `);
   child = spawn(process.execPath, [script], {
     cwd: here,
+    // One slot, taken by step a: with a second one free, A's next look at the
+    // queue (once a second) could take its own run back before B does.
     env: {
-      ...process.env, FOLDRUN_DATA: root, FOLDRUN_RUN_ISOLATION: "fake", FOLDRUN_REDIS_URL: "", FOLDRUN_SECRET_KEY: "test-install-key",
+      ...process.env, FOLDRUN_CONCURRENCY: "1", FOLDRUN_DATA: root, FOLDRUN_RUN_ISOLATION: "fake", FOLDRUN_REDIS_URL: "", FOLDRUN_SECRET_KEY: "test-install-key",
       FOLDRUN_DISABLE_SCHEDULER: "1", ANTHROPIC_API_KEY: "invalid-test-key", CLAIM_TEST_MARKS: marks,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -280,6 +282,7 @@ test("the worker drives under its own claim: taken over mid-step, it writes noth
   await until(() => fs.existsSync(path.join(marks, "ran-a")), "worker A started step a");
   // A stalled past the stale window: the sweep hands its claim back; B claims the run and saves under its claim.
   assert.equal(await q.recoverStaleDb(0), 1);
+  await new Promise((r) => setTimeout(r, 1_500)); // more than one of A's looks at the queue
   assert.equal((await q.claimNextDb("worker-b/1"))?.runId, runId);
   const b = readRun(tenant, workspace, runId)!;
   b.summary = "B drives it";
