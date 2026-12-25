@@ -47,8 +47,8 @@ test("on a desktop Chrome starts as Chrome does: sandbox on, GPU on, no flag bar
 
 test("on a desktop the window keeps its own size and Chrome its own user agent", () => {
   assert.match(src, /if \(isChromium && !DESKTOP\) launchOptions\.args\.push\("--window-size=1920,1080"\)/);
-  assert.match(src, /if \(isChromium && !plan\.remote && !live && !DESKTOP\) contextOptions\.userAgent = desktopUa/);
-  assert.match(src, /else if \(!remote && !live && !DESKTOP && !values\.device/);
+  assert.match(src, /if \(isChromium && !plan\.remote && !live && !DESKTOP && !headed\) contextOptions\.userAgent = desktopUa/);
+  assert.match(src, /else if \(!remote && !live && !DESKTOP && !headed && !values\.device/);
 });
 
 test("a live session's root and idle limit can be set; unset they are what they were", () => {

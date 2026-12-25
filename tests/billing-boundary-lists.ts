@@ -42,6 +42,8 @@ export const PRIVATE = new Set([
   "settings-login-pool",
   "extra-usage",
   "codex-logins",
+  "claude-discovery",
+  "new-claude",
 ]);
 
 /** foldrun-admin's shared modules (30 Oct 2026, stage 4): what the hosted
@@ -65,6 +67,7 @@ export const BILLING_TESTS = new Set([
   "admin-billing.test.ts",
   "partner-topups.test.ts",
   "login-pool.test.ts",
+  "new-claude.test.ts",
   "codex-logins.test.ts",
   "coding-plans.test.ts",
   "dated-topups-file.test.ts",

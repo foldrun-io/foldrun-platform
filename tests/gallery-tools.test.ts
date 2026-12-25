@@ -18,6 +18,7 @@ import { readLibraryFile } from "../../foldrun-core/src/library.ts";
 import { fencedCode, parseToolDef, saveWorkspace, workspaceTools } from "../../foldrun-core/src/store.ts";
 import { missingToolPrograms } from "../../foldrun-core/src/tool-programs.ts";
 import { WEB_BROWSE_ACTIONS, BROWSE_ENGINES, BROWSE_ENGINE_LIMITS, browseEngineRefusal } from "../../foldrun-core/src/providers.ts";
+import { BROWSE_ENVIRONMENT } from "../../foldrun-core/src/browse-environment.ts";
 import { MAX_EDITABLE_FILE } from "../../foldrun-core/src/paths.ts";
 
 // web's browse action: the definition is web's, the program web/browse.mjs.
@@ -88,7 +89,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   // --browser named, and chromium stays the local default.
   assert.match(src, /engine\.launch\(/, "the plain launch stays for session-less calls");
   assert.match(src, /engine\.launchPersistentContext\(/, "a session is a persistent profile");
-  assert.match(src, /ENGINES = \["chromium", "chrome", "firefox", "safari", "lightpanda", "obscura"\]/, "the names a person writes, chromium the default");
+  assert.match(src, /ENGINES = \["chromium", "chrome", "edge", "firefox", "safari", "lightpanda", "obscura"\]/, "the names a person writes, chromium the default");
   assert.match(src, /ENGINE_ALIASES = \{ chrome: "chrome", chromium: "chromium"/, "chrome is real Google Chrome now, distinct from the open-source chromium");
   // The hosted preference is a default — applied after the `web.browse` block,
   // so a file's engine is not overwritten by an argument nobody passed.
@@ -122,7 +123,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   // the name is the only thing that may appear in arguments or the log.
   assert.match(src, /process\.env\[name\]/, "cookies are read from the secret's environment variable");
   assert.match(src, /cookies must be the NAME of a secret/, "a cookie value passed as the argument is refused");
-  assert.match(src, /channel: values\.browser === "chrome" \? "chrome" : "chromium"/, "engine: chrome launches real Chrome, engine: chromium the open-source build");
+  assert.match(src, /channel: \{ chrome: "chrome", edge: "msedge" \}\[values\.browser\] \?\? "chromium"/, "engine: chrome launches real Chrome, edge real Edge, engine: chromium the open-source build");
   assert.match(src, /resolveLaunch\(probe \? stableCapability/, "the launch host checks Chrome before use");
   // version: a specific build — Chrome release channel or an installed binary.
   assert.match(src, /live: process\.env\.FOLDRUN_BROWSER_LIVE/, "the block's live reaches the tool");
@@ -170,7 +171,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   assert.match(src, /context\.addInitScript/, "storage is written before the page's own scripts run");
   assert.match(src, /indexedDB\.open\(dbName\)/, "IndexedDB is filled through its own API, not copied as files");
   assert.match(src, /\.seeded-from-secret/, "a seeded session is marked on disk");
-  assert.match(src, /firefox: \{ why: "is a Chromium feature[^}]*"mode=pdf"/, "pdf refuses on firefox and webkit");
+  assert.match(src, /firefox: \{\s+why: "is a Chromium feature[^}]*"mode=pdf"/, "pdf refuses on firefox and webkit");
   assert.match(src, /acceptDownloads: true/);
   assert.match(src, /context\.route\("\*\*\/\*"/, "block works at the network layer");
   assert.match(src, /context\.on\("response"/, "capture listens on the whole context");
@@ -309,7 +310,7 @@ test("web's definition carries every browse argument", () => {
     "headers", "user_agent", "auth", "proxy", "video", "trace", "dialogs", "dialog_text", "color_scheme", "captcha", "captcha_solver", "limit",
     "engine", "interactive", "expect", "routes", "identity", "state", "har", "live",
     "within", "depth", "compact", "delta", "annotate", "visual", "init", "allowed_domains", "boundaries", "webgpu",
-    "extensions", "ignore_https_errors", "cpu_profile", "state_key", "max_output", "against",
+    "extensions", "ignore_https_errors", "cpu_profile", "state_key", "max_output", "against", "environment",
   ]) {
     assert.ok(arg in spec.args, `${arg} is declared`);
   }
@@ -578,9 +579,11 @@ test("the tool's ENGINE_LIMITS is core's BROWSE_ENGINE_LIMITS, and both word a r
     for (const what of row.cannot) assert.equal(refusal(engine, what), browseEngineRefusal(engine, what));
   }
   assert.equal(refusal("chromium", "video"), null);
-  // Every entry is something the tool actually checks.
+  // Every entry is something the tool actually checks (the environment's keys all go through environmentAsks).
+  assert.match(src, /\.\.\.environmentAsks\(environment\)\.map\(\(\[, what\]\) => \[true, what\]\)/);
+  const environmentKeys = new Set<string>(BROWSE_ENVIRONMENT.map((e) => e.key));
   for (const what of new Set(Object.values(BROWSE_ENGINE_LIMITS).flatMap((r) => r.cannot))) {
-    const checked = what.startsWith("mode=") ? true : (WEB_BROWSE_ACTIONS as readonly string[]).includes(what) || src.includes(`"${what}"]`) || src.includes(`engineRefusal(values.browser, "${what}")`);
+    const checked = what.startsWith("mode=") ? true : (WEB_BROWSE_ACTIONS as readonly string[]).includes(what) || src.includes(`"${what}"]`) || environmentKeys.has(what.split("=")[0]!) || src.includes(`engineRefusal(values.browser, "${what}")`);
     assert.ok(checked, `${what} is in the table but the tool never asks about it`);
   }
 });

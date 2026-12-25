@@ -51,6 +51,9 @@ export interface CustomerModelPrice extends CustomerModelRates {
   model: string;
   /** The customer rates for a Messages request served at fast speed. */
   fast?: CustomerModelRates;
+  /** Not the model's own price yet: its family's newest, until the operator
+   *  sets one (ModelPrice.provisional). */
+  provisional?: true;
 }
 
 /** What the meters cost, in dollars, as the account is charged now (7 Nov
@@ -709,6 +712,9 @@ export interface Billing {
    *  in force applied), for its Settings page and the API. Absent or empty:
    *  nothing is priced. */
   modelPriceList?(): CustomerModelPrice[];
+  /** Look for new Claude models on Anthropic's own list, when it is time to
+   *  (the gateway asks every half hour). Absent: models are priced by hand. */
+  discoverModels?(): Promise<void>;
   /** foldrun's models: what an amount at the price list is charged at now
    *  (today's spend and the daily cap, in what the account pays). */
   modelChargeOf?(costUsd: number): number;

@@ -92,7 +92,7 @@ test("a stalled crawl read marks just that page and saves the other workers' pro
           title: async () => url === startUrl.href ? new Promise(() => {}) : "title",
         };
       }
-      const page = tab(), context = { newPage: tab, close: async () => {} };
+      const page = tab(), context = { newPage: tab, close: async () => {} }, openPage = tab;
       ${crawl}
     `], { cwd, encoding: "utf8", timeout: 3000 });
     assert.equal(result.status, 0, result.stderr);

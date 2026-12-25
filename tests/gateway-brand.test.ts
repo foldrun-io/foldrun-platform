@@ -150,6 +150,27 @@ test("the door: a refusal on CloudAgent's API host says CloudAgent; the same on 
   }
 });
 
+test("an address both brands use: a known key's answer is in its organization's brand, an unknown key's in the Host's", async () => {
+  const { setNewTeamBrand } = await import("../src/team-brand.ts");
+  await setNewTeamBrand("iran-co", "cloudagent");
+  const sha = (k: string) => crypto.createHash("sha256").update(k).digest("hex");
+  const tenants: Record<string, string> = { [sha("mda_ca")]: "iran-co", [sha("mda_fr")]: "world-co" };
+  door.setGatewayKeyLookupForTests(async (h) => (tenants[h] ? ({ id: h.slice(0, 6), hash: h, prefix: "mda_x", label: "x", tenant: tenants[h], createdAt: new Date().toISOString(), revokedAt: new Date().toISOString(), role: "viewer", workspaces: null, purpose: "gateway", gateway: { capUsd: 5, dailyUsd: null } } as never) : null));
+  const d = await door.startGatewayDoor(0);
+  try {
+    const line = async (host: string, key: string) => (await ask(d.port, host, "/v1/usage?format=line", { headers: { "x-api-key": key } })).text;
+    assert.equal(await line("api.foldrun.example", "mda_ca"), "CloudAgent · key revoked\n");
+    assert.equal(await line("api.foldrun.example", "mda_fr"), "foldrun · key revoked\n");
+    assert.match(await line("api.foldrun.example", "mda_unknown"), /^foldrun · /);
+    const said = JSON.parse((await ask(d.port, "api.foldrun.example", "/v1/messages", { method: "POST", headers: { "x-api-key": "mda_ca" }, body: "{}" })).text) as { error: { message: string } };
+    assert.match(said.error.message, /koder login/);
+    assert.doesNotMatch(said.error.message, SAYS_FOLDRUN);
+  } finally {
+    door.setGatewayKeyLookupForTests(null);
+    await d.close();
+  }
+});
+
 test("FOLDRUN_CLOUDAGENT_HOSTS unset: every host is foldrun's", async () => {
   const was = process.env.FOLDRUN_CLOUDAGENT_HOSTS;
   delete process.env.FOLDRUN_CLOUDAGENT_HOSTS;
