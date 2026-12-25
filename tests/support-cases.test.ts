@@ -14,6 +14,7 @@ const url = process.env.FOLDRUN_TEST_DATABASE_URL;
 const opts = { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" };
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-cases-"));
 process.env.FOLDRUN_DATA = root;
+process.env.FOLDRUN_SUPPORT_ANSWER_HOURS_LOW = "0";
 process.env.FOLDRUN_SUPPORT_ANSWER_HOURS_NORMAL = "48";
 process.env.FOLDRUN_SUPPORT_ANSWER_HOURS_HIGH = "12";
 takeTurnsOnLiveDb(url);
@@ -23,6 +24,7 @@ if (url) {
   process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
 } else delete process.env.FOLDRUN_DATABASE_URL;
 
+const { OPEN_SETTINGS } = await import("../src/settings.ts");
 const c = await import("../src/support-cases.ts");
 const { sql } = await import("drizzle-orm");
 const T = `case-${Date.now().toString(36)}`, T2 = `${T}-other`;
@@ -170,6 +172,11 @@ test("an organization's files in a day are bounded, whoever sends them; a messag
   await c.addMessage(ben, k.id, { body: "x", files: [] });
   await size(1);
   await c.addMessage(ben, k.id, { body: "x", files });
+});
+
+test("the hours promised unless the operator sets their own are the cloud family's", () => {
+  const first = (k: string) => OPEN_SETTINGS.find((d) => d.key === `support.answer_hours_${k}`)?.default;
+  assert.deepEqual(["low", "normal", "high", "urgent"].map(first), [48, 48, 24, 24]);
 });
 
 test("severity and whose it is; no hours, no promise", opts, async () => {
