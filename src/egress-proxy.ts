@@ -77,7 +77,7 @@ import { decryptValue, encryptValue, getSecret, isOAuth2Value, materializeSecret
 import { SUPPLY_DOOR_HOST, SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { allowedQuery } from "./gateway-body-checks.ts";
 import { mediaUrlIn, RUN_HOSTS_MEDIA } from "./model-gateway.ts";
-import { jsonObject, admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
+import { jsonObject, admitCall, bodyStateRefusal, placementProblem, provisionalModel, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
 
 import { inlineFileSources, MESSAGE_BYTES as GATEWAY_BODY_MAX, type FileAccess } from "./gateway-files.ts";
 import { PROJECT_HEADER } from "./file-project.ts";
@@ -4232,6 +4232,10 @@ async function forwardExchange(
     const authName = supplyProvider.auth === "x-api-key" ? "x-api-key" : "authorization";
     const authValue = Object.entries(headers).find(([name]) => name.toLowerCase() === authName)?.[1];
     const credentials: Record<string, string> = typeof authValue === "string" ? { [authName]: authValue } : {};
+    // This address is reached on the platform's key alone.
+    if (provisionalModel(supplyCall.provider, jsonObject(gatewayBody ?? null)?.model)) {
+      return supplyCall.refuse(503, "this model is not available here yet: use the newest model with a price of its own");
+    }
     const admitted = await admitCall(
       // The run's or the job's, as at foldrun's door: the cloud on top-ups (owner, 16 Dec 2026; Codex). A job's customer
       // was never on this path's payer; kept so.

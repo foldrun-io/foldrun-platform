@@ -56,7 +56,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
-import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, provisionalModel, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type ClaudeTerms, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { noteMoneyScope, withMoneyScope } from "./money-scope.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, BILLING_UNREADABLE_RETRY_AFTER, TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
@@ -85,7 +85,7 @@ import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, teamBrand, type Brand } from "./team-brand.ts";
 import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet, supplyTiers } from "./model-choice.ts";
+import { accountRoute, apiCatalogueModels, codeTierModel, newestOpenClaude, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet, supplyTiers } from "./model-choice.ts";
 import { claudeFamily } from "../../foldrun-core/src/model-names.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
@@ -109,7 +109,7 @@ import { checkDirectCall, cleanText, messageOf, runFetch, runSearch, TOOL_BODY_M
 
 const port = () => Number(process.env.FOLDRUN_GATEWAY_PORT) || 8091;
 const IDLE_MS = 10 * 60_000;
-const ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS = 600;
+export const ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS = 600;
 let anthropicAttemptMs = ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS * 1000;
 /** Tests shrink the attempt deadline; null puts it back. */
 export function setAnthropicAttemptMsForTests(ms: number | null): void {
@@ -3016,7 +3016,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!(usesBedrockSupply(target.provider) && walletBedrockEnabled()) && !supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
+  if (!(usesBedrockSupply(target.provider) && walletBedrockEnabled()) && !supplyKeyOf(target.provider, resolved ?? target.model) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -3462,6 +3462,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const route = routeOf(method, pathname, mapped, opts.fromLease?.provider);
   if ("error" in route) return fail(res, route.status, route.error, {}, route.code);
   const provider = route.provider;
+  // The platform's key for this call: none for a model whose price is borrowed.
+  const routedModel = namedModel(route.body) ?? route.estimatedModel;
+  const platformKey = () => supplyKeyOf(provider, routedModel);
   if (route.fastMode) meterAs = { ...meterAs, topUpsOnly: true };
   // On a login key, what reaches the platform's API keys is extra usage the
   // wallet pays: never the plan's allowance (Codex review, 20 Nov 2026).
@@ -3576,7 +3579,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // key … retrying will not help" (prod, 28 Nov 2026). Ask the plan now
     // before that refusal — only on this path, which would fail anyway. The
     // route says "refused" there too, as no key is usable (Codex).
-    if ((ar.kind === "supply" || ar.kind === "refused") && !supplyKeyOf(provider) && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
+    if ((ar.kind === "supply" || ar.kind === "refused") && !platformKey() && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
     if (ar.kind === "operator") operator = operatorOrPool();
     else if (ar.kind === "login" && !opts.secondModel && !who.requireCustomer && !customer) {
       // The account's Claude subscription, as its cloud steps run on it (the
@@ -3595,7 +3598,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       poolOnly = true;
       routedLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
-    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider) && !(opts.secondModel && meterAs.topUpsOnly === true)) {
+    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !platformKey() && !(opts.secondModel && meterAs.topUpsOnly === true)) {
       // Not on the plan (those calls are counted against limits a login call
       // is not), but with no foldrun API key the pool still carries them:
       // metered on a login, the wallet pays the list price, the key's and
@@ -3616,7 +3619,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // (topUpsOnly), admitted as a wallet-only call below.
   let cloudOnPool = false;
   // A cloud run's second opinion on Claude goes the same way (Codex).
-  if (!funded && (opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !supplyKeyOf(provider) && loginPoolFn()) {
+  if (!funded && (opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !platformKey() && loginPoolFn()) {
     who = { ...who, grant: { ...who.grant, credential: "login" } };
     meterPaid = { ...meterAs, planCover: false };
     poolOnly = true;
@@ -3709,8 +3712,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // a caller the door noted gets it — the egress proxy's run calls have none,
   // and are left as they were.
   // For an estimated count, routeOf returns the resolved model without a body.
-  const loggedModel = logModel(namedModel(routedBody) ?? route.estimatedModel ?? null);
+  let loggedModel = logModel(namedModel(routedBody) ?? route.estimatedModel ?? null);
   const caller = callers.get(res);
+  const nowOn = (model: string) => {
+    loggedModel = logModel(model);
+    if (caller && loggedModel) caller.model = loggedModel;
+  };
   if (caller && loggedModel) caller.model = loggedModel;
 
   let metered: MeteredCall | null = null;
@@ -3806,7 +3813,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // the plan both wait for a login, said with when — never a refusal
       // that blames a missing key, and nothing held or charged.
       // A full pool is a wait for a direct login key too, key or none (Codex).
-      if ("refuse" in picked && ((picked.refuse.supply && !poolOnly) || ((picked.refuse.wallet || (poolOnly && picked.refuse.supply)) && !supplyKeyOf(provider)))) {
+      if ("refuse" in picked && ((picked.refuse.supply && !poolOnly) || ((picked.refuse.wallet || (poolOnly && picked.refuse.supply)) && !platformKey()))) {
         return fail(res, 503, busyMessage(picked.refuse, freeCall), { "retry-after": retryAfterOf(busyAt(picked.refuse.freeAt)), [UNSENT]: "1" }, "supply_busy");
       }
       if ("refuse" in picked && picked.refuse.status === 402 && needsCredits(picked.refuse.code)) return poolPaymentFail(picked.refuse);
@@ -3874,7 +3881,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     while (claudeRoutes.length) {
       const route = claudeRoutes.shift()!;
       if (route === "api") {
-        const key = supplyKeyOf("anthropic");
+        const key = supplyKeyOf("anthropic", admission!.model);
         if (!key) continue;
         pooled = null;
         bedrockCall = null;
@@ -3939,9 +3946,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     onCredits = false;
     metered = again.call;
     admission = again.route;
+    nowOn(admission.model); // a family word goes back to its priced model
     sendBody = again.body;
     walletClaude = null;
-    if (sendBody && bedrockReady()) {
+    if (sendBody && bedrockReady() && (again.target || !provisionalModel(provider, admission.model))) {
       const native = claudeBedrockRequest(sendBody, admission.model, again.target ? [again.target] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"), betasFor(req.headers).kept);
       if (native !== "invalid-stream") walletClaude = native;
     }
@@ -3991,7 +3999,16 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       xlate = await translateRequest(who.tenant, provider, routedBody, opts.toolCallExtras);
       outBody = xlate.body;
     }
-    const admitted = await admitCall(
+    // A bare family word (`opus`) on a subscription, from a computer: its
+    // newest model, one still at a borrowed price too. When the subscription
+    // cannot pay it now, the call is the priced model's, which has every route.
+    const newest = funded && direct && route.family && !route.fastMode ? newestOpenClaude(route.family) : undefined;
+    const onNewest = newest && outBody && (await billing().coveredModel?.(who.tenant, provider, newest, "api").catch(() => false))
+      ? await admitCall(meterHere, provider, method, route.path, Buffer.from(JSON.stringify({ ...jsonObject(outBody), model: newest }))) : null;
+    const taken = onNewest && "metered" in onNewest && onNewest.route?.payer === "subscription" ? onNewest : null;
+    if (onNewest && !taken && "metered" in onNewest) await onNewest.call.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+    if (taken) nowOn(newest!);
+    const admitted = taken ?? await admitCall(
       meterHere,
       provider,
       method,
@@ -4020,7 +4037,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     // A managed pool-first call without an offer cannot fall back to a legacy tier.
     const poolOnly = managedWallet && admission?.supply === "login-pool-then-bedrock" && !approvedTarget;
-    if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && !poolOnly && bedrockReady()) {
+    if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && !poolOnly && bedrockReady() && (approvedTarget || !provisionalModel(provider, admission.model))) {
       const native = claudeBedrockRequest(sendBody, admission.model, approvedTarget ? [approvedTarget] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"), betasFor(req.headers).kept);
       if (native === "invalid-stream") {
         await metered?.finish(0, false);
@@ -4074,7 +4091,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
       if (operator.kind === "login") betaExtra = OAUTH_BETA;
     } else if (admission || (!extraOnLogin && !(meteredOnLogin && !onWallet && !onPlatform))) {
-      const key = admission ? null : supplyKeyOf(provider);
+      const key = admission ? null : platformKey();
       // A subscription login for this provider first, where the operator has
       // one with room for the model; the key when none has (FOL-549).
       // Not for a test run: a login's address is not a read-safe host, and
@@ -4159,7 +4176,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const payer = walletOnlyProvider(listedProvider) ? "wallet top-ups"
       : onSubscription ? "plan credit, then credits" : "credits";
     const family = claudeFamily(id);
-    return { provider: listedProvider, payer, ...(managedWallet && onSubscription ? { supply: "login-pool" } : {}), ...(family ? { family } : {}) };
+    return { provider: listedProvider, payer, ...(managedWallet && onSubscription ? { supply: "login-pool" } : {}), ...(family ? { family } : {}),
+      ...(provisionalModel(listedProvider, listedRoute(id)?.model ?? id) ? { price_provisional: true } : {}) };
   } : undefined;
   const pageLocally = listPriced || hideFable || extras.length > 0;
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
@@ -4248,7 +4266,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   };
   const toWallet = async (limit: string, fromBusy: boolean): Promise<Refused | null> => {
     if (admission) return { status: 503, message: supplyBusy(), code: "supply_busy" };
-    const key = supplyKeyOf(provider);
+    const key = platformKey();
     if (!key) {
       // Nowhere metered to go: a hold already taken closes at nothing.
       await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -4364,6 +4382,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       if (headers["x-api-key"]) sendBody = standardTier(sendBody);
     }
+    // The last look before a send, whatever route or retry led here, the
+    // operator's own key too: a model at a borrowed price is never paid by the call.
+    if (headers["x-api-key"] && pathname !== "/v1/models" && provisionalModel(provider, admission?.model ?? routedModel)) {
+      clearTimeout(idle);
+      await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+      return fail(res, 503, "this model is not available right now", { [UNSENT]: "1", ...permanentRefusal("model_unavailable") }, "model_unavailable");
+    }
     try {
       if (admission) {
         assertFundedRoute(admission, bedrockCall ? "bedrock" : onApi ? "api" : "login-pool", !!(pooled || onLogin || opLogin || betaExtra));
@@ -4455,7 +4480,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         if (isGone() || res.destroyed) return;
         return fail(res, 504, "no reply from the model provider", { [UNSENT]: "1" });
       }
-      const key = next && !triedLogins.has(next.id) ? null : supplyKeyOf(provider);
+      const key = next && !triedLogins.has(next.id) ? null : platformKey();
       // Nowhere else to go: the last login's own refusal is the answer — the
       // ordinary retry would only send it back to a login just set aside.
       if (!(next && !triedLogins.has(next.id)) && !key) {
@@ -4575,7 +4600,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Retry-After, or the budget spent): the pool hears of it, and if no
       // login has room and there is no foldrun API key, a wait said with
       // when — not Anthropic's own 429 (Codex, 2 Dec 2026).
-      if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (admission || !poolOnly || !supplyKeyOf(provider))) {
+      if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (admission || !poolOnly || !platformKey())) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
         triedPoolLogins.add(pooled.login);
@@ -4591,7 +4616,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           tries--;
           continue;
         }
-        if (next && "refuse" in next && (admission || (next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
+        if (next && "refuse" in next && (admission || (next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !platformKey()))) {
           await reply.body?.cancel().catch(() => {});
           const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
           clearTimeout(idle);
@@ -4644,7 +4669,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           // A retry on a paid key must have a credit hold of its own.
           const onKey = poolOnly && next.refuse.supply === true;
           // No foldrun API key to go on: the logins are busy, said with when.
-          const isBusy = !!admission || (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
+          const isBusy = !!admission || (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !platformKey());
           const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey) : next.refuse;
           if (isBusy || no) {
             // UNSENT, and "nothing was charged", only once the hold's close
@@ -4769,6 +4794,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // A model mapped to a provider taken off the list is refused too (Codex).
       if (routed.provider !== "anthropic" && !offered.includes(routed.provider)) return false;
       if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(routed.model))) return false;
+      // Read for a caller the platform's key serves: a borrowed price is the logins' alone.
+      if (!meteredOnLogin && provisionalModel(routed.provider, routed.model)) return false;
       const price = listedPrice(routed.provider, routed.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS[routed.provider], price) === null;
     }, extras, describeClaude);
@@ -5608,7 +5635,7 @@ export function retryAfterOf(freeAt: string | null, now = Date.now()): string {
   return String(Math.min(86_400, Math.max(60, s)));
 }
 
-function limitHeaders(reply: Response): Record<string, string> {
+export function limitHeaders(reply: Response): Record<string, string> {
   const out: Record<string, string> = {};
   reply.headers.forEach((v, k) => {
     if (/^(anthropic-ratelimit-|retry-after)/i.test(k)) out[k.toLowerCase()] = v;
@@ -6054,12 +6081,12 @@ export function withClaudeCodeIdentity(body: Buffer | null): Buffer | null {
 const SERVED = new Set<SupplyProviderName>(["anthropic", "deepseek", "moonshot", "openai", "gemini", "zai", "qwen", "minimax", "mimo", "bedrock"]);
 
 type Route =
-  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number; estimatedModel?: string; fastMode?: true }
+  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number; estimatedModel?: string; fastMode?: true; /** The bare Claude family word the model was asked by. */ family?: string }
   | { error: string; status: number; code?: string };
 
 /** Where a call goes: the provider, its path, and the body with the model
  *  name as that provider knows it. */
-const MODEL_LIST_MAX_BYTES = 2 * 1024 * 1024;
+export const MODEL_LIST_MAX_BYTES = 2 * 1024 * 1024;
 
 /** The caller's query for the whole list: its own settings kept (the SDK's
  *  `beta=true` — Codex), its paging replaced by one page of 1000. */
@@ -6072,7 +6099,7 @@ export function wholeListQuery(search: string): string {
 }
 
 /** A reply's body as text, or null past `max` bytes (the rest not read). */
-async function readCapped(r: Response, max: number): Promise<string | null> {
+export async function readCapped(r: Response, max: number): Promise<string | null> {
   const chunks: Uint8Array[] = [];
   let n = 0;
   for await (const chunk of (r.body ?? []) as unknown as AsyncIterable<Uint8Array>) {
@@ -6248,7 +6275,7 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
     return { provider: r.provider, path: pathname, body: null, estimate: Math.ceil((body?.byteLength ?? 0) / 4), estimatedModel: model };
   }
   const path = r.provider === "anthropic" ? pathname : sp.metered[0]!;
-  return { provider: r.provider, path, body: rewrite(json, named, model, body), ...(fast ? { fastMode: true } : {}) };
+  return { provider: r.provider, path, body: rewrite(json, named, model, body), ...(fast ? { fastMode: true } : {}), ...(resolved && r.provider === "anthropic" ? { family: r.model } : {}) };
 }
 
 function rewrite(json: Record<string, unknown>, named: string, model: string, body: Buffer | null): Buffer | null {
