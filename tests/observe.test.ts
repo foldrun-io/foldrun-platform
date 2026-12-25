@@ -391,3 +391,21 @@ test("FOL-608: a customer's script and a built-in with the same name are two row
       assert.equal(builtin.calls, 1);
     },
   ));
+
+test("a step a rerun kept, or a kept answer, counts once: in the run that did it", () =>
+  withRuns(
+    [
+      run("first", 3, [step("writer", { costUsd: 0.02, tokens: { input: 4000, output: 784 }, executionId: "e1", executionRun: "first", executionsHere: ["e1"], tries: [{ attempt: 1, execution: "e1", costUsd: 0.02, tokens: { input: 4000, output: 784 }, computeSecs: 3 }] })]),
+      run("again", 2, [step("writer", { costUsd: 0.02, tokens: { input: 4000, output: 784 }, carriedFrom: "first", executionId: "e1", executionRun: "first" }), step("editor")]),
+      run("answered", 1, [step("writer", { costUsd: 0.02, tokens: { input: 4000, output: 784 }, reusedFrom: "first" })]),
+    ],
+    (t, w) => {
+      const o = observeWorkspace(t, w, 30, NOW);
+      const writer = o.agents.find((a) => a.agent === "writer")!;
+      assert.equal(writer.steps, 1);
+      assert.equal(writer.inputTokens + writer.outputTokens, 4784);
+      assert.equal(Math.round(writer.costUsd * 1000), 20);
+      assert.equal(o.agents.find((a) => a.agent === "editor")!.steps, 1);
+      assert.equal(o.runs, 3);
+    },
+  ));

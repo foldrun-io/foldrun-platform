@@ -32,7 +32,7 @@
 //     confident-looking number, and the sample count travels with the stat so
 //     a reader can see what it rests on.
 
-import { listRunSummaries, readRun, runDisplayStatus, runVerdict, type RunRecord, type StepRecord } from "../../foldrun-core/src/store.ts";
+import { listRunSummaries, meteredSteps, readRun, runDisplayStatus, runVerdict, type RunRecord, type StepRecord } from "../../foldrun-core/src/store.ts";
 import { outcomeOf, tally, type Tally } from "../../foldrun-core/src/outcome.ts";
 import { STARTUP_PHASES, startupBreakdown } from "../../foldrun-core/src/startup.ts";
 import { runMeter, runComputeMeter } from "../../foldrun-core/src/store.ts";
@@ -314,7 +314,11 @@ export function observeWorkspace(
     const secs = runSeconds(r);
     if (secs !== null) f._secs.push(secs);
 
-    for (const s of r.steps ?? []) {
+    // As the meters read them: a step this run kept from an earlier one (a
+    // rerun) or a kept answer ran, and was counted, there. Counting it again
+    // made one model call three after two reruns (25 Dec 2026).
+    for (const s of meteredSteps({ id: r.id, steps: r.steps ?? [] })) {
+      if (s.carriedFrom || s.reusedFrom) continue;
       steps += 1;
       const a = agents.get(s.agent) ?? {
         agent: s.agent, steps: 0, failed: 0, retried: 0, skipped: 0,
