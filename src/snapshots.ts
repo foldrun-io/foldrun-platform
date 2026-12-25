@@ -519,6 +519,8 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
     // Last sent, not first sent: each send gives it a full term from then.
     const asked = (r: { sha256: string; expiresAt: string }) =>
       "id" in which ? r.sha256 === which.id : Date.parse(r.expiresAt) - SNAPSHOT_TTL_MS < which.before.getTime();
+    // Asked before the rows are read: a move that ends in between has its rows in them.
+    const moving = t ? await snapshotsStaging(t, tenant) : false;
     const all = t ? (await t.select().from(snapshots).where(eq(snapshots.tenant, tenant))).map(rowOf) : readFileIndex(tenant);
     const matched = all
       .filter((r) => r.workspace === workspace && asked(r))
@@ -526,7 +528,7 @@ export async function deleteSnapshots(tenant: string, workspace: string, which: 
     const out: DeletedSnapshots = { deleted: [], kept: [], more: false };
     if (!matched.length) return out;
     const keep = (r: SnapshotRecord, reason: KeptReason) => void out.kept.push({ snapshotId: r.sha256, reason });
-    if (t && (await snapshotsStaging(t, tenant))) {
+    if (moving) {
       for (const r of matched) keep(r, "moving");
       return out;
     }
