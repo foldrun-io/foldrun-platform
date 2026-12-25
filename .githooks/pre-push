@@ -208,6 +208,13 @@ fi
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 
+# The suites leave their temp folders behind: 200,000 of them, 43 GB, filled
+# the laptop's disk in three days (26 Dec 2026). They get one folder of their
+# own, gone when this hook ends. Short, and in /tmp: a Unix socket path holds
+# about 100 bytes, and some tests bind one inside a temp folder.
+HOOK_TMP=$(mktemp -d /tmp/fh.XXXXXX) || { say "could not make a temp folder in /tmp"; exit 1; }
+export TMPDIR=$HOOK_TMP
+
 HOME_ROOT=$ROOT
 WT=
 cleanup_wt() {
@@ -216,7 +223,15 @@ cleanup_wt() {
   git -C "$HOME_ROOT" worktree prune >/dev/null 2>&1
   WT=
 }
-trap cleanup_wt EXIT INT TERM
+# A test may leave a read-only folder, or one with macOS's "deny delete" mark.
+cleanup_local() {
+  cleanup_wt
+  rm -rf "$HOOK_TMP" 2>/dev/null && return 0
+  [ "$(uname)" = Darwin ] && chmod -RN "$HOOK_TMP" 2>/dev/null
+  chmod -R u+rwX "$HOOK_TMP" 2>/dev/null
+  rm -rf "$HOOK_TMP"
+}
+trap cleanup_local EXIT INT TERM
 
 for t in $(printf '%s\n' "${tips[@]}" | awk '!seen[$0]++'); do
   if [ "${CHECKS_IN_PLACE:-0}" = 1 ]; then
