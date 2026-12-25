@@ -1820,8 +1820,7 @@ async function admit(
   const offer = managed && (!paidRoutes || paidRoutes.includes("bedrock")) ? bedrockOffer(provider, named) : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: `${named.slice(0, 80) || "this model"} can't be paid from credits right now` };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is not available for this model. Use standard speed." } };
-  // The operator's switch to the logins ends where one wallet applies.
-  const poolFirst = !paidRoutes && claudePoolFirst(who.tenant, provider);
+  const poolFirst = paidRoutes ? paidRoutes.includes("pool") : claudePoolFirst(who.tenant, provider);
   // The platform's Anthropic API key as a paid route (models.claude_route,
   // 22 Dec 2026): only where the order names it and the key is here.
   const apiRoute = routing && provider === "anthropic" && ((paidRoutes ?? claudeRouteOrder(who.tenant))?.includes("api") ?? false) && !!supplyKeyOf("anthropic");
@@ -1833,7 +1832,7 @@ async function admit(
   // card takes the list's: a long prompt is never sold as a short one.
   const listed = offer && paidRoutes ? deps.price(provider, offer.model) : null;
   const onList = listed ? soldAt(listed, chargeMargin()) : null;
-  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: notBelow(onList.over, offer.price) }, api: (apiRoute && onList) || null } : null;
+  const cards = offer && paidRoutes ? { bedrock: offer.price.over || !onList?.over ? offer.price : { ...offer.price, over: notBelow(onList.over, offer.price) }, api: ((apiRoute || poolFirst) && onList) || null } : null;
   const priced = offer && cards ? { ...offer, price: cards.api ? dearer(cards.bedrock, cards.api) : cards.bedrock } : offer;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, priced)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
@@ -2059,7 +2058,7 @@ async function admit(
     ...(fast ? { fastMode: true } : {}),
     servedBy(by) {
       route = by;
-      const card = held.covered ? null : by === "api" ? cards?.api : by === "bedrock" ? cards?.bedrock : null;
+      const card = held.covered ? null : by === "api" || by === "login" ? cards?.api : by === "bedrock" ? cards?.bedrock : null;
       if (!card || !offer) return;
       price = card;
       const own = quoteCall(provider, body, undefined, undefined, { ...offer, price: card });
@@ -2115,5 +2114,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(held.covered && terms === "credits" ? { credits: true as const } : {}), ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute, paidRoutes?.filter((r) => r === "api" ? apiRoute : !managed || !!offer)) } : {}) };
+  return { metered: true, body: read.body, call, ...(held.covered && terms === "credits" ? { credits: true as const } : {}), ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst, apiRoute, paidRoutes?.filter((r) => r === "pool" || (r === "api" ? apiRoute : !managed || !!offer))) } : {}) };
 }
