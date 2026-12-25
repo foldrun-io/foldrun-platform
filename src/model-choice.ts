@@ -952,6 +952,23 @@ export function availableCatalogueModels(view: FoldrunModelsView, via: "steps" |
   });
 }
 
+/** A Claude id as Anthropic writes the name: claude-opus-5-6 → Claude Opus 5.6. Null for any other id. */
+export function claudeName(model: string): string | null {
+  const m = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(model);
+  return m ? `Claude ${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ""}` : null;
+}
+/** Newest Claude first, as Anthropic's own list is: an app starts on the first row (Claude Desktop started on
+ *  Haiku 4.5, 25 Dec 2026). Of one version, the everyday model first. Other providers keep their order, after. */
+export function newestFirst(a: { provider: string; model: string }, b: { provider: string; model: string }): number {
+  const rank = (m: { provider: string; model: string }) => {
+    const v = m.provider === "anthropic" ? /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(m.model) : null;
+    const family = v ? ["sonnet", "opus", "haiku"].indexOf(v[1]!) : -1;
+    return v ? [Number(v[2]) * 100 + Number(v[3] ?? 0), family < 0 ? 0 : 3 - family] : [-1, 0];
+  };
+  const [x, y] = [rank(a), rank(b)];
+  return y[0]! - x[0]! || y[1]! - x[1]!;
+}
+
 /** The catalogue's models an account key can call through the API now, as
  *  GET /v1/models lists them after Anthropic's own (owner, 16 Dec 2026:
  *  "ever where we have models it should list them"): managed Claude supply
@@ -961,9 +978,10 @@ export async function apiCatalogueModels(tenant: string) {
   if (edition() !== "hosted") return [];
   const view = await foldrunModelsView(tenant);
   return availableCatalogueModels(view, "api")
+    .sort(newestFirst)
     .filter((m) => m.provider !== "anthropic" || m.walletSupply || !!bedrockOffer(m.provider, m.model) || (managedBedrock() && walletBedrockEnabled() && m.api.covered))
     .map((m) => ({
-      type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
+      type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || (m.provider === "anthropic" && claudeName(m.model)) || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
       provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),
       ...(m.walletSupply || (managedBedrock() && walletBedrockEnabled()) ? {
         available: m.api.available, covered: m.api.covered, topUp: !!m.topUp,
