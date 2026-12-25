@@ -72,6 +72,7 @@ import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publi
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
+import { webFileSaver } from "./gateway-file-save.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
@@ -2549,7 +2550,7 @@ export const loginTools = (meterAs: CallWho): CallWho => {
 /** The runners with each call held and charged (FOL-313, holdToolCall):
  *  the payer is the latest round's; none yet (no round reached the meter)
  *  runs free. A call the meter refuses answers `unavailable`, costs nothing. */
-export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho; provider: SupplyProviderName } | null, hold: typeof holdToolCall = holdToolCall, outputProject?: string): ToolRunners {
+export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho; provider: SupplyProviderName } | null, hold: typeof holdToolCall = holdToolCall, outputProject?: string, saveFile?: import("./gateway-file-save.ts").SaveFile): ToolRunners {
   const priced = async <T extends object>(tool: PricedTool, run: () => Promise<T>, refused: T): Promise<T | WalletRefusal> => {
     const p = payerOf();
     if (!p) return run();
@@ -2582,7 +2583,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     ...(browse ? { browse: (input, ctx) => priced("web_browse", () => browse(input, ctx), { error: "unavailable" as const }) } : {}),
     // file_extract (FOL-569): held and charged inside the extraction (extract.ts extractFile) — the parser's
     // bound held before the work, settled at the pages and minutes it read — on the round's payer, as code_run is.
-    ...(inner.generate ? { generate: (input, ctx) => inner.generate!(input, { ...ctx, payer: payerOf(), outputProject }) } : {}),
+    ...(inner.generate ? { generate: (input, ctx) => inner.generate!(input, { ...ctx, payer: payerOf(), outputProject, ...(saveFile ? { saveFile } : {}) }) } : {}),
     ...(inner.extract ? { extract: (input, ctx) => inner.extract!(input, { ...ctx, payer: payerOf() }) } : {}),
     // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
     // the docs came back (not found, nothing for the topic, Context7 busy or
@@ -3234,7 +3235,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   try {
     outputProject = configureCodeOutputs(req, who, configs);
   } catch (err) { return fileReadFailure(res, who.tenant, err); }
-  const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer, holdToolCall, outputProject);
+  const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer, holdToolCall, outputProject, webFileSaver(presentedKeys(req.headers)));
   // Credits are said to a person, never to a customer's own app or its end
   // customers, a run, or a batch nobody is watching (owner, 22 Dec 2026).
   if (fromPersonsClaudeCode(req.headers["user-agent"]) && !opts.fromLease && !opts.customer && !who.requireCustomer && !opts.batch) {

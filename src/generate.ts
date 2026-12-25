@@ -163,6 +163,8 @@ export async function generateApiFile(
   project: string,
   keyId: string | null,
   signal?: AbortSignal,
+  /** How a process that may not write the store keeps the file (gateway-file-save.ts). */
+  saveFile?: import("./gateway-file-save.ts").SaveFile,
 ) {
   const { tenant } = payer.who;
   await assertProjectMoveAccess(tenant, project, true);
@@ -170,6 +172,8 @@ export async function generateApiFile(
     input,
     payer,
     async (bytes, name, usd) => {
+      signal?.throwIfAborted();
+      if (saveFile) return { name, usd, file_id: await saveFile(project, name, bytes, signal) };
       const id = newFileId();
       await assertProjectMoveAccess(tenant, project, true);
       signal?.throwIfAborted();

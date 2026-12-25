@@ -3921,3 +3921,15 @@ test("file_generate returns Files API output to the caller only", async () => {
   assert.doesNotMatch(JSON.stringify(sent),/file_example|file_generate_tool_result/);
   assert.equal(r.ran.generate,1);
 });
+
+test("file_generate: what was wrong with the input reaches the model; a payment's own words do not", async () => {
+  const told = async (failure: { error: string; message: string }) => {
+    const body = {model:"m",max_tokens:100,tools:[{type:"file_generate_20261222",name:"file_generate"}],messages:[{role:"user",content:"Make a PDF"}]};
+    const sent: Json[] = [];
+    const answers = [reply([{type:"tool_use",id:"toolu_gen",name:"file_generate",input:{format:"pdf",markdown:"ok"}}],"tool_use"), reply([{type:"text",text:"No"}],"end_turn")];
+    await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(structuredClone(b)), answers.shift()!), { ...fakeRunners(), generate: async () => failure as never });
+    return JSON.stringify(sent[1]);
+  };
+  assert.match(await told({ error: "invalid_tool_input", message: "The request names no project" }), /invalid_tool_input — The request names no project/);
+  assert.doesNotMatch(await told({ error: "unavailable", message: "held $12.40" }), /12\.40/);
+});
