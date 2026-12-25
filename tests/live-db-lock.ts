@@ -28,7 +28,7 @@ import path from "node:path";
 const STALE_MS = 15 * 60_000;
 
 /** A test that takes the lock itself (holdLiveDb) waits for the files ahead
- *  of it inside its own time: give it this, not --test-timeout's 180 s, or it
+ *  of it inside its own time: give it this, not --test-timeout's limit, or it
  *  times out waiting — or just after taking the lock, and leaves holding it. */
 export const LIVE_DB_WAIT_MS = STALE_MS + 5 * 60_000;
 
@@ -139,10 +139,13 @@ export function takeTurnsOnLiveDb(url: string | undefined): void {
   if (!url) return;
   let release = () => {};
   // No hook timeout on the wait: the files queued ahead of this one may take
-  // longer than --test-timeout (180 s) between them — with foldrun-admin laid
+  // longer than --test-timeout (180 s then) between them — with foldrun-admin laid
   // over, there are enough live-DB files that later ones timed out in this
   // hook, some right after taking the lock, and left holding it (22 Dec 2026).
-  // The wait is bounded by STALE_MS instead.
+  // The wait is bounded by STALE_MS instead. --test-timeout holds for a whole
+  // file too, this wait included, so `npm test` gives 15 min: at 180 s a slow
+  // machine lost admission-load (2-3 min) and two files waiting behind it,
+  // with every test in them passing (dev build, 25 Dec 2026).
   before(async () => {
     release = await holdLiveDb(url);
   }, { timeout: Infinity });
