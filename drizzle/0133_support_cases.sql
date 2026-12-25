@@ -11,6 +11,7 @@ CREATE TABLE "support_cases" (
 	"status" text DEFAULT 'open' NOT NULL,
 	"last_from" text DEFAULT 'customer' NOT NULL,
 	"assignee" text,
+	"waiting_since" timestamp with time zone DEFAULT now() NOT NULL,
 	"answer_due_at" timestamp with time zone,
 	"answered_at" timestamp with time zone,
 	"solved" boolean,

@@ -10553,6 +10553,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "waiting_since": {
+          "name": "waiting_since",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
         "answer_due_at": {
           "name": "answer_due_at",
           "type": "timestamp with time zone",

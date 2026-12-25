@@ -2817,6 +2817,8 @@ export const supportCases = pgTable(
     status: text("status").notNull().default("open"),
     lastFrom: text("last_from").notNull().default("customer"),
     assignee: text("assignee"),
+    /** Since when it waits on support for an answer: what the promise is counted from. */
+    waitingSince: timestamp("waiting_since", { withTimezone: true }).notNull().default(now()),
     answerDueAt: timestamp("answer_due_at", { withTimezone: true }),
     answeredAt: timestamp("answered_at", { withTimezone: true }),
     solved: boolean("solved"),

@@ -58,8 +58,17 @@ test("what a case may be: subject, category, severity, body", () => {
 
 test("what a file may be: three, 2 MB each, by type; its name carries no path", () => {
   const f = (over: object = {}) => ({ name: "log.txt", type: "text/plain", data: b64("hi"), ...over });
-  assert.deepEqual(c.caseFiles([f({ name: "../../etc/pass\"wd" })]).map((x) => [x.name, x.data.toString()]), [[".._.._etc_pass_wd", "hi"]]);
+  assert.deepEqual(c.caseFiles([f({ name: "../../etc/pass\"wd" })]).map((x) => [x.name, x.data.toString()]), [[".._.._etc_pass_wd.txt", "hi"]]);
   assert.equal(c.caseFiles([f({ name: "" })])[0]!.name, "file.txt");
+  const named = (name: string, over: object = {}) => c.caseFiles([f({ name, ...over })])[0]!.name;
+  assert.equal(named("a\u009b31m\u202egpj.exe"), "a31mgpj.exe.txt", "no hidden mark, and the type's own ending");
+  assert.equal(named("گزارش\u200cروز.LOG"), "گزارش\u200cروز.LOG", "a Persian name stays whole");
+  assert.equal(named("notes.md"), "notes.md");
+  assert.equal([...named(`${"x".repeat(300)}.txt`)].length, c.CASE_LIMITS.fileName);
+  const png = Buffer.from("\x89PNG\r\n\x1a\n and more", "latin1").toString("base64");
+  assert.equal(named("shot.png", { type: "image/png", data: png }), "shot.png");
+  assert.equal(named("shot.html", { type: "image/png", data: png }), "shot.html.png");
+  for (const type of ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]) refused(() => c.caseFiles([f({ type })]), /is not /);
   refused(() => c.caseFiles([f(), f(), f(), f()]), /at most 3/);
   refused(() => c.caseFiles([f({ type: "text/html" })]), /images, PDF or text only/);
   refused(() => c.caseFiles([f({ type: "constructor" })]), /images, PDF or text only/);
@@ -136,6 +145,30 @@ test("only an answer meets the promise; a new wait is promised anew; solved is f
   const replied = await c.operatorReply(OP, k.id, { body: "One more thing", internal: false, files: [], status: "pending" });
   assert.deepEqual([replied.status, replied.solved, replied.closedAt], ["pending", null, null]);
   near((await c.addMessage(ben, k.id, { body: "Still", files: [] })).answerDueAt, 48);
+});
+
+test("a severity changed in a later wait is promised from when that wait began", opts, async () => {
+  const k = await c.openCase(ben, input());
+  await ormRequired().execute(sql`UPDATE support_cases SET created_at = now() - interval '10 days', waiting_since = now() - interval '10 days' WHERE id = ${k.id}`);
+  near((await c.updateCase(k.id, { severity: "high" })).answerDueAt, 12 - 240);
+  await c.operatorReply(OP, k.id, { body: "Done", internal: false, files: [] });
+  await c.addMessage(ben, k.id, { body: "Again", files: [] });
+  near((await c.updateCase(k.id, { severity: "normal" })).answerDueAt, 48);
+  await c.operatorReply(OP, k.id, { body: "Done", internal: false, files: [] });
+  await c.updateCase(k.id, { status: "open" });
+  near((await c.updateCase(k.id, { severity: "high" })).answerDueAt, 12);
+});
+
+test("an organization's files in a day are bounded, whoever sends them; a message without one still goes", opts, async () => {
+  const k = await c.openCase(ben, input({ files: [{ name: "a.txt", type: "text/plain", data: b64("a") }] }));
+  const size = (n: number) => ormRequired().execute(sql`UPDATE support_files SET size = ${n} WHERE message_id IN (SELECT id FROM support_messages WHERE case_id = ${k.id})`);
+  await size(c.CASE_LIMITS.fileBytesPerDay);
+  const files = c.caseFiles([{ name: "b.txt", type: "text/plain", data: b64("b") }]), full = (e: unknown) => e instanceof c.CaseError && e.status === 429;
+  await assert.rejects(c.addMessage(ben, k.id, { body: "x", files }), full);
+  await assert.rejects(c.openCase(cat, input({ files: [{ name: "b.txt", type: "text/plain", data: b64("b") }] })), full);
+  await c.addMessage(ben, k.id, { body: "x", files: [] });
+  await size(1);
+  await c.addMessage(ben, k.id, { body: "x", files });
 });
 
 test("severity and whose it is; no hours, no promise", opts, async () => {

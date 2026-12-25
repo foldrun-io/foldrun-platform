@@ -26,11 +26,38 @@ export type CaseSeverity = (typeof CASE_SEVERITIES)[number];
 export const CASE_STATUSES = ["open", "pending", "closed"] as const;
 export type CaseStatus = (typeof CASE_STATUSES)[number];
 
-export const CASE_LIMITS = { subject: 200, body: 20_000, files: 3, fileBytes: 2 * 1024 * 1024, fileName: 120, list: 100, perDay: 20 };
+export const CASE_LIMITS = { subject: 200, body: 20_000, files: 3, fileBytes: 2 * 1024 * 1024, fileName: 120, list: 100, perDay: 20, fileBytesPerDay: 100 * 1024 * 1024 };
 export const CASE_FILE_TYPES: Record<string, string> = {
   "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "application/pdf": "pdf",
   "text/plain": "txt", "text/csv": "csv", "application/json": "json",
 };
+
+/** The endings a type may carry; any other is given the type's own, so that what is opened is what it says it is. */
+const ENDINGS: Record<string, readonly string[]> = {
+  "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/gif": ["gif"], "image/webp": ["webp"], "application/pdf": ["pdf"],
+  "text/plain": ["txt", "log", "md", "text", "yaml", "yml"], "text/csv": ["csv"], "application/json": ["json"],
+};
+/** What a picture or a PDF begins with; text has no such mark. */
+const isWhatItSays = (type: string, d: Buffer): boolean => {
+  const head = d.subarray(0, 12).toString("latin1");
+  switch (type) {
+    case "image/png": return head.startsWith("\x89PNG\r\n\x1a\n");
+    case "image/jpeg": return head.startsWith("\xff\xd8\xff");
+    case "image/gif": return head.startsWith("GIF8");
+    case "image/webp": return head.startsWith("RIFF") && head.slice(8) === "WEBP";
+    case "application/pdf": return d.subarray(0, 1024).includes("%PDF-");
+    default: return true;
+  }
+};
+/** Controls (C0, C1) and the marks that turn a line's direction: a name must read as it is. */
+// eslint-disable-next-line no-control-regex
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+function fileName(asked: string, type: string): string {
+  const clean = asked.replace(HIDDEN, "").replace(/[\\/"]/g, "_").trim();
+  const ending = /\.([^.]+)$/.exec(clean)?.[1]?.toLowerCase() ?? "", known = ENDINGS[type]!.includes(ending);
+  const stem = known ? clean.slice(0, -ending.length - 1) : clean, tail = known ? clean.slice(-ending.length - 1) : `.${CASE_FILE_TYPES[type]}`;
+  return `${[...stem].slice(0, CASE_LIMITS.fileName - tail.length).join("") || "file"}${tail}`;
+}
 
 export class CaseError extends Error {
   readonly status: number;
@@ -44,7 +71,7 @@ const none = () => new CaseError("no such support case", 404);
 
 export const casesEnabled = (): boolean => databaseEnabled();
 
-/** Who asks, as the door read them. `all`: an owner or admin of the whole organization. */
+/** Who asks, as the door read them. `all`: a person who is an owner or admin of the whole organization, never a key made by hand. */
 export interface CaseViewer { tenant: string; actor: string; userId: string | null; person: string | null; all: boolean }
 export interface CaseFileIn { name: string; type: string; data: Buffer }
 export interface CaseFile { id: string; name: string; type: string; size: number }
@@ -88,13 +115,13 @@ export function caseFiles(v: unknown): CaseFileIn[] {
     const type = String(f?.type ?? "");
     if (!Object.hasOwn(CASE_FILE_TYPES, type)) throw bad(`files: images, PDF or text only (${Object.keys(CASE_FILE_TYPES).join(", ")})`);
     const asked = typeof f.name === "string" ? wellFormed(f.name).trim() : "";
-    // eslint-disable-next-line no-control-regex
-    const name = [...asked.replace(/[\\/\u0000-\u001f\u007f"]/g, "_")].slice(0, CASE_LIMITS.fileName).join("") || `file.${CASE_FILE_TYPES[type]}`;
+    const name = fileName(asked, type);
     const raw = typeof f.data === "string" ? f.data : "";
     if (!raw || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw bad(`files: ${name}: data must be base64`);
     const data = Buffer.from(raw, "base64");
     if (!data.length) throw bad(`files: ${name} is empty`);
     if (data.length > CASE_LIMITS.fileBytes) throw bad(`files: ${name} is over ${CASE_LIMITS.fileBytes / 1024 / 1024} MB`);
+    if (!isWhatItSays(type, data)) throw bad(`files: ${name} is not ${type}`);
     return { name, type, data };
   });
 }
@@ -126,7 +153,7 @@ export function solvedInput(raw: unknown): boolean | null {
   return v;
 }
 
-/** When a case of this severity opened now is promised its first answer; null: the operator set no hours. */
+/** When a case of this severity, waiting since `now`, is promised its first answer; null: the operator set no hours. */
 export function answerDue(severity: CaseSeverity, now = new Date()): Date | null {
   const hours = Number(setting(`support.answer_hours_${severity}`)) || 0;
   return hours ? new Date(now.getTime() + hours * 3_600_000) : null;
@@ -137,7 +164,7 @@ export function answerDue(severity: CaseSeverity, now = new Date()): Date | null
 type Row = {
   id: string; number: string | number; tenant: string; user_id: string | null; person: string | null; actor: string;
   subject: string; category: string; severity: string; status: string; last_from: string; assignee: string | null;
-  answer_due_at: Date | string | null; answered_at: Date | string | null; solved: boolean | null;
+  waiting_since: Date | string; answer_due_at: Date | string | null; answered_at: Date | string | null; solved: boolean | null;
   created_at: Date | string; updated_at: Date | string; closed_at: Date | string | null;
 };
 type MessageRow = { id: string; from_kind: string; author: string | null; internal: boolean; body: string; created_at: Date | string; files: CaseFile[] | null };
@@ -181,12 +208,24 @@ async function held(q: Db, where: SQL): Promise<Row> {
 
 // ------------------------------------------------------------- customers
 
+/** What an organization's own people send in a day stays bounded, whoever of them sends it: counted under a lock on it. */
+async function roomFor(q: Db, tenant: string, files: CaseFileIn[]): Promise<void> {
+  if (!files.length) return;
+  await q.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`support-cases:${tenant}`}))`);
+  const [{ n }] = (await q.execute(sql`
+    SELECT coalesce(sum(f.size), 0)::float8 AS n FROM support_files f JOIN support_messages m ON m.id = f.message_id JOIN support_cases c ON c.id = m.case_id
+    WHERE c.tenant = ${tenant} AND m.from_kind = 'customer' AND m.created_at > now() - interval '1 day'`)).rows as { n: number }[];
+  if (n + files.reduce((a, f) => a + f.data.length, 0) > CASE_LIMITS.fileBytesPerDay)
+    throw new CaseError(`an organization sends at most ${CASE_LIMITS.fileBytesPerDay / 1024 / 1024} MB of files a day with its support cases; send the message without them`, 429);
+}
+
 export async function openCase(who: CaseViewer, input: NewCase): Promise<SupportCase> {
   return tx(async (q) => {
     // Counted under a lock on the organization: two requests at once never pass the day's limit together.
     await q.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`support-cases:${who.tenant}`}))`);
     const [{ n }] = (await q.execute(sql`SELECT count(*)::int AS n FROM support_cases WHERE tenant = ${who.tenant} AND created_at > now() - interval '1 day'`)).rows as { n: number }[];
     if (n >= CASE_LIMITS.perDay) throw new CaseError(`an organization opens at most ${CASE_LIMITS.perDay} support cases a day; add to one that is open`, 429);
+    await roomFor(q, who.tenant, input.files);
     const row = (await q.execute(sql`
       INSERT INTO support_cases (id, tenant, user_id, person, actor, subject, category, severity, answer_due_at)
       VALUES (${newId("sc")}, ${who.tenant}, ${who.userId}, ${who.person}, ${who.actor}, ${input.subject}, ${input.category}, ${input.severity}, ${answerDue(input.severity)})
@@ -217,12 +256,13 @@ export async function readCase(who: CaseViewer, id: string): Promise<{ case: Sup
 const waits = (r: Row) => {
   const again = r.status === "closed" || r.answered_at !== null;
   return sql`status = 'open', closed_at = NULL, solved = NULL, updated_at = clock_timestamp()
-    ${again ? sql`, answered_at = NULL, answer_due_at = ${answerDue(r.severity as CaseSeverity)}` : sql``}`;
+    ${again ? sql`, answered_at = NULL, waiting_since = now(), answer_due_at = ${answerDue(r.severity as CaseSeverity)}` : sql``}`;
 };
 
 /** A customer's message: the case is open again, whatever it was. */
 export async function addMessage(who: CaseViewer, id: string, m: { body: string; files: CaseFileIn[] }): Promise<SupportCase> {
   return tx(async (q) => {
+    await roomFor(q, who.tenant, m.files);
     const r = await held(q, sql`id = ${id} AND ${mayRead(who)}`);
     await addRow(q, id, { from: "customer", author: who.person, internal: false, ...m });
     return forCustomer((await q.execute(sql`UPDATE support_cases SET ${waits(r)}, last_from = 'customer' WHERE id = ${id} RETURNING *`)).rows[0] as Row);
@@ -309,7 +349,8 @@ export async function operatorReply(by: string, id: string, m: { body: string; f
   });
 }
 
-/** Status, severity, whose case it is. A new severity moves the promise only while it is still to be kept. */
+/** Status, severity, whose case it is. A new severity moves the promise only while it is still to be kept, counted from when
+ *  this wait began. */
 export async function updateCase(id: string, set: { status?: CaseStatus; severity?: CaseSeverity; assignee?: string | null }): Promise<OperatorCase> {
   return tx(async (q) => {
     const r = await held(q, sql`id = ${id}`);
@@ -317,13 +358,13 @@ export async function updateCase(id: string, set: { status?: CaseStatus; severit
     if (set.assignee !== undefined) to.push(sql`assignee = ${set.assignee}`);
     if (set.severity && set.severity !== r.severity) {
       to.push(sql`severity = ${set.severity}`);
-      if (!r.answered_at) to.push(sql`answer_due_at = ${answerDue(set.severity, new Date(r.created_at))}`);
+      if (!r.answered_at) to.push(sql`answer_due_at = ${answerDue(set.severity, new Date(r.waiting_since))}`);
     }
     if (set.status && set.status !== r.status) {
       to.push(sql`status = ${set.status}`);
       to.push(set.status === "closed" ? sql`closed_at = now()` : sql`closed_at = NULL, solved = NULL`);
       // Waiting on support again after an answer: a new time. Never answered: only an answer meets the promise.
-      if (set.status === "open" && r.answered_at) to.push(sql`answered_at = NULL, answer_due_at = ${answerDue(set.severity ?? (r.severity as CaseSeverity))}`);
+      if (set.status === "open" && r.answered_at) to.push(sql`answered_at = NULL, waiting_since = now(), answer_due_at = ${answerDue(set.severity ?? (r.severity as CaseSeverity))}`);
     }
     return forOperator((await q.execute(sql`UPDATE support_cases SET ${sql.join(to, sql`, `)} WHERE id = ${id} RETURNING *`)).rows[0] as Row);
   });
