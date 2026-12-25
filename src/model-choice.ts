@@ -801,7 +801,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // the door decides the call.
   const claudeTerms = hosted && billing().enabled() ? await (billing().claudeTerms?.(tenant) ?? Promise.resolve("old" as const)).catch(() => "old" as const) : "old";
   const paidRoutes = claudeTerms === "old" ? null : paidClaudeRoutes(tenant);
-  const poolFirst = hosted && !paidRoutes && claudePoolFirst(tenant, "anthropic");
+  const poolFirst = hosted && (paidRoutes ? paidRoutes.includes("pool") : claudePoolFirst(tenant, "anthropic"));
   const apiReady = new Set(hosted ? offeredProviders().filter((p) => (managed || (poolFirst && p === "anthropic") ? supplyCredentialSet(p) : nonPoolCredentialSet(p))) : []);
   const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
   const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";

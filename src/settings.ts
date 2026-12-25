@@ -231,11 +231,14 @@ export function claudeRouteOrder(tenant: string): ClaudeRoute[] | null {
   return typeof got === "string" ? null : got;
 }
 
-/** The order for Claude paid by top-up on one wallet: the operator's, without
- *  the logins. Nothing named: Bedrock where it is on, else the API key. */
-export function paidClaudeRoutes(tenant: string): ("api" | "bedrock")[] {
-  const named = (claudeRouteOrder(tenant) ?? []).filter((r): r is "api" | "bedrock" => r === "api" || (r === "bedrock" && walletBedrockEnabled()));
-  return named.length ? named : [walletBedrockEnabled() ? "bedrock" : "api"];
+/** The order for Claude paid by top-up on one wallet: the operator's. The
+ *  logins only for an organization the operator switched to them (owner,
+ *  25 Dec 2026), at the real price like every other route. Nothing named: the
+ *  logins where switched on, then Bedrock where it is on, else the API key. */
+export function paidClaudeRoutes(tenant: string): ClaudeRoute[] {
+  const logins = anthropicViaGateway(tenant);
+  const named = (claudeRouteOrder(tenant) ?? []).filter((r) => r === "api" || (r === "pool" ? logins : walletBedrockEnabled()));
+  return named.length ? named : [...(logins ? ["pool" as const] : []), walletBedrockEnabled() ? "bedrock" : "api"];
 }
 
 /** Every key the open platform reads. The hosted build adds its own with

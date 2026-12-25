@@ -3924,7 +3924,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const native = claudeBedrockRequest(sendBody, admission.model, again.target ? [again.target] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"), betasFor(req.headers).kept);
       if (native !== "invalid-stream") walletClaude = native;
     }
-    openRoutes(admission, paidOrder(admission) ?? [], !!again.target);
+    // The logins have just refused this call: only the routes past them.
+    openRoutes(admission, (paidOrder(admission) ?? []).filter((r) => r !== "pool"), !!again.target);
     pooled = null;
     if (!("took" in (await takeClaudeRoute()))) {
       await metered.finish(0, false);
@@ -4377,8 +4378,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const code = threw ? ((threw as { cause?: { code?: string } })?.cause?.code ?? "") : "";
     // Once the response is
     // handed to the stream reader, even an in-stream error cannot replay it.
+    // One wallet with no route past the logins: an overloaded answer has the
+    // ordinary retries below, as a subscriber's does.
+    const oneWallet = admission?.payer === "wallet" && admission.routes !== undefined;
     if (admission?.supply === "login-pool-then-bedrock" && pooled && reply &&
-        (reply.status === 529 || (reply.status === 429 && usedUpReply(reply)))) {
+        ((reply.status === 529 && !(oneWallet && !claudeRoutes.length)) || (reply.status === 429 && usedUpReply(reply)))) {
       if (res.headersSent || res.writableEnded || isGone() || res.destroyed || abort.signal.aborted) {
         upstream = reply;
         break;
@@ -4387,12 +4391,21 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: true },
         new Date()).catch(e => opsError("gateway.login_record_failed", e));
       await reply.body?.cancel().catch(() => {});
+      // One login used up is not the pool used up: each is tried once.
+      triedPoolLogins.add(pooled.login);
+      const next = oneWallet && reply.status === 429 ? await rotateLogin(pooled, { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }) : null;
+      if (next && !("refuse" in next) && next.token && !triedPoolLogins.has(next.login) && !isGone() && !res.destroyed && !abort.signal.aborted) {
+        pooled = { ...pooled, login: next.login };
+        headers.authorization = `Bearer ${next.token}`;
+        tries--;
+        continue;
+      }
       // Bedrock, or with a route order the next route in it (the API key):
       // a busy pool never ends the call while a route is left (review, 22 Dec 2026).
       if (!(await fallBack(reply.status))) {
         clearTimeout(idle);
         await metered?.finish(0, false);
-        return fail(res, 503, supplyBusy(), { [UNSENT]: "1" }, "supply_busy");
+        return fail(res, 503, supplyBusy(), { ...(next && "refuse" in next ? { "retry-after": retryAfterOf(busyAt(next.refuse.freeAt)) } : {}), [UNSENT]: "1" }, "supply_busy");
       }
       tries--;
       continue;
