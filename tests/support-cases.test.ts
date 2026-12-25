@@ -67,6 +67,7 @@ test("what a file may be: three, 2 MB each, by type; its name carries no path", 
   assert.equal([...named(`${"x".repeat(300)}.txt`)].length, c.CASE_LIMITS.fileName);
   const png = Buffer.from("\x89PNG\r\n\x1a\n and more", "latin1").toString("base64");
   assert.equal(named("shot.png", { type: "image/png", data: png }), "shot.png");
+  assert.deepEqual(c.caseFiles([f({ name: "photo.jpg", type: "image/jpeg", data: png })]).map((x) => [x.name, x.type]), [["photo.jpg.png", "image/png"]], "a picture is whichever picture it is");
   assert.equal(named("shot.html", { type: "image/png", data: png }), "shot.html.png");
   for (const type of ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]) refused(() => c.caseFiles([f({ type })]), /is not /);
   refused(() => c.caseFiles([f(), f(), f(), f()]), /at most 3/);

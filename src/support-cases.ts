@@ -37,18 +37,17 @@ const ENDINGS: Record<string, readonly string[]> = {
   "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/gif": ["gif"], "image/webp": ["webp"], "application/pdf": ["pdf"],
   "text/plain": ["txt", "log", "md", "text", "yaml", "yml"], "text/csv": ["csv"], "application/json": ["json"],
 };
-/** What a picture or a PDF begins with; text has no such mark. */
-const isWhatItSays = (type: string, d: Buffer): boolean => {
+/** What it is by how it begins, or null when it is not what it says; text has no such mark. A picture is taken as
+ *  whichever picture it is: many a WebP is called photo.jpg. */
+function typeOf(type: string, d: Buffer): string | null {
   const head = d.subarray(0, 12).toString("latin1");
-  switch (type) {
-    case "image/png": return head.startsWith("\x89PNG\r\n\x1a\n");
-    case "image/jpeg": return head.startsWith("\xff\xd8\xff");
-    case "image/gif": return head.startsWith("GIF8");
-    case "image/webp": return head.startsWith("RIFF") && head.slice(8) === "WEBP";
-    case "application/pdf": return d.subarray(0, 1024).includes("%PDF-");
-    default: return true;
-  }
-};
+  if (type === "application/pdf") return d.subarray(0, 1024).includes("%PDF-") ? type : null;
+  if (!type.startsWith("image/")) return type;
+  if (head.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (head.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (head.startsWith("GIF8")) return "image/gif";
+  return head.startsWith("RIFF") && head.slice(8) === "WEBP" ? "image/webp" : null;
+}
 /** Controls (C0, C1) and the marks that turn a line's direction: a name must read as it is. */
 // eslint-disable-next-line no-control-regex
 const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
@@ -112,17 +111,18 @@ export function caseFiles(v: unknown): CaseFileIn[] {
   if (v === undefined || v === null) return [];
   if (!Array.isArray(v) || v.length > CASE_LIMITS.files) throw bad(`files: at most ${CASE_LIMITS.files}`);
   return (v as Record<string, unknown>[]).map((f) => {
-    const type = String(f?.type ?? "");
-    if (!Object.hasOwn(CASE_FILE_TYPES, type)) throw bad(`files: images, PDF or text only (${Object.keys(CASE_FILE_TYPES).join(", ")})`);
+    const said = String(f?.type ?? "");
+    if (!Object.hasOwn(CASE_FILE_TYPES, said)) throw bad(`files: images, PDF or text only (${Object.keys(CASE_FILE_TYPES).join(", ")})`);
     const asked = typeof f.name === "string" ? wellFormed(f.name).trim() : "";
-    const name = fileName(asked, type);
+    const name = fileName(asked, said);
     const raw = typeof f.data === "string" ? f.data : "";
     if (!raw || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw bad(`files: ${name}: data must be base64`);
     const data = Buffer.from(raw, "base64");
     if (!data.length) throw bad(`files: ${name} is empty`);
     if (data.length > CASE_LIMITS.fileBytes) throw bad(`files: ${name} is over ${CASE_LIMITS.fileBytes / 1024 / 1024} MB`);
-    if (!isWhatItSays(type, data)) throw bad(`files: ${name} is not ${type}`);
-    return { name, type, data };
+    const type = typeOf(said, data);
+    if (!type) throw bad(`files: ${name} is not ${said}`);
+    return { name: fileName(asked, type), type, data };
   });
 }
 
