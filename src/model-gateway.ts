@@ -817,6 +817,11 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): Bod
   for (const k of Object.keys(json)) {
     if (k === "speed" && p.name === "anthropic" && (json.speed === "fast" || json.speed === "standard")) continue;
     if (k === "inference_geo" && p.name === "anthropic" && json.inference_geo === "global") continue;
+    // Claude Code's auto mode asks Claude itself to check each action
+    // (`safeguards`, with its beta); the verdict is in the same answer and is
+    // not billed apart. Claude alone does it: another provider that speaks
+    // this format would answer as if it had checked.
+    if (k === "safeguards" && p.name === "anthropic") continue;
     if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
   }
   // Only the standard tier is the price list's.

@@ -128,6 +128,7 @@ type Seen = { method: string; path: string; headers: http.IncomingHttpHeaders; b
 const flakyCalls = new Map<string, number>();
 /** claude-opus-413's body: a long refusal, sent in two parts. */
 const HUGE_REFUSAL = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: SECRET-PROMPT-WORDS " + "x".repeat(20_000) } });
+const VERDICT = [{ type: "dangerous_tool_use", tool_use_id: "toolu_client", result: "allowed" }];
 function fakeAnthropic() {
   flakyCalls.clear();
   const seen: Seen[] = [];
@@ -158,6 +159,23 @@ function fakeAnthropic() {
         res.writeHead(400, { "content-type": "application/json" });
         res.write(HUGE_REFUSAL.slice(0, 9000));
         return void res.end(HUGE_REFUSAL.slice(9000));
+      }
+      // Auto mode: Claude's verdict on the actions of its own reply, in the last message_delta.
+      if (req.url === "/v1/messages" && JSON.parse(body).safeguards) {
+        if (/RETIRED/.test(body)) {
+          res.writeHead(400, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This check has ended", details: { error_code: "auto_mode_gateway_check_retired" } } }));
+        }
+        const ev = (d: { type: string }) => `event: ${d.type}\ndata: ${JSON.stringify(d)}\n\n`;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        return void res.end([
+          { type: "message_start", message: { id: "msg_a", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_client", name: "Bash", input: {} } },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"command":"ls"}' } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, safeguard_results: VERDICT, usage: { output_tokens: 5 } },
+          { type: "message_stop" },
+        ].map(ev).join(""));
       }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "drop-x") return void req.socket.destroy(); // gone before any reply (FOL-589)
       if (req.url === "/v1/messages" && (named === "eof-x" || named === "err-x")) {
@@ -4260,7 +4278,7 @@ test("one real call through the door shows up in /metrics counts, with no conten
   });
 });
 
-test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a server tool), its beta stays dropped, the call goes through; auto mode's safeguards is refused with its cause in the log (FOL-603)", async () => {
+test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a server tool), its beta stays dropped, the call goes through; auto mode's safeguards is refused for a model that is not Claude (FOL-603)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
   const send = (url: string, beta: string, extra: object) =>
@@ -4278,13 +4296,6 @@ test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a
       assert.doesNotMatch(up.seen.at(-1)!.body, /advisor_20260301|advisor-tool/);
       assert.match(up.seen.at(-1)!.body, /"name":"advisor"/, "offered to the model as a plain tool foldrun answers");
       assert.match(up.seen.at(-1)!.body, /"Bash"/, "the coding tools went on");
-      const sent = up.seen.length;
-      // Amir's Opus calls, 29-30 Nov: auto mode's classifier request. Still
-      // refused (never dropped silently), now with a code and the field.
-      const auto = await send(url, "claude-code-20250219,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31", { safeguards: [{ type: "dangerous_tool_use" }] });
-      assert.equal(auto.status, 400);
-      assert.equal(JSON.parse(await auto.text()).error.code, "unpriced_field");
-      assert.equal(up.seen.length, sent, "nothing sent");
     });
   });
   // On a route that translates (another provider's model), the same field is
@@ -4292,7 +4303,7 @@ test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a
   await withDoor({}, table, async ({ url, up }) => {
     const r = await fetch(`${url}/v1/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": "claude-code-20250219,advisor-tool-2026-03-01,afk-mode-2026-01-31" },
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": "claude-code-20250219,advisor-tool-2026-03-01,dangerous-tool-use-2026-09-03" },
       body: JSON.stringify({ model: "openai/gpt-x", max_tokens: 400, messages: [{ role: "user", content: "hi" }], safeguards: [{ type: "dangerous_tool_use" }], tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] }),
     });
     assert.equal(r.status, 400, await r.clone().text());
@@ -4300,9 +4311,40 @@ test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a
     assert.equal(up.seen.length, 0);
   });
   assert.doesNotMatch(lines.filter((l) => /gateway\.tool_dropped/.test(l)).join("\n"), /kind=advisor/, "foldrun runs it: not dropped");
-  const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
-  assert.match(refused, /reason=unpriced_field/);
-  assert.match(refused, /kind=safeguards/);
+});
+
+test("auto mode: safeguards and its beta reach Claude as sent, the verdict and the tool ids come back, streamed or whole, with our tools or without", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  const asked = [{ type: "dangerous_tool_use", policy: { nested: ["as", "sent"] } }];
+  await withDoor({}, table, async ({ url, up }) => {
+    const send = (beta: string, extra: object) =>
+      fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.358 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": beta },
+        body: JSON.stringify({ model: "claude-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }], tools: [{ name: "Bash", input_schema: { type: "object" } }], safeguards: asked, ...extra }),
+      });
+    const ours = { tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] };
+    // The version after today's passes too: held back, every auto mode would stop.
+    for (const beta of ["dangerous-tool-use-2026-09-03", "dangerous-tool-use-2027-01-15"]) for (const extra of [{}, ours]) {
+      const streamed = await send(`claude-code-20250219,advisor-tool-2026-03-01,${beta}`, extra);
+      const text = await streamed.text();
+      assert.equal(streamed.status, 200, text);
+      const went = up.seen.at(-1)!;
+      assert.deepEqual(JSON.parse(went.body).safeguards, asked);
+      assert.ok(String(went.headers["anthropic-beta"]).split(",").includes(beta), String(went.headers["anthropic-beta"]));
+      const last = text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6))).find((d) => d.type === "message_delta");
+      assert.deepEqual(last.safeguard_results, VERDICT);
+      assert.match(text, /"id":"toolu_client"/);
+      const whole = await (await send(`claude-code-20250219,advisor-tool-2026-03-01,${beta}`, { ...extra, stream: false })).json();
+      assert.deepEqual(whole.safeguard_results, VERDICT);
+      assert.equal(whole.content[0].id, "toolu_client");
+    }
+    // Claude Code acts on this name, so the error is not put in our words.
+    const ended = await send("claude-code-20250219,dangerous-tool-use-2026-09-03", { messages: [{ role: "user", content: "RETIRED" }] });
+    assert.equal(ended.status, 400);
+    assert.equal((await ended.json()).error.details.error_code, "auto_mode_gateway_check_retired");
+  });
 });
 
 test("Messages advertises all web versions and refuses unknown dates", async (t) => {

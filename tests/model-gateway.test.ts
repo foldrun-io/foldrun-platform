@@ -1041,11 +1041,12 @@ test("a subscription never covers runs, drafts or the dashboard assistant", asyn
 test("a body check's refusal names its cause: a code and the field or tool type, never the caller's text (FOL-603)", () => {
   const a = SUPPLY_PROVIDERS.anthropic;
   const read = (body: object) => gw.readCall(a, Buffer.from(JSON.stringify({ model: "m", ...body })));
-  const field = read({ safeguards: {} });
+  const field = read({ container: "c" });
   assert.ok("status" in field);
   assert.equal(field.status, 400);
   assert.equal(field.code, "unpriced_field");
-  assert.equal(field.detail, "safeguards");
+  assert.equal(field.detail, "container");
+  assert.ok("model" in read({ safeguards: [] }), "auto mode's check goes to Claude");
   const tool = read({ tools: [{ type: "advisor_20260301", name: "advisor" }] });
   assert.ok("status" in tool && tool.code === "server_tool" && tool.detail === "advisor");
   const cache = read({ system: [{ type: "text", text: "x", cache_control: { type: "ephemeral", ttl: "1h" } }] });

@@ -132,6 +132,19 @@ export interface PublicError {
   noRetry?: true;
 }
 
+/** Claude's 400 to an auto mode check that Claude Code made by itself, which
+ *  ends on 16 February 2027. Claude Code acts on its name, wherever in the
+ *  error that stands, so the error goes back as it came. Null for any other. */
+export function retiredCheckError(status: number, text: string): Record<string, unknown> | null {
+  if (status !== 400 || !/\bauto_mode_gateway_check_retired\b/.test(text)) return null;
+  try {
+    const e = (JSON.parse(text.replace(PROVIDER_IDS, "[id]")) as { error?: unknown }).error;
+    return e && typeof e === "object" && !Array.isArray(e) ? (e as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A provider's refusal as the caller is told it. `reason` is upstreamReason's
  *  word for it. The status stays the provider's, so a client's retry rules
  *  work as they do with Anthropic, except where the fault is foldrun's own

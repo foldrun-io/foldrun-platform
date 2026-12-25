@@ -2366,6 +2366,8 @@ async function toolLoopStream(
   let next = 0; // the next block index the caller sees
   let stop: string | null = null;
   let stopSequence: unknown = null;
+  // Auto mode's verdict on the caller's own tool calls, which only the last round leaves open: where the provider put it.
+  let verdict: { event?: unknown; delta?: unknown } = {};
 
   for (let round = 0; round < maxRounds; round++) {
     if (out.isGone?.()) return result();
@@ -2492,6 +2494,7 @@ async function toolLoopStream(
           const dd = (d.delta ?? {}) as Json;
           roundStop = typeof dd.stop_reason === "string" ? dd.stop_reason : null;
           stopSequence = dd.stop_sequence ?? null;
+          verdict = { event: d.safeguard_results, delta: dd.safeguard_results };
           const u = (d.usage ?? {}) as Partial<Usage>;
           for (const k of USAGE_KEYS) if (typeof u[k] === "number") roundUsage[k] = u[k]!;
           if ((u as Json).cache_creation) roundCacheCreation = (u as Json).cache_creation;
@@ -2541,7 +2544,7 @@ async function toolLoopStream(
     convo.push({ role: "assistant", content: ordered.map((b) => b.block) }, { role: "user", content: results });
     stop = "pause_turn";
   }
-  await write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: stop === "stop_sequence" ? stopSequence : null, ...await containerOut(st, runners) }, usage: { ...total, server_tool_use: serverUsage(st, configs), ...advisorIterations(st) } }));
+  await write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: stop === "stop_sequence" ? stopSequence : null, ...await containerOut(st, runners), ...(verdict.delta === undefined ? {} : { safeguard_results: verdict.delta }) }, ...(verdict.event === undefined ? {} : { safeguard_results: verdict.event }), usage: { ...total, server_tool_use: serverUsage(st, configs), ...advisorIterations(st) } }));
   await write(sse("message_stop", { type: "message_stop" }));
   return result();
 }
