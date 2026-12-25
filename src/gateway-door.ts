@@ -83,7 +83,7 @@ import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
 import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting, type ClaudeRoute } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
-import { BRAND_NAMES, type Brand } from "./team-brand.ts";
+import { BRAND_NAMES, teamBrand, type Brand } from "./team-brand.ts";
 import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./network-front.ts";
 import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet, supplyTiers } from "./model-choice.ts";
 import { claudeFamily } from "../../foldrun-core/src/model-names.ts";
@@ -261,6 +261,26 @@ const callers = new WeakMap<http.ServerResponse, Caller>();
  *  host FOLDRUN_CLOUDAGENT_HOSTS lists; runbook step 0, 7 Dec 2026). */
 const answerBrands = new WeakMap<http.ServerResponse, Brand>();
 const brandOf = (res: http.ServerResponse): Brand => answerBrands.get(res) ?? "foldrun";
+/** On an address both brands use, the Host says foldrun: the front for callers in Iran leads to api.foldrun.io (26 Dec
+ *  2026), so a CloudAgent organization read foldrun's name and was offered no plan. Once the key is known, the answer
+ *  is in its organization's brand. A brand is set when an organization is made and never moved, so it is kept a while. */
+const orgBrands = new Map<string, { brand: Brand; until: number }>();
+const ORG_BRAND_MS = 5 * 60_000;
+async function inOrgBrand<T extends { who: GatewayWho } | GatewayRefusal>(res: http.ServerResponse, auth: Promise<T>): Promise<T> {
+  const got = await auth;
+  const tenant = "who" in got ? got.who.tenant : got.tenant;
+  if (!tenant || brandOf(res) !== "foldrun" || !process.env.FOLDRUN_CLOUDAGENT_HOSTS) return got;
+  let kept = orgBrands.get(tenant);
+  if (!kept || kept.until < Date.now()) {
+    // Not read: the Host's brand, as before. A name is no reason to refuse a call.
+    const brand = await teamBrand(tenant).catch(() => null);
+    if (!brand) return got;
+    if (orgBrands.size >= 5_000) orgBrands.clear();
+    orgBrands.set(tenant, (kept = { brand, until: Date.now() + ORG_BRAND_MS }));
+  }
+  answerBrands.set(res, kept.brand);
+  return got;
+}
 function noteCaller(res: http.ServerResponse, c: Caller): void {
   callers.set(res, c);
 }
@@ -831,7 +851,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
   if (!keyLookupReplaced() && !databaseEnabled()) return refuse(503, "the service could not answer just now. Try again in a few seconds");
   let u: GatewayUsage;
   try {
-    const auth = await authenticate(req.headers);
+    const auth = await inOrgBrand(res, authenticate(req.headers));
     if ("status" in auth) {
       noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "usage" });
       return refuse(auth.status, auth.message, {}, auth.reason);
@@ -878,7 +898,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
   const lang = new URLSearchParams((req.url ?? "").split("?")[1] ?? "").get("lang") ?? "auto";
   const bad = langProblem(lang);
   if (bad) return fail(res, 400, bad);
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "transcribe" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -982,7 +1002,7 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     if (!res.writableFinished) cancel.abort();
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "browse" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1154,7 +1174,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     }
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "review" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1397,7 +1417,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     if (!res.writableFinished) cancel.abort();
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "docs" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1568,7 +1588,7 @@ async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse
     if (!res.writableFinished) cancel.abort();
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "generate" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1714,7 +1734,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     if (!res.writableFinished) cancel.abort();
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "code" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1795,7 +1815,7 @@ async function codeGetRoute(req: http.IncomingMessage, res: http.ServerResponse,
     if (!res.writableFinished) cancel.abort();
   });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
   const { who } = auth;
   noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "code" });
@@ -1915,7 +1935,7 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
  */
 async function directToolRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool): Promise<void> {
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: tool });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -2131,7 +2151,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
  *  200 at once are told there is no such call. Free: polling never charges. */
 async function directToolGetRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool, id: string): Promise<void> {
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
-  const auth = await authenticate(req.headers);
+  const auth = await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
   const { who } = auth;
   noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: tool });
@@ -2229,7 +2249,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`, { "x-should-retry": "false" });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
-  const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
+  const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await inOrgBrand(res, authenticate(req.headers));
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "gateway" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
