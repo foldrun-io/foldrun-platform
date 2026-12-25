@@ -58,6 +58,17 @@ test("a pinned user agent's Chrome major, against the browser's own", () => {
   assert.match(src, /contextOptions\.userAgent = desktopUa\(chromiumVersion\(\)\)/, "the default follows the installed Chrome");
 });
 
+test("the default user agent names the system the browser runs on, and a window keeps Chrome's own", () => {
+  const ua = (platform: string) => new Function("process", `${slice("const UA_SYSTEM = ", "\nconst contextOptions")}\nreturn desktopUa("159.0.8154.112");`)({ platform }) as string;
+  assert.equal(ua("linux"), "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36");
+  assert.match(ua("darwin"), /\(Macintosh; /);
+  assert.match(ua("win32"), /\(Windows NT 10\.0; /);
+  // Every default override is for a browser with no window (a vendor's aside).
+  const lines = src.split("\n").filter((l) => l.includes("contextOptions.userAgent = desktopUa("));
+  assert.equal(lines.length, 5);
+  for (const l of lines) assert.match(l, /!headed/);
+});
+
 test("the vendor session arrives as FOLDRUN_BROWSER_VENDOR_SESSION; the old name is still read", () => {
   const line = src.split("\n").find((l) => l.startsWith("const SESSION = "))!;
   const read = (env: Record<string, string>) => new Function("process", `${line}\nreturn SESSION;`)({ env });
