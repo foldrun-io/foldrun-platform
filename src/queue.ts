@@ -85,6 +85,7 @@ import { drivenUnder, notDriven } from "./collect-mark.ts";
 import { deleteRunPodsAsync, detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { beginSettlement, redriveUnsettled, settleRun } from "./settle.ts";
 import { pruneAuditLog, pruneRunHistory, runRetentionCutoff } from "./retention.ts";
+import { forgetStaleWaitlistOrigins } from "./signup-seats.ts";
 import { withHousekeeping } from "./housekeeping.ts";
 import { SETTLE_EVERY_MS, settleAlone, settleTurns } from "./settle-turns.ts";
 import { billingMetrics } from "./billing-metrics.ts";
@@ -2517,6 +2518,8 @@ export async function hourlyHousekeeping(): Promise<void> {
   }
   // The audit log's window, across every row at once (retention.ts).
   await pruneAuditLog().catch((err) => opsError("audit.prune_failed", err));
+  // Where waiting-list entries joined from, once joined or past the window.
+  await forgetStaleWaitlistOrigins().catch((err) => opsError("signup.waitlist_origin_prune_failed", err));
   // The runs' wide events (run-events.ts): a run that ended without its end
   // write is finished from its record, a trace still to send is sent, and
   // rows past the run-history window go with the runs they describe.

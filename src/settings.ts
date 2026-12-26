@@ -407,6 +407,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // hosted platform sets 90 (runs) and 365 (audit) in its manifests.
   { key: "runs.retention_days", env: "FOLDRUN_RETENTION_DAYS", type: "integer", min: 0, max: 3650, default: 0, group: "retention", label: "Run history", help: "Finished runs older than this — their records, captured calls and archived outputs — are deleted by the daily pass. 0: kept for ever.", unit: "days", confirm: "lower", zeroUnlimited: true, owner: true },
   { key: "audit.retention_days", env: "FOLDRUN_AUDIT_RETENTION_DAYS", type: "integer", min: 0, max: 3650, default: 0, group: "retention", label: "Audit log", help: "Audit log entries older than this are deleted by the daily pass (with a database; a file-backed log is kept). 0: kept for ever.", unit: "days", confirm: "lower", zeroUnlimited: true, owner: true },
+  { key: "signup.waitlist_origin_retention_days", env: "FOLDRUN_WAITLIST_ORIGIN_RETENTION_DAYS", type: "integer", min: 0, max: 3650, default: 90, group: "retention", label: "Waiting-list origin", help: "The IP and country kept on a waiting-list entry are cleared by the daily pass once the person joins, or once the entry is older than this (the row and its email stay). 0: kept for ever.", unit: "days", zeroUnlimited: true, owner: true },
   { key: "webhooks.disable_days", env: "FOLDRUN_WEBHOOK_DISABLE_DAYS", type: "number", min: 1, max: 365, default: 3, group: "retention", label: "Webhook auto-disable", help: "A notify: webhook failing every delivery this long is switched off.", unit: "days" },
 
   // Mail
