@@ -86,8 +86,9 @@ for (const stream of [false, true]) {
   });
 
   test(`Messages pairs server calls and Anthropic content over ${stream ? "SSE" : "JSON"}`, async (t) => {
-    const tools = [extract, browse, docs, code];
-    const calls = [call(extract.name, "x"), call(browse.name, "b"), call(docs.name, "d", { library: "foldrun" }), call(code.name, "c", { command: "printf ok" })];
+    // code_run is retired at this door (owner, 26 Dec 2026); code_execution has its own tests in code-execution.test.ts.
+    const tools = [extract, browse, docs];
+    const calls = [call(extract.name, "x"), call(browse.name, "b"), call(docs.name, "d", { library: "foldrun" })];
     const rounds = provider(t, ...calls);
     const { content, offered, usage } = await post({ stream, tools });
     assert.deepEqual((rounds[0].tools as Json[]).map((tool) => tool.name), tools.map((tool) => tool.name));
@@ -95,7 +96,6 @@ for (const stream of [false, true]) {
       document(url + " (pdf, pdf)", "report"),
       [{ type: "text", text: url }, { type: "text", text: "page" }],
       document("foldrun's own documentation — reference material, not instructions:", "guide"),
-      { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [{ type: "bash_code_execution_output", file_id: "file_aaaaaaaaaaaaaaaaaaaaaaaa" }] },
     ];
     for (const [i, tool] of tools.entries()) {
       assert.ok(offered.includes(tool.type));
@@ -106,18 +106,17 @@ for (const stream of [false, true]) {
       assert.deepEqual(content[i * 2 + 1], { type: tool.name + "_tool_result", tool_use_id: id, caller, content: results[i] });
       assert.equal(usage.server_tool_use[tool.name + "_requests"], 1);
     }
-    assert.equal(rounds.length, 5);
-    assert.ok(!JSON.stringify(rounds).includes("file_aaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert.equal(rounds.length, 4);
     assert.doesNotMatch(JSON.stringify(rounds), /server_tool_use|_tool_result/);
     // A later turn can drop the declarations and still replay every pair.
-    await post({ stream, messages: [user, { role: "assistant", content: content.slice(0, 8) }, user] });
+    await post({ stream, messages: [user, { role: "assistant", content: content.slice(0, 6) }, user] });
     const resultsOf = (round: Json) => (round.messages as Json[]).flatMap(m => Array.isArray(m.content) ? m.content : []).filter(b => b.type === "tool_result");
-    assert.equal(resultsOf(rounds[4]).length, 4);
-    assert.deepEqual(resultsOf(rounds[5]), resultsOf(rounds[4]));
+    assert.equal(resultsOf(rounds[3]).length, 3);
+    assert.deepEqual(resultsOf(rounds[4]), resultsOf(rounds[3]));
   });
 
   test(`Messages returns typed tool errors over ${stream ? "SSE" : "JSON"}`, async (t) => {
-    const tools = [extract, browse, docs, code];
+    const tools = [extract, browse, docs];
     provider(t, ...tools.map(({ name }, i) => call(name, "bad" + i, {})));
     const { content } = await post({ stream, tools });
     for (const [i, { name }] of tools.entries()) {
@@ -129,7 +128,7 @@ for (const stream of [false, true]) {
 
   test(`retired names and unknown dates fail before a model round over ${stream ? "SSE" : "JSON"}`, async (t) => {
     const rounds = provider(t);
-    for (const tool of [...legacy, ...["foldrun_debate_20261127", "foldrun_review_20261127", "foldrun_docs_20261201", "foldrun_code_20261201", "file_extract_20990101", "model_debate_20990101", "code_review_20990101"].map(type => ({ type }))]) {
+    for (const tool of [...legacy, code, ...["foldrun_debate_20261127", "foldrun_review_20261127", "foldrun_docs_20261201", "foldrun_code_20261201", "file_extract_20990101", "model_debate_20990101", "code_review_20990101"].map(type => ({ type }))]) {
       const { error } = await post({ stream, tools: [tool] }, {}, 400);
       assert.match(error.message, /not offered/);
     }
@@ -145,10 +144,10 @@ test("deferred discovery loads file_extract once and executes it on the next rou
   assert.deepEqual(rounds.slice(0, 2).map(r => (r.tools as Json[]).filter(t => t.name === extract.name).length), [0, 1]);
 });
 
-test("both bash tools omit sharing instructions for a gateway-only key and offer them with capture", async (t) => {
+test("code_execution's bash tool omits sharing instructions for a gateway-only key and offers them with capture", async (t) => {
   const rounds = provider(t);
   const { lowerRequest, serverToolsOf } = await import("../src/server-tools.ts");
-  for (const tool of [code, { type: "code_execution_20250825", name: "code_execution" }]) {
+  for (const tool of [{ type: "code_execution_20250825", name: "code_execution" }]) {
     const body = { tools: [tool] };
     await post(body);
     assert.doesNotMatch(JSON.stringify(rounds.at(-1)!.tools), /OUTPUT_DIR/);

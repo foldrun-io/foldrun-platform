@@ -81,10 +81,12 @@ export const SERVER_TOOL_TYPES: Readonly<Record<string, ToolKind>> = {
   // answered by foldrun and free, and `allowed_libraries` holds a call to the
   // libraries it names. The older type still runs, the same way.
   docs_read_20261201: "docs",
-  // One bash command in a cloud sandbox of its own, no network, charged at
-  // compute prices on the size given × the seconds it ran (FOL-303; owner,
-  // 1 Dec 2026: D1–D12). The account's switch (flag code-run) turns it on.
-  code_run_20261201: "code",
+  // code_run is RETIRED at this door (owner, 26 Dec 2026: "we have the new one we can retire it and
+  // have api endpoints and everywhere code_execution"): a /v1/messages caller runs code through
+  // code_execution below (Anthropic's name and shape), and the REST form is POST /v1/code_execution.
+  // The ENGINE stays — code-run.ts, the pods, the `code-run` flag and the tool:code_run meter still
+  // power code_execution and the Claude Code code_execution MCP tool. The "code" kind's own branches
+  // are now unreachable from this door and are a later sweep.
   // Anthropic's own code execution, by its own names (owner, 16 Dec 2026: "the 2 is yes", "rename the tool if needed
   // for the code_run"; plan foldrun-infra docs/code-execution-compat-plan.md S1): run on foldrun's code sandbox, in a
   // container that keeps its files from call to call. The model gets Anthropic's two sub-tools, bash_code_execution

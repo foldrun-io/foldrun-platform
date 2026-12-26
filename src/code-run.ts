@@ -1,5 +1,7 @@
-// Starting a code_run call (FOL-303): what POST /v1/code and the code_run
-// server tool share, in the order the owner's decisions put it (1 Dec 2026):
+// Starting a code_run call (FOL-303): the one-shot code engine behind
+// POST /v1/code_execution, in the order the owner's decisions put it (1 Dec 2026).
+// (The old code_run server tool on /v1/messages was retired 26 Dec 2026; the
+// internal module keeps the code_run name.)
 //
 //   1. an earlier call under the same Idempotency-Key: replayed (another
 //      input under it is a 422; one still being admitted, a 409 to retry);
@@ -140,7 +142,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
     opsError("code_run.activate_failed", err, { tenant: a.tenant });
     const now = await getCodeJob(claimed.id).catch(() => null);
     if (now && now.state !== "holding") return { job: now, replayed: false };
-    return { refused: true, status: 503, code: "unavailable", message: "whether the code call was queued is not known — read GET /v1/code/" + claimed.id, retryAfter: 5 };
+    return { refused: true, status: 503, code: "unavailable", message: "whether the code call was queued is not known — read GET /v1/code_execution/" + claimed.id, retryAfter: 5 };
   }
 }
 

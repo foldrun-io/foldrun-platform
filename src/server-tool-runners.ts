@@ -758,7 +758,7 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
     // payer (gateway-door.ts pricedRunners hands it in) and charged by what
     // the worker writes down. No Idempotency-Key: a resent /v1/messages runs
     // the model again, and its calls are new ones (as browse). Its size is
-    // small and its timeout the console's default; POST /v1/code takes both.
+    // small and its timeout the console's default; POST /v1/code_execution takes both.
     // A turn cut off cancels a call that has not started (free); one that has
     // runs out its own time limit and is charged (D5).
     async code(input, ctx) {

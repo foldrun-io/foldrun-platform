@@ -53,8 +53,8 @@ test("code_execution: its three dated types are one tool named code_execution, r
   assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_execution_20250522", name: "code_execution" }] }), /not offered/);
   assert.ok(st.advertisedServerToolTypes().includes("code_execution_20260521"));
   assert.ok(st.advertisedServerToolTypes().includes("code_execution_20250825"));
-  // code_run keeps its own name beside it.
-  assert.equal(st.serverToolsOf({ tools: [EXEC, { type: "code_run_20261201", name: "code_run" }] })?.length, 2);
+  // code_run is retired at this door (owner, 26 Dec 2026): only code_execution runs code here now.
+  assert.throws(() => st.serverToolsOf({ tools: [EXEC, { type: "code_run_20261201", name: "code_run" }] }), /code_run_20261201 is not offered/);
 });
 
 test("code_execution: the model gets Anthropic's two sub-tools, the provider never sees the server tool or the container", () => {

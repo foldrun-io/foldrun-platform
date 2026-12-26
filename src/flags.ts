@@ -100,7 +100,7 @@ export const FLAGS = [
   },
   {
     name: "code-run",
-    description: "code_run (FOL-303): the organization's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every organization of the hosted platform; the operator may turn it off for everyone or for one organization (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off). Off by default on a self-hosted install, which has no gVisor sandboxes to run it.",
+    description: "Cloud code execution (FOL-303; flag id code-run): the organization's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code_execution, the code_execution server tool), charged at compute prices. On for every organization of the hosted platform; the operator may turn it off for everyone or for one organization (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off). Off by default on a self-hosted install, which has no gVisor sandboxes to run it.",
     owner: "platform",
     default: false,
     // Only the hosted platform runs code workers (cluster + gVisor, boot.ts); a self-hosted install would offer a tool
