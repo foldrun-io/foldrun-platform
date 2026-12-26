@@ -8,7 +8,7 @@
 
 import { importTeamBrandsFile } from "./team-brand.ts";
 import { importSignInIdentitiesFile } from "./sign-in-identities.ts";
-import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Membership } from "./people.ts";
 import { orm, type Db } from "./db.ts";
 import { memberships, peopleImported, sessions, users, type UserDbRow } from "./schema.ts";
@@ -100,6 +100,63 @@ function toRow(u: UserRow) {
     membershipId: u.membership ?? null,
     recoveryGen: u.recoveryGen ?? 0,
   };
+}
+
+/** Where a person signed up and last signed in from (owner, 26 Dec 2026):
+ *  operator-only, kept out of UserRow on purpose so it never rides a customer
+ *  surface (/v1/me, member lists, exports). Each is null when not known. */
+export interface UserOrigin {
+  signupIp: string | null;
+  signupCountry: string | null;
+  lastLoginIp: string | null;
+  lastLoginCountry: string | null;
+  lastLoginAt: string | null;
+}
+
+/** Set where an account was created from, once, right after it is made. A
+ *  targeted write, so it touches nothing a whole-row save manages. Overwrites
+ *  only on an explicit call (a signup), never by a routine save, because the
+ *  columns are not in toRow's conflict-update set. */
+export async function setSignupOriginDb(userId: string, origin: { ip?: string | null; country?: string | null }, on?: Db): Promise<void> {
+  const q = on ?? orm();
+  if (!q) return;
+  await q.update(users).set({ signupIp: origin.ip ?? null, signupCountry: origin.country ?? null }).where(eq(users.id, userId));
+}
+
+/** Update where a person last signed in from, on every sign-in (every door).
+ *  A targeted write, so it never touches the signup pair. */
+export async function setLoginOriginDb(userId: string, origin: { ip?: string | null; country?: string | null }, at: Date = new Date(), on?: Db): Promise<void> {
+  const q = on ?? orm();
+  if (!q) return;
+  // Only when this sign-in is not older than the stored one (Codex, 26 Dec
+  // 2026): recordLoginOrigin fires these without awaiting, so two quick
+  // sign-ins can reach Postgres out of order; the latest wins, not the last
+  // write to land.
+  await q
+    .update(users)
+    .set({ lastLoginIp: origin.ip ?? null, lastLoginCountry: origin.country ?? null, lastLoginAt: at })
+    .where(and(eq(users.id, userId), or(isNull(users.lastLoginAt), lte(users.lastLoginAt, at))));
+}
+
+/** The origin of several people by id, for the operator console only. */
+export async function usersOriginDb(ids: string[], on?: Db): Promise<Map<string, UserOrigin>> {
+  const out = new Map<string, UserOrigin>();
+  const q = on ?? orm();
+  if (!q || ids.length === 0) return out;
+  const rows = await q
+    .select({ id: users.id, signupIp: users.signupIp, signupCountry: users.signupCountry, lastLoginIp: users.lastLoginIp, lastLoginCountry: users.lastLoginCountry, lastLoginAt: users.lastLoginAt })
+    .from(users)
+    .where(inArray(users.id, ids));
+  for (const r of rows) {
+    out.set(r.id, {
+      signupIp: r.signupIp ?? null,
+      signupCountry: r.signupCountry ?? null,
+      lastLoginIp: r.lastLoginIp ?? null,
+      lastLoginCountry: r.lastLoginCountry ?? null,
+      lastLoginAt: r.lastLoginAt ? r.lastLoginAt.toISOString() : null,
+    });
+  }
+  return out;
 }
 
 /** Every person, ordered. Pass a transaction to read inside it — the web
