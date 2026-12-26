@@ -102,7 +102,7 @@ export async function serpApiSearch(
   // "Google hasn't returned any results for this query." is an answer, not a failure.
   if (typeof data.error === "string" && !/hasn't returned any results/i.test(data.error)) return { error: "unavailable" };
   const pages = entries(data.organic_results)
-    .filter((r) => isWebUrl(r.link))
+    .filter((r) => isSource(r.link))
     .map((r) => ({ url: r.link as string, title: String(r.title ?? ""), snippet: String(r.snippet ?? ""), page_age: typeof r.date === "string" ? r.date : null }));
   // The caller's domain lists are applied before two spellings of one page are
   // merged, so a merge never swaps an allowed spelling for a refused one
@@ -112,6 +112,18 @@ export async function serpApiSearch(
 }
 
 const isWebUrl = (u: unknown): u is string => typeof u === "string" && /^https?:\/\//.test(u);
+/** A page to read, not Google's own list of results: a direct answer
+ *  ("Australia › Capital: Canberra") links back to its search, which names no
+ *  source and cannot be fetched (27 Dec 2026, dev). */
+const isSource = (u: unknown): u is string => {
+  if (!isWebUrl(u)) return false;
+  try {
+    const { hostname, pathname } = new URL(u);
+    return !(/^(www\.)?google\.(com|[a-z]{2}|com?\.[a-z]{2})$/.test(hostname) && /^\/(search|url)\/?$/.test(pathname));
+  } catch {
+    return false;
+  }
+};
 /** A list's objects only: a null or a string in an optional block must not
  *  throw and turn a search that found pages into a failure. */
 const entries = (v: unknown): Json[] => (Array.isArray(v) ? v.filter((x): x is Json => typeof x === "object" && x !== null && !Array.isArray(x)) : []);
@@ -196,7 +208,7 @@ const samePage = (a: string, b: string): boolean => pageKey(a) === pageKey(b);
 export function withGoogleExtras(data: Json, pages: SearchResult[], keep: (url: string) => boolean = () => true): SearchResult[] {
   const first: SearchResult[] = [];
   const box = objectOr(data.answer_box);
-  if (box && isWebUrl(box.link)) {
+  if (box && isSource(box.link)) {
     const answer = text(box.answer) || listAnswer(box);
     const page = pages.find((p) => samePage(p.url, box.link as string));
     // Same page as an organic one: the dedupe below keeps the shorter spelling.
@@ -204,7 +216,7 @@ export function withGoogleExtras(data: Json, pages: SearchResult[], keep: (url: 
   }
   const kg = objectOr(data.knowledge_graph);
   const kgLink = kg ? objectOr(kg.source)?.link : null;
-  if (kg && isWebUrl(kgLink) && text(kg.description)) {
+  if (kg && isSource(kgLink) && text(kg.description)) {
     const name = text(kg.title, 300);
     const kind = text(kg.type, 100);
     const page = pages.find((p) => samePage(p.url, kgLink));
@@ -212,7 +224,7 @@ export function withGoogleExtras(data: Json, pages: SearchResult[], keep: (url: 
   }
   const asked = entries(data.related_questions)
     .map((q) => ({ q, answer: listAnswer(q) }))
-    .filter(({ q, answer }) => isWebUrl(q.link) && text(q.question) && answer)
+    .filter(({ q, answer }) => isSource(q.link) && text(q.question) && answer)
     .map(({ q, answer }) => ({ url: pageId(q.link as string), title: text(q.question, 300), snippet: answer, page_age: typeof q.date === "string" ? q.date : null }));
   const organic = new Set<SearchResult>(pages);
   const seen = new Map<string, SearchResult>();

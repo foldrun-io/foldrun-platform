@@ -3933,3 +3933,13 @@ test("file_generate: what was wrong with the input reaches the model; a payment'
   assert.match(await told({ error: "invalid_tool_input", message: "The request names no project" }), /invalid_tool_input — The request names no project/);
   assert.doesNotMatch(await told({ error: "unavailable", message: "held $12.40" }), /12\.40/);
 });
+
+test("a direct answer that links to Google's own search page is no result: it names no source and cannot be fetched", () => {
+  const pages = () => [{ url: "https://en.wikipedia.org/wiki/Canberra", title: "Canberra", snippet: "The capital.", page_age: null }];
+  const urls = (data: Record<string, unknown>) => runnersMod.withGoogleExtras(data as never, pages()).map((r) => r.url);
+  for (const link of ["https://www.google.com/search?sca_esv=1&q=Canberra", "https://google.com.au/search?q=x", "https://www.google.co.uk/url?q=x"]) {
+    assert.deepEqual(urls({ answer_box: { link, title: "Australia › Capital", answer: "Canberra" }, related_questions: [{ question: "Why?", link, snippet: "Because." }], knowledge_graph: { title: "Canberra", description: "A city.", source: { link } } }), ["https://en.wikipedia.org/wiki/Canberra"], link);
+  }
+  // A real page of Google's, and a site that only looks like it, are sources.
+  for (const link of ["https://support.google.com/search/answer/1", "https://google.example.org/search?q=x"]) assert.equal(urls({ answer_box: { link, title: "t", answer: "a" } })[0], link);
+});
