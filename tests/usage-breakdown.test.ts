@@ -245,3 +245,20 @@ test("retry usage follows each modeled attempt when attempt one never picked a m
   assert.deepEqual(usage.tokens.byModel.map(r => [r.model, r.provider, r.supply, r.inputTokens, r.outputTokens]),
     [["claude-small", "anthropic", "own", 100, 20]]);
 });
+
+test("a project's, a flow's and an agent's models figure holds what the gateway charged their runs' calls", async () => {
+  fs.mkdirSync(path.join(root, "calls/workspaces/desk/runs"), { recursive: true });
+  const step = { supply: "foldrun", model: "claude-fold", costUsd: 0.3, computeSecs: 0 };
+  const two = run("run-two", step);
+  two.steps.push({ ...two.steps[0]!, agent: "editor", costUsd: 0.1 });
+  writeRun("calls", "desk", two as never);
+  fs.writeFileSync(path.join(root, "calls/ledger.jsonl"), JSON.stringify({
+    t: new Date().toISOString(), kind: "adjustment", reason: "usage", usd: 0, runId: "run-two", key: "model:a",
+    split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, covered: { modelUsd: 0.4, computeUsd: 0, networkUsd: 0 } },
+  }) + "\n");
+  const u = await accountUsage("calls");
+  const desk = u.workspaces[0]!;
+  assert.deepEqual([u.totals.modelUsd, desk.modelUsd, desk.listUsd, desk.byFlow.daily!.modelUsd], [0.4, 0.4, 0.4, 0.4]);
+  assert.deepEqual([desk.byAgent.writer!.modelUsd, desk.byAgent.editor!.modelUsd], [0.3, 0.1]);
+  assert.ok(!("callsUsd" in u.totals), "an inside figure, not part of the answer");
+});

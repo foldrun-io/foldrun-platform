@@ -238,6 +238,30 @@ test("spend history reads the ledger, buckets it, and admits what it cannot attr
     assert.equal(h.byFlow[0].runs, 2);
   }));
 
+test("a run's model calls count for its flow and its agents, not only its compute", () =>
+  withAccount({ "acme/AGENTS.md": "---\nname: acme\n---\n" }, async () => {
+    const t = new Date(Date.now() - 86400_000).toISOString();
+    const model = (runId: string | undefined, key: string, covered: number, usd = 0) => ({
+      t, kind: "adjustment", reason: "usage", usd: -usd, key: `model:${key}`, ...(runId ? { runId } : {}),
+      split: { modelUsd: usd, computeUsd: 0, networkUsd: 0, covered: { modelUsd: covered, computeUsd: 0, networkUsd: 0 } },
+    });
+    const lines = [
+      model("r1", "a", 2), // paid by the subscription
+      { t, kind: "run", usd: -1, workspace: "desk", runId: "r1", flow: "rankings", agents: { writer: 1 }, split: { modelUsd: 0, computeUsd: 1, networkUsd: 0 } },
+      model("r2", "b", 0, 4), // paid by a top-up
+      { t, kind: "run", usd: -1, workspace: "lab", runId: "r2", flow: "tests", agents: { a: 0.75, b: 0.25 }, split: { modelUsd: 0, computeUsd: 1, networkUsd: 0 } },
+      model(undefined, "c", 9), // a direct call is no run's
+      model("r3", "d", 5), // still running
+    ];
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme", "ledger.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const h = await spendHistory("acme", 7);
+    assert.deepEqual([h.totalUsd, h.modelUsd, h.platformUsd, h.unattributedUsd], [8, 6, 2, 0]);
+    assert.deepEqual(h.byFlow.map((f) => [f.name, f.totalUsd, f.runs]), [["lab/tests", 5, 1], ["desk/rankings", 3, 1]]);
+    assert.deepEqual(h.byAgent.map((a) => [a.name, a.totalUsd]), [["lab/a", 3.75], ["desk/writer", 3], ["lab/b", 1.25]]);
+    const scoped = await spendHistory("acme", 7, { workspaces: ["desk"] });
+    assert.equal(scoped.totalUsd, 3);
+  }));
+
 test("a window with no charges is empty rather than an error", () =>
   withAccount({ "acme/AGENTS.md": "---\nname: acme\n---\n" }, async () => {
     const h = await spendHistory("acme", 7);
