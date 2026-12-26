@@ -80,13 +80,13 @@ test("a Redis that never comes up costs one short wait per process, not one per 
   process.env.FOLDRUN_REDIS_URL = `redis://127.0.0.1:${port}`;
   const fresh = (await import(`../src/cache.ts?down`)) as typeof import("../src/cache.ts");
   try {
-    let t = Date.now();
+    let t = performance.now();
     const c = await fresh.cacheClient(300);
-    assert.ok(Date.now() - t >= 250, "the first call waits for the first connection");
+    assert.ok(performance.now() - t >= 250, "the first call waits for the first connection");
     await assert.rejects(c!.hgetall("x"));
-    t = Date.now();
+    t = performance.now();
     await fresh.cacheClient(300);
-    assert.ok(Date.now() - t < 100, `a later call does not wait again (${Date.now() - t}ms)`);
+    assert.ok(performance.now() - t < 100, `a later call does not wait again (${performance.now() - t}ms)`);
   } finally {
     fresh.cache()?.disconnect();
     if (prev === undefined) delete process.env.FOLDRUN_REDIS_URL;

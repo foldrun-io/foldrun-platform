@@ -72,9 +72,9 @@ test("a wait that outlasts the deadline is a 429 with Retry-After; the permit ho
   limits({ FOLDRUN_ADMISSION_RUN_START: "1", FOLDRUN_ADMISSION_RUN_START_WAITING: "5", FOLDRUN_ADMISSION_WAIT_SECONDS: "1" });
   const a = who();
   const held = await admit("run_start", a);
-  const t0 = Date.now();
+  const t0 = performance.now();
   await assert.rejects(admit("run_start", a), (e: Busy) => e instanceof Busy && e.status === 429);
-  const waited = Date.now() - t0;
+  const waited = performance.now() - t0;
   assert.ok(waited >= 950 && waited < 2_000, `waited ${waited} ms`);
   assert.equal(await holding("run_start", a), 1, "the refused one took nothing");
   assert.equal(waitingHere(), 0);

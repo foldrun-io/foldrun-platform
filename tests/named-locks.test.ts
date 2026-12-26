@@ -65,9 +65,9 @@ test("a lock another session holds is waited for, and given up with a lock timeo
   await other.connect();
   try {
     await other.query("SELECT pg_advisory_lock(hashtext('fol478-other'))");
-    const t = Date.now();
+    const t = performance.now();
     await assert.rejects(db.withNamedLock("fol478-other", async () => 1, 300), (e: any) => e.code === "55P03" && /lock timeout/.test(e.message));
-    assert.ok(Date.now() - t >= 280, "it waited");
+    assert.ok(performance.now() - t >= 280, "it waited");
     setTimeout(() => other.query("SELECT pg_advisory_unlock(hashtext('fol478-other'))"), 150);
     assert.equal(await db.withNamedLock("fol478-other", async () => 7, 5_000), 7, "taken once the other session let go");
   } finally {

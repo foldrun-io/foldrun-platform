@@ -395,9 +395,9 @@ if (!url) {
     pgSyncOne("INSERT INTO records_routing (tenant, workspace, state, moving_until) VALUES ($1, 'fresh', 'moving', now() + interval '1 minute')", [T]);
     pgSyncOne("UPDATE records_routing SET gen = gen + 1 WHERE tenant = '*' AND workspace = '*'");
     noteRoutingChanged();
-    const began = Date.now();
+    const began = performance.now();
     assert.throws(() => store.readRun(T, "fresh", "run-x"), RecordsBusy);
-    assert.ok(Date.now() - began >= 250, "it waited first");
+    assert.ok(performance.now() - began >= 250, "it waited first");
     assert.throws(() => store.readRun(T, "fresh", "run-x"), RecordsBusy, "and the next is refused at once");
     const renameAt = Date.now();
     assert.throws(() => store.renameWorkspace(T, "fresh", "renamed"), RecordsBusy);

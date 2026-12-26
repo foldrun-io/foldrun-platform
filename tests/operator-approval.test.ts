@@ -112,9 +112,9 @@ test("a closed plain question keeps the long poll (ask_person reads closed as no
     const ch = httpChannel(l.url)!;
     const { id } = await ch.ask("Still there?");
     await ch.close!(id);
-    const t0 = Date.now();
+    const t0 = performance.now();
     assert.equal(await ch.poll(id, 1_500), null);
-    assert.ok(Date.now() - t0 >= 1_000, "it waited, rather than answering at once and being asked again");
+    assert.ok(performance.now() - t0 >= 1_000, "it waited, rather than answering at once and being asked again");
     await l.release();
   });
 });

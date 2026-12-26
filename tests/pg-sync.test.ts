@@ -153,12 +153,12 @@ if (!url) {
     const name = `wedged-write-${Date.now()}`;
     pgSyncOne("SELECT 1");
     wedgeForTest(4000, 150); // the thread stops answering 150 ms from now, its statement in flight
-    const began = Date.now();
+    const began = performance.now();
     assert.throws(
       () => pgSync([{ text: "INSERT INTO lock_fences (name, token) VALUES ($1, 1)", values: [name] }, { text: "SELECT pg_sleep(0.6)" }], { timeoutMs: 1000 }),
       (e: unknown) => e instanceof RecordsTimeout && e.outcome === "unknown",
     );
-    const took = Date.now() - began;
+    const took = performance.now() - began;
     assert.ok(took >= 2400 && took < 3500, `the caller's last resort, after ${took} ms (1000 + 1500 grace)`);
     assert.ok(await absent(name), "the thread was terminated before its COMMIT: the server rolled it back");
     assert.equal(pgSyncOne("SELECT 3 AS n").rows[0].n, 3, "a fresh thread answers");
@@ -173,9 +173,9 @@ if (!url) {
     const { pgSyncOne, wedgeForTest, RecordsTimeout } = await import("../src/pg-sync.ts");
     assert.equal(pgSyncOne("SELECT 1 AS n").rows[0].n, 1);
     wedgeForTest(6000);
-    const began = Date.now();
+    const began = performance.now();
     assert.throws(() => pgSyncOne("SELECT 2 AS n", [], { timeoutMs: 200 }), RecordsTimeout);
-    const took = Date.now() - began;
+    const took = performance.now() - began;
     assert.ok(took >= 1600 && took < 2600, `gave up after ${took} ms (200 + 1500 grace)`);
     const again = Date.now();
     assert.equal(pgSyncOne("SELECT 3 AS n").rows[0].n, 3);

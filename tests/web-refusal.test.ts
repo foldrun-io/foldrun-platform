@@ -375,13 +375,13 @@ test("real Chromium: a check that finishes by itself is waited for, before any s
     assert.match(later.out, /it was clicked/, later.err);
     assert.deepEqual(clicks, [], "no step touched a check");
 
-    const from = Date.now();
+    const from = performance.now();
     const never = await go("/never", [{ click: "#go" }], { FOLDRUN_AGENT: "reader" });
     assert.equal(never.code, 1);
     assert.deepEqual(refusalIn(never.err), { reason: "bot_check" });
     assert.match(never.err, /`headless: false`/, "the agent's setting is named");
     assert.deepEqual(clicks, []);
-    assert.ok(Date.now() - from > 14_000 && Date.now() - from < 40_000, `${Date.now() - from} ms`);
+    assert.ok(performance.now() - from > 14_000 && performance.now() - from < 40_000, `${performance.now() - from} ms`);
     const short = await go("/never", [], { FOLDRUN_WEB_BUDGET_MS: "16000" });
     assert.deepEqual(refusalIn(short.err), { reason: "bot_check" }, "inside the call's own limit, still the check's error");
     assert.doesNotMatch(short.err, /timed out|headless: false/, "no agent, no agent's setting");

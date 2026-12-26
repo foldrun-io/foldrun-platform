@@ -59,10 +59,10 @@ test("drain: idle connections close at once; a call in flight is waited for, the
   busy.write("POST /e/tok/https://api.example.test/v1 HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\npartial");
   await new Promise((r) => setTimeout(r, 50));
 
-  const t = Date.now();
+  const t = performance.now();
   const clean = await drainEgressProxy(300);
   assert.equal(clean, false, "a call in flight at the deadline is closed, and said so");
-  assert.ok(Date.now() - t >= 280, "it waited for the call before closing it");
+  assert.ok(performance.now() - t >= 280, "it waited for the call before closing it");
   idle.destroy();
   busy.destroy();
 });
