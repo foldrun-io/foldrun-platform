@@ -14,7 +14,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { win32 } from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import path, { win32 } from "node:path";
 import { GALLERY } from "../src/gallery.ts";
 
 const web = GALLERY.find((t) => t.name === "web")!;
@@ -62,6 +64,25 @@ test("a live session's root and idle limit can be set; unset they are what they 
   assert.deepEqual(run({ FOLDRUN_BROWSER_LIVE_ROOT: "/home/x/.foldrun/browser/chrome", FOLDRUN_BROWSER_LIVE_IDLE_MS: "0" }), { LIVE_IDLE_MS: Infinity, liveRoot: "/abs/home/x/.foldrun/browser/chrome" });
   assert.equal(run({ FOLDRUN_BROWSER_LIVE_IDLE_MS: "60000" }).LIVE_IDLE_MS, 60_000);
   assert.equal(run({ FOLDRUN_BROWSER_LIVE_IDLE_MS: "soon" }).LIVE_IDLE_MS, 15 * 60_000, "a value that is not a number is ignored");
+});
+
+test("a window whose last one was killed opens without \"Restore pages?\", its other settings kept", () => {
+  const settle = new Function("fs", "path", `${slice("function settleProfile(profile) {", "\nasync function reapIdleLive")}\nreturn settleProfile;`)(fs, path) as (dir: string) => void;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-profile-"));
+  try {
+    settle(dir); // a first window: nothing there yet
+    const file = path.join(dir, "Default", "Preferences");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({ profile: { exit_type: "Crashed", name: "x" }, intl: { a: 1 } }));
+    settle(dir);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { profile: { exit_type: "Normal", name: "x" }, intl: { a: 1 } });
+    fs.writeFileSync(file, "{half");
+    settle(dir);
+    assert.equal(fs.readFileSync(file, "utf8"), "{half", "one it cannot read is left to Chrome");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.ok(src.indexOf("settleProfile(profile);") < src.indexOf("spawn(exe, args, { detached: true"));
 });
 
 test("live=end asks Chrome to close before killing it", () => {
