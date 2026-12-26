@@ -264,6 +264,9 @@ export function upgradeFor(a: PlanLimitsAnswer, name: PlanLimitName, needed?: nu
   return up ? { plan: up, allowed: a.table[up][name], url: a.planUrl } : null;
 }
 
+/** "5 minutes", "1 minute" → "minute": read after "every". */
+export const minutesWords = (n: PlanLimitValue): string => (n === 1 ? "minute" : `${n} minutes`);
+
 /** The refusal every door answers a limit with: 402 plan_limit, the figure,
  *  where the account stands, and the plan that would allow it (FOL-354:
  *  never a bare failure). The message says what happened; the catalog's
@@ -289,9 +292,9 @@ export class PlanLimitRefused extends Error {
       (def.kind === "switch"
         ? `${a.tier === "wallet" ? "an organization with no plan" : `the ${plan} plan`} does not include ${def.noun}`
         : def.kind === "minutes"
-          ? `${who} runs a schedule at most every ${allowed} minutes`
+          ? `${who} runs a schedule at most every ${minutesWords(allowed)}`
           : `${who} includes ${allowed} ${def.noun}${current === null ? "" : ` and ${def.per === "person" ? "you have" : "the organization has"} ${current}`}`);
-    const offer = up ? ` — ${PLAN_LABEL[up.plan]} includes ${up.allowed === true ? "it" : up.allowed === "unlimited" ? "any number" : def.kind === "minutes" ? `every ${up.allowed} minutes` : up.allowed}${up.url ? `: ${up.url}` : ""}` : "";
+    const offer = up ? ` — ${PLAN_LABEL[up.plan]} includes ${up.allowed === true ? "it" : up.allowed === "unlimited" ? "any number" : def.kind === "minutes" ? `every ${minutesWords(up.allowed)}` : up.allowed}${up.url ? `: ${up.url}` : ""}` : "";
     super(`${head}${offer}`);
     this.planLimit = { limit: name, plan: a.tier, allowed, current, upgrade: up };
   }
