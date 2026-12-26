@@ -26,7 +26,7 @@
 //                                  (docs-read.ts), as the docs_read server tool
 //   POST /v1/generate              one file (a deck, a page, a table…) made
 //                                  and sent back (generate.ts)
-//   POST /v1/code, GET /v1/code/{id}  one bash command in a cloud sandbox of
+//   POST /v1/code_execution, GET /v1/code_execution/{id}  one bash command in a cloud sandbox of
 //                                  its own (code-jobs.ts), as code_run
 // — Anthropic models only; the key's own limits sit on top of the account's
 // balance and daily supply limit. Spend is booked against the job
@@ -1685,7 +1685,7 @@ async function generateRoute(req: http.IncomingMessage, res: http.ServerResponse
   }
 }
 
-/** POST /v1/code: what a body may weigh (a 64 KB script, JSON-escaped, and its options). */
+/** POST /v1/code_execution: what a body may weigh (a 64 KB script, JSON-escaped, and its options). */
 const CODE_BODY_MAX = 512 * 1024;
 
 /** `?wait=` in seconds, 0–60 (default 60): how long a request holds for the answer before it is a 202 to poll. */
@@ -1699,9 +1699,9 @@ function waitOf(req: http.IncomingMessage): number | null {
 function codeEnvelope(j: CodeJob): Record<string, unknown> {
   const a = codeAnswerOf(j);
   const usage = { seconds: a.ok ? a.result.seconds : 0, cost_usd: j.chargeUsd ?? 0 };
-  if (a.ok) return { id: j.id, tool: "code", status: "succeeded", result: a.result, usage };
-  if (a.running) return { id: j.id, tool: "code", status: "running", usage: { seconds: 0, cost_usd: 0 } };
-  return { id: j.id, tool: "code", status: "failed", error: { type: a.error, message: a.message }, usage };
+  if (a.ok) return { id: j.id, tool: "code_execution", status: "succeeded", result: a.result, usage };
+  if (a.running) return { id: j.id, tool: "code_execution", status: "running", usage: { seconds: 0, cost_usd: 0 } };
+  return { id: j.id, tool: "code_execution", status: "failed", error: { type: a.error, message: a.message }, usage };
 }
 
 async function answerCode(res: http.ServerResponse, id: string, waitS: number, signal: AbortSignal, replayed: boolean): Promise<void> {
@@ -1713,14 +1713,14 @@ async function answerCode(res: http.ServerResponse, id: string, waitS: number, s
   if (!j || j.state === "holding" || (j.finishedAt !== null && j.finishedAt < Date.now() - 86_400_000)) return fail(res, 404, "no such code call (results are kept a day)", {}, "not_found");
   const env = codeEnvelope(j);
   const running = env.status === "running";
-  res.writeHead(running ? 202 : 200, { "content-type": "application/json", "cache-control": "no-store", ...(running ? { location: `/v1/code/${j.id}`, "retry-after": "2" } : {}), ...(replayed ? { "idempotent-replayed": "true" } : {}) });
+  res.writeHead(running ? 202 : 200, { "content-type": "application/json", "cache-control": "no-store", ...(running ? { location: `/v1/code_execution/${j.id}`, "retry-after": "2" } : {}), ...(replayed ? { "idempotent-replayed": "true" } : {}) });
   res.end(JSON.stringify(env));
 }
 
-/** POST /v1/code (FOL-303; owner, 1 Dec 2026: D1–D12): `{input: {command},
+/** POST /v1/code_execution (FOL-303; owner, 1 Dec 2026: D1–D12): `{input: {command},
  *  options?: {size?: small|large|heavy, timeout_s?}}` in, the tool routes'
  *  envelope out. Waits up to `?wait=` (0–60 s, default 60) for the answer,
- *  then answers 202 with Location: GET /v1/code/{id} until it ends. Refused
+ *  then answers 202 with Location: GET /v1/code_execution/{id} until it ends. Refused
  *  before acceptance (auth, a bad body, the switch off, a size that never
  *  fits, the start rate, busy, the meter): the API's error envelope, nothing
  *  held. Accepted: the worst case is held (code-run.ts), and the call ends
@@ -2219,8 +2219,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (method === "POST" && pathname === "/v1/review") return reviewRoute(req, res);
   if (method === "POST" && pathname === "/v1/docs") return docsRoute(req, res);
   if (method === "POST" && pathname === "/v1/generate") return generateRoute(req, res);
-  if (method === "POST" && pathname === "/v1/code") return codeRoute(req, res);
-  if (method === "GET" && /^\/v1\/code\/cj_[A-Za-z0-9]{1,80}$/.test(pathname)) return codeGetRoute(req, res, pathname.slice("/v1/code/".length));
+  if (method === "POST" && pathname === "/v1/code_execution") return codeRoute(req, res);
+  if (method === "GET" && /^\/v1\/code_execution\/cj_[A-Za-z0-9]{1,80}$/.test(pathname)) return codeGetRoute(req, res, pathname.slice("/v1/code_execution/".length));
   // The direct tool routes (FOL-520): nginx sends exactly these methods and paths here; any other method or path
   // under /v1/search stays the platform's (its old GET ?q= answers there where it moved).
   if (method === "POST" && DIRECT_TOOLS.some((t) => pathname === `/v1/${t}`)) return directToolRoute(req, res, pathname.slice("/v1/".length) as DirectTool);
@@ -2246,7 +2246,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // An Anthropic SDK route foldrun does not serve: what to do instead (FOL-510).
   const unserved = known ? null : unservedSdkRoute(pathname, true);
   if (unserved) return fail(res, 404, unserved, { "x-should-retry": "false" }, "route_not_offered");
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`, { "x-should-retry": "false" });
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code_execution, GET /v1/code_execution/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`, { "x-should-retry": "false" });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
   const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await inOrgBrand(res, authenticate(req.headers));

@@ -1,6 +1,7 @@
 // code_run (FOL-303): one bash command in a cloud sandbox of its own, with
-// no run behind it — the code_run server tool on /v1/messages and
-// POST /v1/code. The owner's decisions D1–D12 (1 Dec 2026) are in
+// no run behind it — reached by POST /v1/code_execution (the old code_run
+// server tool on /v1/messages was retired 26 Dec 2026; the internal module
+// keeps the code_run name). The owner's decisions D1–D12 (1 Dec 2026) are in
 // foldrun-infra docs/platform-tools-plan.md; in short:
 //
 //   gateway: input checked · Idempotency-Key found or claimed · the worst
@@ -567,7 +568,7 @@ export async function dropHeldCodeJob(id: string): Promise<void> {
 
 /** The server tool's turn was cut off (D5): a call not begun never starts
  *  (free); one running is stopped by its worker and charged the seconds the
- *  worker saw it run. POST and GET /v1/code never cancel: a caller that leaves
+ *  worker saw it run. POST and GET /v1/code_execution never cancel: a caller that leaves
  *  only stops waiting, and the answer waits under its id (no cancel route in v1). */
 export async function cancelCodeJob(id: string): Promise<void> {
   if (!databaseEnabled()) {

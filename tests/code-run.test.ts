@@ -598,13 +598,10 @@ test("exec returns the meter's credit refusal when the hold fails", async (t) =>
   }
 });
 
-test("server tool: code_run_20261201 is offered as code_run, one paid run a turn by default, max_uses at most 10, no domain lists", () => {
-  const cfg = st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run" }] } as never);
-  assert.equal(cfg?.[0]?.kind, "code");
-  assert.equal(st.CODE_DEFAULT_USES, 1);
-  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run", max_uses: 11 }] } as never), /at most 10/);
-  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run", allowed_domains: ["a.com"] }] } as never), /no domain lists/);
-  assert.ok(st.advertisedServerToolTypes().includes("code_run_20261201"));
+test("server tool: code_run is RETIRED at /v1/messages (owner, 26 Dec 2026) — callers use code_execution (REST: POST /v1/code_execution); the engine stays", () => {
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run" }] } as never), /code_run_20261201 is not offered/);
+  assert.ok(!st.advertisedServerToolTypes().includes("code_run_20261201"));
+  assert.ok(st.advertisedServerToolTypes().includes("code_execution_20260521"), "code_execution is the code tool now");
 });
 
 test("an Idempotency-Key's fingerprint is over what the caller asked: the console's default moving never turns a retry into a 422", () => {

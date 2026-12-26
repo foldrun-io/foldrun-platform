@@ -161,8 +161,11 @@ test("a search sees the account's advertised tools except removed and caller-own
     const messages = [user, system(change("tool_removal", "web_fetch"))];
     const { blocks } = await post({ ...base, tools: [own], messages });
     const found = (blocks[1].content as Json).tool_references as Json[];
+    // code_run is retired (owner, 26 Dec 2026); code_execution is a caller-run
+    // tool, never a deferred foldrun one, so the code-run flag no longer adds a
+    // name to this list either way.
     assert.deepEqual(found.map((t) => t.tool_name), [
-      "web_browse", "model_debate", "code_review", "file_extract", "file_generate", "docs_read", ...(enabled ? ["code_run"] : []),
+      "web_browse", "model_debate", "code_review", "file_extract", "file_generate", "docs_read",
     ]);
     assert.equal(blocks[2].type, "tool_use");
     assert.deepEqual(queries, []);

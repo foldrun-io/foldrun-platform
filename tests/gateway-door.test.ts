@@ -4969,7 +4969,7 @@ test("Messages validates dated tools, names and beta headers before routing or d
     [{ ...web, user_location: { type: "approximate", country: "ZZ" } }, /user_location.country/],
   ];
   for (const [name, date] of Object.entries({ web_browse: "20251125", file_extract: "20261129", docs_read: "20261201",
-    code_run: "20261201", model_debate: "20261127", code_review: "20261127" })) {
+    model_debate: "20261127", code_review: "20261127" })) {
     bad.push([{ type: name + "_20990101", name }, /tools\.1\.type/], [{ type: name + "_" + date, name: "wrong" }, /tools\.1\.name/]);
   }
   for (const [tool, pattern] of bad) {

@@ -119,7 +119,7 @@ function fileRefIn(root: unknown, rootPath: string): string | null {
 
 /** The refusal's message: names the field, never the caller's value. */
 export function providerStateMessage(field: string): string {
-  if (field.endsWith("(a container_upload block)")) return `${field} requires a code execution environment. Use foldrun’s code_run tool to run code.`;
+  if (field.endsWith("(a container_upload block)")) return `${field} requires a code execution environment. Use foldrun’s code_execution tool to run code.`;
   return `foldrun's models: ${field} refers to files, containers, MCP servers or earlier messages kept, which are not supported here. Send the content inside the request instead`;
 }
 
