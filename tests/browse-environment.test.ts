@@ -131,6 +131,13 @@ test("the page, a new tab and their workers read every setting back", { skip: re
   }
 });
 
+test("print stays on with the live view open and across sites", { skip: real }, async () => {
+  const read = [{ eval: "'RT=' + matchMedia('print').matches" }, { goto: `${base.replace("127.0.0.1", "localhost")}/two` }, { eval: "'RT=' + matchMedia('print').matches" }];
+  const { code, out } = await browse(["--url", `${base}/`, "--engine", "chrome", "--environment", '{"media":"print"}', "--actions", JSON.stringify(read)], { FOLDRUN_LIVE_URL: `${base}/live` });
+  assert.equal(code, 0, out);
+  assert.deepEqual([...out.matchAll(/action \d+: eval → "RT=(\w+)"/g)].map((m) => m[1]), ["true", "true"], out);
+});
+
 test("the call beats the identity, which beats the block", { skip: real }, async () => {
   const { out } = await browse(["--url", `${base}/`, "--engine", "chrome", "--identity", "p", "--environment", '{"scale":2}', "--js", "[innerWidth, devicePixelRatio, 'ontouchstart' in window]"], {
     FOLDRUN_BROWSER_ENVIRONMENT: '{"screen":"500x500","touch":true}', FOLDRUN_BROWSER_IDENTITIES: '{"p":{"environment":"{\\"screen\\":\\"600x600\\",\\"scale\\":3}"}}',
