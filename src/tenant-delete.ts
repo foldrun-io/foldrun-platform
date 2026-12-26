@@ -24,7 +24,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { withFencedLock, assertFence, type Fence } from "./fenced-lock.ts";
-import { orm, databaseEnabled } from "./db.ts";
+import { orm, ormRequired, databaseEnabled } from "./db.ts";
 import { organizationDeletions, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteOrganizationRepos } from "./organization-repo.ts";
 import { deleteModelChoice } from "./model-choice.ts";
@@ -404,6 +404,8 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
   // By whether there is a database, not by which backend is selected now:
   // rows written before FOLDRUN_RECORDS=files must not outlive the account.
   if (databaseEnabled()) await step("records", () => deleteTenantRecords(tenant));
+  // Rows with no module of their own to sweep them (security review, 26 Dec 2026).
+  if (databaseEnabled()) await step("leftovers", () => deleteTenantLeftovers(tenant));
   // Its end customers tracked for the plan (tracked-customers.ts), with the
   // import's checkpoints: a name given again starts afresh.
   await step("tracking", () => deleteTenantTracking(tenant));
@@ -456,6 +458,21 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
   if (!databaseEnabled()) await step("people-files", () => Object.assign(report, sweepPeopleFiles(tenant)));
   delete report.completed;
   return report;
+}
+
+/** The assistant's chats and waiting turns, its rules for end customers, its saved apps and connections, the AI
+ *  apps its people let in, its secrets' checks and its restore requests. A table with a tenant that no step
+ *  deletes fails tests/tenant-delete-every-table-db.test.ts. */
+const LEFTOVERS = [
+  "assistant_conversations", "assistant_jobs", "customer_blocks", "customer_limits", "secret_health", "restore_requests",
+  "oauth_clients", "oauth_connections", "oauth_pending", "mcp_oauth_grants",
+];
+async function deleteTenantLeftovers(tenant: string): Promise<void> {
+  await ormRequired().transaction(async (t) => {
+    for (const table of LEFTOVERS) await t.execute(sql`DELETE FROM ${sql.raw(table)} WHERE tenant = ${tenant}`);
+    // Codes and tokens are the install's rows: the organization is inside the record.
+    await t.execute(sql`DELETE FROM mcp_oauth_tokens WHERE record->>'tenant' = ${tenant}`);
+  });
 }
 
 const serviceAccountFiles = () => (fs.existsSync(dataRoot()) ? fs.readdirSync(dataRoot()).filter((n) => /^service-accounts\.json(\.imported-.*)?$/.test(n)) : []);
