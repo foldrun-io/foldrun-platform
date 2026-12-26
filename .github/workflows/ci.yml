@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
       - name: install (no scripts) — this repo and its nested apps
         run: for d in . */; do [ -f "$d/package-lock.json" ] && [ "$d" != node_modules/ ] && (cd "$d" && npm ci --ignore-scripts --no-audit --no-fund); done; true
       - name: security gate
@@ -87,8 +87,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Full matrix on push to main; the supported floor only on PRs (FOL-62).
-        node: ${{ github.event_name == 'pull_request' && fromJSON('["22"]') || fromJSON('["22", "24"]') }}
+        # What the images run (26) on every change; the supported floor too on push to main (FOL-62).
+        node: ${{ github.event_name == 'pull_request' && fromJSON('["26"]') || fromJSON('["22", "26"]') }}
     # What FOLDRUN_TEST_DATABASE_URL and FOLDRUN_TEST_REDIS_URL point at.
     # Health-checked, so the job starts only once both answer.
     services:
@@ -169,7 +169,7 @@ jobs:
       # `playwright run-server` mid-call (FOLDRUN_TEST_PLAYWRIGHT). The
       # version the runner image pins (gallery.ts); one Node leg is enough.
       - name: playwright for the browser-pod test
-        if: matrix.node == '22'
+        if: matrix.node == '26'
         working-directory: ${{ runner.temp }}
         run: |
           mkdir -p pw && cd pw
@@ -239,7 +239,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.changed.outputs.run == 'true'
         with:
-          node-version: "22"
+          node-version: "26"
       # LibreOffice for the document skills' recalculation and render checks
       # (FOL-621): the skills tell an agent to use it when it is there, so
       # the test runs those paths for real instead of their fallbacks.

@@ -18,7 +18,9 @@ const url = process.env.FOLDRUN_TEST_DATABASE_URL;
 const first = process.env.NODE_TEST_CONTEXT !== undefined && !process.env.FOLDRUN_TEST_DB_CHOSEN;
 
 // pg-pool's own allowExitOnIdle, for every pool a test file opens: a connection nobody is using holds no process open.
-if (process.env.NODE_TEST_CONTEXT !== undefined) {
+// Not on Node 22: its test runner does not keep the process up while a test waits (the dev build of 26 Dec 2026 lost
+// 49 tests that way); from Node 24 it does.
+if (process.env.NODE_TEST_CONTEXT !== undefined && Number(process.versions.node.split(".")[0]) >= 24) {
   const connect = pg.Pool.prototype.connect;
   pg.Pool.prototype.connect = function (...args) {
     this.options.allowExitOnIdle = true;
