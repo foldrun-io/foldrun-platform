@@ -48,6 +48,17 @@ export interface WaitlistEntry {
   joinedAt: string | null;
   /** The language its mail is written in: the sign-up page's when it joined. */
   locale: WaitlistLocale;
+  /** Where the person joined from (owner, 26 Dec 2026): the full client IP and
+   *  the two-letter country, read from the edge. NULL when it was not known. */
+  ip: string | null;
+  country: string | null;
+}
+
+/** Where a sign-up, login or waiting-list join came from: the client's IP and
+ *  two-letter country, as the edge gave them. Either may be null. */
+export interface Origin {
+  ip?: string | null;
+  country?: string | null;
 }
 
 export type WaitlistLocale = "en" | "fa";
@@ -96,7 +107,10 @@ function readFile(): SeatsFile {
   const all = JSON.parse(raw) as Partial<SeatsFile>;
   if (!all || typeof all !== "object" || typeof all.seats !== "object" || !Array.isArray(all.waitlist)) throw new Error(`${file()} is not the sign-up seats file`);
   const refills = all.refills && typeof all.refills === "object" && !Array.isArray(all.refills) ? all.refills : {};
-  return { seats: all.seats ?? {}, waitlist: all.waitlist.map((e) => ({ ...e, locale: localeOf(e.locale) })), refills };
+  // Normalise every reader's entry so an upgraded file-backed install reads
+  // like a migrated Postgres one: older rows have no ip/country (Codex, 26 Dec
+  // 2026), so default both to null to honour the `string | null` contract.
+  return { seats: all.seats ?? {}, waitlist: all.waitlist.map((e) => ({ ...e, locale: localeOf(e.locale), ip: e.ip ?? null, country: e.country ?? null })), refills };
 }
 
 const writeFile = (all: SeatsFile) => writeFileWhole(file(), JSON.stringify(all));
@@ -437,6 +451,8 @@ function entryOf(row: typeof signupWaitlist.$inferSelect): WaitlistEntry {
     invitedAt: row.invitedAt ? row.invitedAt.toISOString() : null,
     joinedAt: row.joinedAt ? row.joinedAt.toISOString() : null,
     locale: localeOf(row.locale),
+    ip: row.ip ?? null,
+    country: row.country ?? null,
   };
 }
 
@@ -446,11 +462,11 @@ function entryOf(row: typeof signupWaitlist.$inferSelect): WaitlistEntry {
  * answer never says whether an address is listed). `place` counts the
  * entries still waiting ahead of it, from 1.
  */
-export async function joinWaitlist(brand: Brand, rawEmail: string, locale: WaitlistLocale = "en"): Promise<{ added: boolean; place: number; entry: WaitlistEntry }> {
+export async function joinWaitlist(brand: Brand, rawEmail: string, locale: WaitlistLocale = "en", origin: Origin = {}): Promise<{ added: boolean; place: number; entry: WaitlistEntry }> {
   assertBrand(brand);
   const email = waitlistEmail(rawEmail);
   if (!email) throw Object.assign(new Error("that is not an email address"), { status: 400 });
-  const fresh: WaitlistEntry = { id: `wl_${crypto.randomBytes(9).toString("base64url")}`, brand, email, createdAt: new Date().toISOString(), status: "waiting", invitedAt: null, joinedAt: null, locale: localeOf(locale) };
+  const fresh: WaitlistEntry = { id: `wl_${crypto.randomBytes(9).toString("base64url")}`, brand, email, createdAt: new Date().toISOString(), status: "waiting", invitedAt: null, joinedAt: null, locale: localeOf(locale), ip: origin.ip ?? null, country: origin.country ?? null };
   if (!databaseEnabled()) {
     return withDataLock(() => {
       const all = readFile();
@@ -467,7 +483,7 @@ export async function joinWaitlist(brand: Brand, rawEmail: string, locale: Waitl
   const d = ormRequired();
   const ins = await d
     .insert(signupWaitlist)
-    .values({ id: fresh.id, brand, email, createdAt: new Date(fresh.createdAt), status: "waiting", locale: fresh.locale })
+    .values({ id: fresh.id, brand, email, createdAt: new Date(fresh.createdAt), status: "waiting", locale: fresh.locale, ip: fresh.ip, country: fresh.country })
     .onConflictDoNothing({ target: [signupWaitlist.brand, signupWaitlist.email] })
     .returning();
   const row = ins[0] ?? (await d.select().from(signupWaitlist).where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email))).limit(1))[0];

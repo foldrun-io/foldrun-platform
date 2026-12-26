@@ -296,6 +296,12 @@ export const signupWaitlist = pgTable(
     joinedAt: timestamp("joined_at", { withTimezone: true }),
     /** The language its mail is written in: the sign-up page's when it joined (en | fa). */
     locale: text("locale").notNull().default("en"),
+    /** Where the person joined the waiting list from (owner, 26 Dec 2026): the
+     *  full client IP (Cloudflare's CF-Connecting-IP, behind our edge) and the
+     *  two-letter country (CF-IPCountry). Operator-only. NULL on rows from
+     *  before this, or when the edge gave no value. */
+    ip: text("ip"),
+    country: text("country"),
   },
   (t) => [uniqueIndex("signup_waitlist_brand_email_idx").on(t.brand, t.email), index("signup_waitlist_brand_created_idx").on(t.brand, t.createdAt)],
 );
@@ -472,6 +478,18 @@ export const users = pgTable(
      *  password reset, as passkeys are. */
     phone: text("phone"),
     phoneVerifiedAt: timestamp("phone_verified_at", { withTimezone: true }),
+    /** Where the account was created from, and where it last signed in from
+     *  (owner, 26 Dec 2026): the full client IP (Cloudflare's CF-Connecting-IP,
+     *  trusted only behind our edge) and the two-letter country (CF-IPCountry).
+     *  The signup pair is kept for the account's life; the last-login pair is
+     *  overwritten on every sign-in, so only the most recent login is kept.
+     *  Operator-only, shown in the console; never on a customer surface. NULL
+     *  on rows from before this, or when the edge gave no value. */
+    signupIp: text("signup_ip"),
+    signupCountry: text("signup_country"),
+    lastLoginIp: text("last_login_ip"),
+    lastLoginCountry: text("last_login_country"),
+    lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
   },
   (t) => [uniqueIndex("users_email_idx").on(sql`lower(${t.email})`), index("users_tenant_idx").on(t.tenant), uniqueIndex("users_phone_idx").on(t.phone)],
 );
