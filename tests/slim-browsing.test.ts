@@ -173,9 +173,9 @@ test("the reconnect backoff waits for real, and each pod log line says when it h
   // The run stamps them when the driver reads the log, after the call; the
   // tries themselves are apart by the backoff, which `at` now shows.
   const { dir, env, stamped } = setup([{ state: "unreachable", error: "ECONNREFUSED" }], { FOLDRUN_BROWSER_RECONNECT_MS: "200,300,400" });
-  const t0 = Date.now();
+  const t0 = performance.now();
   browse(env, dir);
-  assert.ok(Date.now() - t0 >= 900, "200 + 300 + 400 ms of waiting");
+  assert.ok(performance.now() - t0 >= 900, "200 + 300 + 400 ms of waiting");
   const at = stamped().map((e) => Date.parse(e.at));
   assert.equal(at.length, 4);
   assert.ok(at[1] - at[0] >= 250, `try 2 came ${at[1] - at[0]} ms after try 1`);

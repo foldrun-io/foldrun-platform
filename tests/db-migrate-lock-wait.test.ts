@@ -56,9 +56,9 @@ if (!shared) {
     await holder.connect();
     try {
       await holder.query("SELECT pg_advisory_lock(727314159)");
-      const t0 = Date.now();
+      const t0 = performance.now();
       const err = await migrate().then(() => null, (e: unknown) => e);
-      const waited = Date.now() - t0;
+      const waited = performance.now() - t0;
       assert.ok(err, "gave up instead of waiting for ever");
       assert.equal(transientReason(err), "lock_wait", String((err as Error).message));
       assert.ok(waited >= 350 && waited < 5000, `waited ${waited} ms`);
