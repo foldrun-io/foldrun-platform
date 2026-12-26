@@ -25,6 +25,7 @@ import path from "node:path";
 import { and, asc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
+import { setting } from "./settings.ts";
 import { signupRefill, signupSeats, signupWaitlist } from "./schema.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { isBrand, type Brand } from "./team-brand.ts";
@@ -680,4 +681,45 @@ export async function markJoined(brand: Brand, rawEmail: string, db?: Db, opts: 
   if (was.status !== "invited" || opts.usedOffer) return false;
   const back = await d.update(signupSeats).set({ seatsLeft: sql`${signupSeats.seatsLeft} + 1`, updatedAt: new Date() }).where(eq(signupSeats.brand, brand)).returning({ n: signupSeats.seatsLeft });
   return back.length > 0;
+}
+
+/**
+ * Forget where a waiting-list entry joined from once we no longer need it
+ * (owner/Codex, 26 Dec 2026): a person who never signs up has no account to
+ * delete, so their IP would sit for ever. The daily retention pass (queue.ts
+ * → retention.ts) clears `ip` and `country` on every entry that has joined, or
+ * is older than `signup.waitlist_origin_retention_days` (default 90). The row
+ * itself — email, dates, status — stays, for seat accounting and dedupe; only
+ * the location is dropped. 0 days keeps it for ever. Returns how many rows were
+ * cleared.
+ */
+export async function forgetStaleWaitlistOrigins(now = new Date()): Promise<number> {
+  const days = Number(setting("signup.waitlist_origin_retention_days"));
+  const cutoff = Number.isFinite(days) && days > 0 ? new Date(now.getTime() - days * 86_400_000) : null;
+  const stale = (createdAt: string, status: WaitlistStatus) => status === "joined" || (cutoff !== null && Date.parse(createdAt) < cutoff.getTime());
+  if (!databaseEnabled()) {
+    return withDataLock(() => {
+      if (!fs.existsSync(file())) return 0;
+      const all = readFile();
+      let n = 0;
+      for (const e of all.waitlist) {
+        if ((e.ip !== null || e.country !== null) && stale(e.createdAt, e.status)) {
+          e.ip = null;
+          e.country = null;
+          n++;
+        }
+      }
+      if (n) writeFile(all);
+      return n;
+    });
+  }
+  const staleSql = cutoff !== null
+    ? sql`(${signupWaitlist.status} = 'joined' OR ${signupWaitlist.createdAt} < ${cutoff.toISOString()}::timestamptz)`
+    : sql`${signupWaitlist.status} = 'joined'`;
+  const cleared = await ormRequired()
+    .update(signupWaitlist)
+    .set({ ip: null, country: null })
+    .where(sql`${staleSql} AND (${signupWaitlist.ip} IS NOT NULL OR ${signupWaitlist.country} IS NOT NULL)`)
+    .returning({ id: signupWaitlist.id });
+  return cleared.length;
 }
