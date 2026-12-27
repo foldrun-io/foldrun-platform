@@ -40,6 +40,8 @@ test("input: a bash command within 64 KB; size small|large|heavy; timeout 1..900
     [{}, {}], [{ command: "" }, {}], [{ command: "x", env: { A: "1" } }, {}], [{ command: "a\0b" }, {}], [{ command: "x".repeat(64 * 1024 + 1) }, {}],
     [{ command: "x" }, { size: "huge" }], [{ command: "x" }, { timeout_s: 901 }], [{ command: "x" }, { timeout_s: 1.5 }], [{ command: "x" }, { network: true }],
   ] as [unknown, unknown][]) assert.ok("error" in cj.checkCodeInput(i, o), JSON.stringify([i, o]));
+  // A refusal names the tool the caller used, never the retired code_run (owner, 26 Dec 2026).
+  for (const r of [cj.checkCodeInput({ code: "print(1)" }), cj.checkCodeInput({ command: "ls" }, { cpu: 2 })]) assert.match("error" in r ? r.message : "", /code_execution/);
 });
 
 // ---------------------------------------------------------------- money

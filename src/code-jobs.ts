@@ -153,14 +153,14 @@ export function checkCodeInput(rawInput: unknown, rawOptions: unknown = {}): { i
   const bad = (message: string) => ({ error: "invalid_tool_input" as const, message });
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return bad("input is {command}");
   const i = rawInput as Record<string, unknown>;
-  for (const k of Object.keys(i)) if (k !== "command") return bad(`${k} is not a field of code_run's input: it takes command`);
+  for (const k of Object.keys(i)) if (k !== "command") return bad(`${k} is not a field of code_execution's input: it takes command`);
   if (typeof i.command !== "string" || !i.command.trim()) return bad("command is the bash script to run");
   if (i.command.includes("\0")) return bad("command holds a NUL byte");
   if (Buffer.byteLength(i.command, "utf8") > CODE_LIMITS.commandMax) return bad(`command is at most ${CODE_LIMITS.commandMax / 1024} KB`);
   const o = rawOptions ?? {};
   if (typeof o !== "object" || Array.isArray(o)) return bad("options is {size, timeout_s}");
   const opts = o as Record<string, unknown>;
-  for (const k of Object.keys(opts)) if (k !== "size" && k !== "timeout_s") return bad(`${k} is not an option of code_run: it takes size and timeout_s`);
+  for (const k of Object.keys(opts)) if (k !== "size" && k !== "timeout_s") return bad(`${k} is not an option of code_execution: it takes size and timeout_s`);
   const size = opts.size ?? "small";
   if (size !== "small" && size !== "large" && size !== "heavy") return bad("size is small, large or heavy");
   const t = codeTimeouts();
