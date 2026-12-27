@@ -130,8 +130,8 @@ import { stageRunInputs } from "../../foldrun-core/src/storage.ts";
 import { INPUTS_DIR, stagedLine } from "../../foldrun-core/src/run-inputs.ts";
 import { textBesideInputs } from "../../foldrun-core/src/input-text.ts";
 import { platform as corePlatform } from "../../foldrun-core/src/platform.ts";
+import { kubectl } from "./kubectl.ts";
 
-const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 const namespace = () => process.env.FOLDRUN_K8S_NAMESPACE ?? "foldrun-runs";
 /**
  * The claim backing the dependency cache, in the *run* namespace — PVCs are

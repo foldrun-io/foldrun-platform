@@ -29,6 +29,7 @@ import { RUNTIME_CACHE, SHARED_RUNTIMES } from "../../foldrun-core/src/run-conta
 import { fingerprint, RUNTIME_FROM_STORE, safeTenantSegment, type RuntimeSpec } from "../../foldrun-core/src/runtime.ts";
 import { db } from "./db.ts";
 import { setting } from "./settings.ts";
+import { kubectl } from "./kubectl.ts";
 
 /** The shared layer's scope: no account. */
 export const SHARED_SCOPE = "";
@@ -118,7 +119,6 @@ async function dropRow(tenant: string, variant: string, kind: Kind, ref: string)
 
 // ---------------------------------------------------------------- the pod's side
 
-const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 
 /** Where things are in the pod, and who the step runs as. A test points these
  *  at a temp directory and runs the shell here. */

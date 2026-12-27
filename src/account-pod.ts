@@ -58,6 +58,7 @@ import { markDelete, markList, markPut, marksInDatabase } from "./marks.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { sizeOf, type PodSize, type ServicePodKind } from "./pod-sizes.ts";
+import { kubectl } from "./kubectl.ts";
 
 export const ACCOUNT_LABEL = "foldrun.io/account";
 export const LAST_USED = "foldrun.io/last-used";
@@ -86,7 +87,6 @@ export function pricingOf(text: string | undefined): PriceSnapshot | null {
 /** The label every run pod carries; the source side of each policy. */
 export const RUN_APP = "foldrun-run";
 
-export const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 export const namespace = () => process.env.FOLDRUN_K8S_NAMESPACE ?? "foldrun-runs";
 
 /** The RuntimeClass every pod that runs model-directed code asks for. FAILS
