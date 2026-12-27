@@ -170,14 +170,23 @@ function du(dir: string): number {
   return total;
 }
 
+/** What a step's calls through the gateway cost: never those on the
+ *  organization's own key, or on the operator's, which the run's charge holds. */
+function gatewayCost(s: RunRecord["steps"][number]): number {
+  const through = (x: { supply?: string; meteredAtDoor?: boolean }) => x.supply === "foldrun" || x.meteredAtDoor === true;
+  const tries = s.tries ?? [];
+  if (tries.some((t) => t.supply)) return tries.reduce((n, t) => n + (through(t) ? t.costUsd ?? 0 : 0), 0);
+  return through(s) ? s.costUsd ?? 0 : 0;
+}
+
 /** What a run's model calls were charged, per agent: by what each agent's
- *  steps cost, else as the run's own charge was shared. Empty when nothing
+ *  calls through the gateway cost, else as the run's own charge was shared. Empty when nothing
  *  says, so the amount is left out of the agents rather than guessed. */
 function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}): Record<string, number> {
   const costs: Record<string, number> = {};
   for (const s of run?.steps ?? []) {
     if ((s.status !== "completed" && s.status !== "failed") || s.carriedFrom || s.reusedFrom) continue;
-    costs[s.agent] = (costs[s.agent] ?? 0) + Math.max(0, s.costUsd ?? 0);
+    costs[s.agent] = (costs[s.agent] ?? 0) + Math.max(0, gatewayCost(s));
   }
   const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
   const weights = sum(costs) > 0 ? costs : charged;
@@ -482,6 +491,7 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
 
   const book = await readLedger(tenant);
   const runLines = new Map(book.filter((e) => e.kind === "run" && e.runId).map((e) => [e.runId!, e]));
+  const withCalls = new Set(book.filter((e) => isRunModelLine(e) && spentUsd(e) > 0).map((e) => e.runId!));
   for (const e of book) {
     // A run's calls through the gateway are lines that name only the run: the
     // run's own line says whose they are. None yet: it is still running, and
@@ -496,7 +506,9 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     const usd = spentUsd(e);
     const stepLine = isRunStepLine(e) && usd > 0;
     const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
-    if (!calls && !stepLine && !potFinal && (e.kind !== "run" || !(usd > 0))) continue;
+    // A run charged nothing itself still counts as one when its calls were.
+    const callsOnly = e.kind === "run" && !!e.runId && withCalls.has(e.runId);
+    if (!calls && !stepLine && !potFinal && !callsOnly && (e.kind !== "run" || !(usd > 0))) continue;
     const runs = e.kind === "run" ? 1 : 0;
     if (scope !== null && (!of.workspace || !scope.includes(of.workspace))) continue;
     const at = new Date(e.t);
@@ -517,9 +529,9 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     const ws = of.workspace ?? "?";
     if (of.flow) add(byFlow, `${ws}/${of.flow}`, period, usd, runs);
     else unattributedUsd += usd;
-    // The run's record says what each agent's calls cost; only asked when there is more than one.
-    const several = calls && of.workspace && Object.keys(of.agents ?? {}).length > 1;
-    const agents = calls ? callShares(usd, several ? readRun(tenant, of.workspace!, e.runId!) : null, of.agents) : e.agents ?? {};
+    // The run's record says what each agent's calls cost; not asked when the charge names one agent.
+    const ask = calls && of.workspace && Object.keys(of.agents ?? {}).length !== 1;
+    const agents = calls ? callShares(usd, ask ? readRun(tenant, of.workspace!, e.runId!) : null, of.agents) : e.agents ?? {};
     for (const [agent, share] of Object.entries(agents)) {
       add(byAgent, `${ws}/${agent}`, period, share, 0);
     }
