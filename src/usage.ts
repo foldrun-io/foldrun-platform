@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listWorkspaces, listRuns, readRun, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
-import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd } from "./ledger.ts";
+import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
@@ -88,10 +88,14 @@ export interface AccountUsage extends UsageBreakdowns {
 
 /** A bucket being filled: `callsUsd` is what the gateway charged its runs'
  *  model and tool calls, which a step's own cost leaves out (billedTokenCost). */
-type Tally = UsageBucket & { callsUsd: number };
+type Tally = UsageBucket & { callsUsd: number; codeUsd: number };
+/** The gateway's charge of a run: its model and tool calls, and its code_run
+ *  calls, which are compute. */
+type Calls = { models: number; code: number };
+const NO_CALLS: Calls = { models: 0, code: 0 };
 
 const bucket = (): Tally => ({
-  callsUsd: 0,
+  callsUsd: 0, codeUsd: 0,
   runs: 0, steps: 0, tokenCostUsd: 0, inputTokens: 0, outputTokens: 0,
   cacheReadTokens: 0, cacheWriteTokens: 0, measuredInputTokens: 0, cacheHitRate: null,
   computeSecs: 0, cpuSecs: 0, gibSecs: 0, diskGibSecs: 0, listUsd: 0, modelUsd: 0, platformUsd: 0,
@@ -130,9 +134,10 @@ function addTokens(b: UsageBucket, t: TokenUsage | null | undefined) {
   b.cacheWriteTokens += t.cacheWrite ?? 0;
   b.measuredInputTokens += t.input;
 }
-function addRun(b: Tally, run: RunRecord, fallback: { cpus: number; memoryGiB: number }, callsUsd = 0) {
+function addRun(b: Tally, run: RunRecord, fallback: { cpus: number; memoryGiB: number }, calls: Calls = NO_CALLS) {
   b.runs += 1;
-  b.callsUsd += callsUsd;
+  b.callsUsd += calls.models;
+  b.codeUsd += calls.code;
   for (const s of run.steps) {
     if (s.status !== "completed" && s.status !== "failed") continue;
     if (s.carriedFrom || s.reusedFrom) continue; // ran — and was counted — in another run (or a kept answer stood in, FOL-668)
@@ -190,14 +195,13 @@ function callShares(usd: number, run: RunRecord | null, charged: Record<string, 
   }
   const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
   const weights = sum(costs) > 0 ? costs : charged;
-  const total = sum(weights);
-  return total > 0 ? Object.fromEntries(Object.entries(weights).map(([agent, w]) => [agent, (usd * w) / total])) : {};
+  return usd > 0 && sum(weights) > 0 ? splitMicro(usd, new Map(Object.entries(weights))) : {};
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
 
-function rounded({ callsUsd, ...b }: Tally): UsageBucket {
+function rounded({ callsUsd, codeUsd, ...b }: Tally): UsageBucket {
   return {
     ...b,
     tokenCostUsd: r6(b.tokenCostUsd),
@@ -208,7 +212,9 @@ function rounded({ callsUsd, ...b }: Tally): UsageBucket {
     diskGibSecs: r2(b.diskGibSecs),
     ...(() => {
       const p = billing().listPrice(b);
-      return { listUsd: micro(p.modelUsd + callsUsd + p.computeUsd), modelUsd: micro(p.modelUsd + callsUsd), platformUsd: p.computeUsd };
+      const modelUsd = micro(p.modelUsd + callsUsd);
+      const platformUsd = micro(p.computeUsd + codeUsd);
+      return { listUsd: micro(modelUsd + platformUsd), modelUsd, platformUsd };
     })(),
   };
 }
@@ -244,9 +250,13 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const workspaces: WorkspaceUsage[] = [];
   const current = new Set<string>();
   // What each run's calls through the gateway were charged: lines of their own.
-  const calls = new Map<string, number>();
+  const calls = new Map<string, Calls>();
   for (const e of await readLedger(tenant)) {
-    if (isRunModelLine(e)) calls.set(e.runId!, (calls.get(e.runId!) ?? 0) + spentUsd(e));
+    if (!isRunModelLine(e)) continue;
+    const usd = spentUsd(e);
+    const code = (e.split?.computeUsd ?? 0) + (e.split?.covered?.computeUsd ?? 0) > 0 ? usd : 0; // a line is all code_run or none of it
+    const was = calls.get(e.runId!) ?? NO_CALLS;
+    calls.set(e.runId!, { models: was.models + usd - code, code: was.code + code });
   }
 
   for (const ws of listWorkspaces(tenant)) {
@@ -258,9 +268,9 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
     for (const run of listRuns(tenant, ws.name)) {
       if (run.billingOrigin && run.billingOrigin !== tenant) continue;
       current.add(run.id);
-      const callsUsd = calls.get(run.id) ?? 0;
-      addRun(wsBucket, run, limits, callsUsd);
-      addRun((byFlow[run.flow] ??= bucket()), run, limits, callsUsd);
+      const ofRun = calls.get(run.id) ?? NO_CALLS;
+      addRun(wsBucket, run, limits, ofRun);
+      addRun((byFlow[run.flow] ??= bucket()), run, limits, ofRun);
       // Steps attribute to their agent; the run count on an agent bucket
       // means "runs this agent took part in".
       const seen = new Set<string>();
@@ -279,7 +289,8 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
         a.gibSecs += secs * lim.memoryGiB;
         a.diskGibSecs += secs * lim.diskGiB;
       }
-      if (callsUsd > 0) for (const [agent, usd] of Object.entries(callShares(callsUsd, run))) (byAgent[agent] ??= bucket()).callsUsd += usd;
+      for (const [agent, usd] of Object.entries(callShares(ofRun.models, run))) (byAgent[agent] ??= bucket()).callsUsd += usd;
+      for (const [agent, usd] of Object.entries(callShares(ofRun.code, run))) (byAgent[agent] ??= bucket()).codeUsd += usd;
     }
 
     const dir = workspaceDir(tenant, ws.name);
@@ -298,6 +309,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
     totals.steps += wsBucket.steps;
     totals.tokenCostUsd += wsBucket.tokenCostUsd;
     totals.callsUsd += wsBucket.callsUsd;
+    totals.codeUsd += wsBucket.codeUsd;
     totals.inputTokens += wsBucket.inputTokens;
     totals.outputTokens += wsBucket.outputTokens;
     totals.cacheReadTokens += wsBucket.cacheReadTokens;
@@ -320,7 +332,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const accountWide = (opts.workspaces ?? null) === null;
   if (accountWide) {
     for (const run of await historicalMoveUsage(tenant)) {
-      if (!current.has(run.id)) addRun(totals, run, limits, calls.get(run.id) ?? 0);
+      if (!current.has(run.id)) addRun(totals, run, limits, calls.get(run.id));
     }
   }
   // The storage meter has one measure (storage-measure.ts): the directory

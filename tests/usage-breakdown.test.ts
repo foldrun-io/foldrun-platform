@@ -260,14 +260,18 @@ test("a project's, a flow's and an agent's models figure holds what the gateway 
   fs.writeFileSync(path.join(root, "calls/ledger.jsonl"), JSON.stringify(own) + "\n" + JSON.stringify({
     t, kind: "adjustment", reason: "usage", usd: 0, runId: "run-two", key: "model:a",
     split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, covered: { modelUsd: 0.4, computeUsd: 0, networkUsd: 0 } },
+  }) + "\n" + JSON.stringify({
+    // code_run's line is compute, not a model's.
+    t, kind: "adjustment", reason: "usage", usd: -0.04, runId: "run-two", key: "model:b", split: { modelUsd: 0, computeUsd: 0.04, networkUsd: 0 },
   }) + "\n");
   const u = await accountUsage("calls");
   const desk = u.workspaces[0]!;
-  assert.deepEqual([u.totals.modelUsd, desk.modelUsd, desk.listUsd, desk.byFlow.daily!.modelUsd], [0.4, 0.4, 0.4, 0.4]);
+  assert.deepEqual([u.totals.modelUsd, desk.modelUsd, desk.platformUsd, desk.listUsd, desk.byFlow.daily!.modelUsd], [0.4, 0.4, 0.04, 0.44, 0.4]);
   assert.deepEqual([desk.byAgent.writer!.modelUsd, desk.byAgent.editor!.modelUsd], [0.3, 0.1]);
   assert.equal(desk.byAgent["own-key"]!.modelUsd, 0);
   const h = await spendHistory("calls", 7);
-  assert.deepEqual(h.byFlow.map((f) => [f.name, f.totalUsd, f.runs]), [["desk/daily", 0.4, 1]]);
-  assert.deepEqual(h.byAgent.filter((a) => a.totalUsd > 0).map((a) => [a.name, a.totalUsd]), [["desk/writer", 0.3], ["desk/editor", 0.1]]);
+  assert.deepEqual(h.byFlow.map((f) => [f.name, f.totalUsd, f.runs]), [["desk/daily", 0.44, 1]]);
+  assert.deepEqual([h.modelUsd, h.platformUsd], [0.4, 0.04]);
+  assert.deepEqual(h.byAgent.filter((a) => a.totalUsd > 0).map((a) => [a.name, a.totalUsd]), [["desk/writer", 0.33], ["desk/editor", 0.11]]);
   assert.ok(!("callsUsd" in u.totals), "an inside figure, not part of the answer");
 });
