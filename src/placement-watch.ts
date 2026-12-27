@@ -33,8 +33,8 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { PlacementKind } from "../../foldrun-core/src/store.ts";
+import { kubectl } from "./kubectl.ts";
 
-const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 
 /** The pause before a watch that failed is opened again: doubling from the
  *  first to the most, back to the first once one has stayed open a while. */
