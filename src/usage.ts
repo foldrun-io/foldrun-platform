@@ -187,7 +187,8 @@ function gatewayCost(s: RunRecord["steps"][number]): number {
 }
 
 /** What a run's model calls were charged, per agent: by what each agent's
- *  calls through the gateway cost, else as the run's own charge was shared. Empty when nothing
+ *  calls through the gateway cost (a proportion: the total is exact, a tool
+ *  one agent alone called is shared too), else as the run's own charge was. Empty when nothing
  *  says, so the amount is left out of the agents rather than guessed. */
 function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}): Record<string, number> {
   const costs: Record<string, number> = {};
@@ -255,7 +256,9 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const current = new Set<string>();
   // What each run's calls through the gateway were charged: lines of their own.
   const calls = new Map<string, Calls>();
+  const charged = new Map<string, Record<string, number>>();
   for (const e of await readLedger(tenant)) {
+    if (e.kind === "run" && e.runId && e.agents) charged.set(e.runId, e.agents);
     if (!isRunModelLine(e)) continue;
     // At the price they were charged; one the operator waived, at what it lists at,
     // as the compute beside it is (the page says it is measured, not billed).
@@ -295,8 +298,8 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
         a.gibSecs += secs * lim.memoryGiB;
         a.diskGibSecs += secs * lim.diskGiB;
       }
-      for (const [agent, usd] of Object.entries(callShares(ofRun.models, run))) (byAgent[agent] ??= bucket()).callsUsd += usd;
-      for (const [agent, usd] of Object.entries(callShares(ofRun.code, run))) (byAgent[agent] ??= bucket()).codeUsd += usd;
+      for (const [agent, usd] of Object.entries(callShares(ofRun.models, run, charged.get(run.id)))) (byAgent[agent] ??= bucket()).callsUsd += usd;
+      for (const [agent, usd] of Object.entries(callShares(ofRun.code, run, charged.get(run.id)))) (byAgent[agent] ??= bucket()).codeUsd += usd;
     }
 
     const dir = workspaceDir(tenant, ws.name);
@@ -509,6 +512,11 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
 
   const book = await readLedger(tenant);
   const runLines = new Map(book.filter((e) => e.kind === "run" && e.runId).map((e) => [e.runId!, e]));
+  const records = new Map<string, RunRecord | null>(); // each read once: a run may have many such lines
+  const recordOf = (ws: string, id: string) => {
+    if (!records.has(id)) records.set(id, readRun(tenant, ws, id));
+    return records.get(id)!;
+  };
   const withCalls = new Set(book.filter((e) => isRunModelLine(e) && spentUsd(e) > 0).map((e) => e.runId!));
   for (const e of book) {
     // A run's calls through the gateway are lines that name only the run: the
@@ -549,7 +557,7 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     else unattributedUsd += usd;
     // The run's record says what each agent's calls cost; not asked when the charge names one agent.
     const ask = calls && of.workspace && Object.keys(of.agents ?? {}).length !== 1;
-    const agents = calls ? callShares(usd, ask ? readRun(tenant, of.workspace!, e.runId!) : null, of.agents) : e.agents ?? {};
+    const agents = calls ? callShares(usd, ask ? recordOf(of.workspace!, e.runId!) : null, of.agents) : e.agents ?? {};
     for (const [agent, share] of Object.entries(agents)) {
       add(byAgent, `${ws}/${agent}`, period, share, 0);
     }
