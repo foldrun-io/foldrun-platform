@@ -273,5 +273,10 @@ test("a project's, a flow's and an agent's models figure holds what the gateway 
   assert.deepEqual(h.byFlow.map((f) => [f.name, f.totalUsd, f.runs]), [["desk/daily", 0.44, 1]]);
   assert.deepEqual([h.modelUsd, h.platformUsd], [0.4, 0.04]);
   assert.deepEqual(h.byAgent.filter((a) => a.totalUsd > 0).map((a) => [a.name, a.totalUsd]), [["desk/writer", 0.33], ["desk/editor", 0.11]]);
+  // Waived: charged nothing, and still measured, as the compute beside it is.
+  fs.writeFileSync(path.join(root, "calls/ledger.jsonl"), JSON.stringify({
+    t, kind: "adjustment", reason: "usage", usd: 0, cost: 0.5, waived: ["models"], runId: "run-two", key: "model:c", split: { modelUsd: 0, computeUsd: 0, networkUsd: 0 },
+  }) + "\n");
+  assert.ok((await accountUsage("calls")).totals.modelUsd >= 0.5);
   assert.ok(!("callsUsd" in u.totals), "an inside figure, not part of the answer");
 });

@@ -53,7 +53,9 @@ export interface UsageBucket {
   diskGibSecs: number;
   /** What this usage lists at, at the install's rates: tokens with the
    *  margin plus the compute hold. What a customer would pay for the same
-   *  again — the ledger says what they did pay. */
+   *  again — the ledger says what they did pay. Calls through the gateway are
+   *  at the price each was charged: who pays sets it (a subscription's
+   *  credits buy Claude for less), so no list rate would be the same again. */
   listUsd: number;
   /** The same, in the two halves a customer asks about. On their own model
    *  key the first is zero and the second is the whole bill. */
@@ -195,7 +197,9 @@ function callShares(usd: number, run: RunRecord | null, charged: Record<string, 
   }
   const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
   const weights = sum(costs) > 0 ? costs : charged;
-  return usd > 0 && sum(weights) > 0 ? splitMicro(usd, new Map(Object.entries(weights))) : {};
+  if (!(usd > 0) || !(sum(weights) > 0)) return {};
+  const parts = splitMicro(usd, Object.values(weights));
+  return Object.fromEntries(Object.keys(weights).map((agent, i) => [agent, parts[i]!]));
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -253,8 +257,10 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const calls = new Map<string, Calls>();
   for (const e of await readLedger(tenant)) {
     if (!isRunModelLine(e)) continue;
-    const usd = spentUsd(e);
-    const code = (e.split?.computeUsd ?? 0) + (e.split?.covered?.computeUsd ?? 0) > 0 ? usd : 0; // a line is all code_run or none of it
+    // At the price they were charged; one the operator waived, at what it lists at,
+    // as the compute beside it is (the page says it is measured, not billed).
+    const usd = e.waived?.length ? (billing().modelChargeOf?.(e.cost ?? 0) ?? e.cost ?? 0) : spentUsd(e);
+    const code = (e.split?.computeUsd ?? 0) + (e.split?.covered?.computeUsd ?? 0) > 0 || e.waived?.includes("compute") ? usd : 0; // a line is all code_run or none of it
     const was = calls.get(e.runId!) ?? NO_CALLS;
     calls.set(e.runId!, { models: was.models + usd - code, code: was.code + code });
   }
