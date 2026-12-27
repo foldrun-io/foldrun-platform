@@ -49,6 +49,7 @@ data/
 /src/settings-hosted.ts
 /src/settings-partner.ts
 /src/partner-topups.ts
+/src/ir-rate.ts
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
@@ -60,6 +61,7 @@ data/
 /src/claude-discovery.ts
 /src/new-claude.ts
 /tests/new-claude.test.ts
+/tests/ir-rate.test.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
 /tests/subscription-runs-credits.test.ts

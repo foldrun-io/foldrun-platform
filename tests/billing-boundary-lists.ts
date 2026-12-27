@@ -34,6 +34,7 @@ export const PRIVATE = new Set([
   "model-settle",
   "partner-topups",
   "settings-partner",
+  "ir-rate",
   "login-pool",
   "coding-plans",
   "plan-allowance",
@@ -66,6 +67,7 @@ export const isPrivate = (name: string): boolean => PRIVATE.has(name) || name.st
 export const BILLING_TESTS = new Set([
   "admin-billing.test.ts",
   "partner-topups.test.ts",
+  "ir-rate.test.ts",
   "login-pool.test.ts",
   "new-claude.test.ts",
   "codex-logins.test.ts",
