@@ -16,7 +16,7 @@ process.env.FOLDRUN_DATA = root;
 delete process.env.FOLDRUN_DATABASE_URL;
 
 const { writeRun } = await import("../../foldrun-core/src/store.ts");
-const { accountUsage } = await import("../src/usage.ts");
+const { accountUsage, spendHistory } = await import("../src/usage.ts");
 const { usagePeriod } = await import("../src/usage-breakdown.ts");
 const { reserveCall, closeCall } = await import("../src/model-usage.ts");
 
@@ -244,4 +244,39 @@ test("retry usage follows each modeled attempt when attempt one never picked a m
   const usage = await accountUsage(tenant);
   assert.deepEqual(usage.tokens.byModel.map(r => [r.model, r.provider, r.supply, r.inputTokens, r.outputTokens]),
     [["claude-small", "anthropic", "own", 100, 20]]);
+});
+
+test("a project's, a flow's and an agent's models figure holds what the gateway charged their runs' calls", async () => {
+  fs.mkdirSync(path.join(root, "calls/workspaces/desk/runs"), { recursive: true });
+  const step = { supply: "foldrun", model: "claude-fold", costUsd: 0.3, computeSecs: 0 };
+  const two = run("run-two", step);
+  two.steps.push({ ...two.steps[0]!, agent: "editor", costUsd: 0.1 });
+  // On the organization's own key: its provider's to bill, so no share of this.
+  two.steps.push({ ...two.steps[0]!, agent: "own-key", supply: "own", costUsd: 9 });
+  writeRun("calls", "desk", two as never);
+  const t = new Date().toISOString();
+  // The run itself was charged nothing (compute waived), so its line names no agent.
+  const own = { t, kind: "run", usd: 0, workspace: "desk", flow: "daily", runId: "run-two", agents: {} };
+  fs.writeFileSync(path.join(root, "calls/ledger.jsonl"), JSON.stringify(own) + "\n" + JSON.stringify({
+    t, kind: "adjustment", reason: "usage", usd: 0, runId: "run-two", key: "model:a",
+    split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, covered: { modelUsd: 0.4, computeUsd: 0, networkUsd: 0 } },
+  }) + "\n" + JSON.stringify({
+    // code_run's line is compute, not a model's.
+    t, kind: "adjustment", reason: "usage", usd: -0.04, runId: "run-two", key: "model:b", split: { modelUsd: 0, computeUsd: 0.04, networkUsd: 0 },
+  }) + "\n");
+  const u = await accountUsage("calls");
+  const desk = u.workspaces[0]!;
+  assert.deepEqual([u.totals.modelUsd, desk.modelUsd, desk.platformUsd, desk.listUsd, desk.byFlow.daily!.modelUsd], [0.4, 0.4, 0.04, 0.44, 0.4]);
+  assert.deepEqual([desk.byAgent.writer!.modelUsd, desk.byAgent.editor!.modelUsd], [0.3, 0.1]);
+  assert.equal(desk.byAgent["own-key"]!.modelUsd, 0);
+  const h = await spendHistory("calls", 7);
+  assert.deepEqual(h.byFlow.map((f) => [f.name, f.totalUsd, f.runs]), [["desk/daily", 0.44, 1]]);
+  assert.deepEqual([h.modelUsd, h.platformUsd], [0.4, 0.04]);
+  assert.deepEqual(h.byAgent.filter((a) => a.totalUsd > 0).map((a) => [a.name, a.totalUsd]), [["desk/writer", 0.33], ["desk/editor", 0.11]]);
+  // Waived: charged nothing, and still measured, as the compute beside it is.
+  fs.writeFileSync(path.join(root, "calls/ledger.jsonl"), JSON.stringify({
+    t, kind: "adjustment", reason: "usage", usd: 0, cost: 0.5, waived: ["models"], runId: "run-two", key: "model:c", split: { modelUsd: 0, computeUsd: 0, networkUsd: 0 },
+  }) + "\n");
+  assert.ok((await accountUsage("calls")).totals.modelUsd >= 0.5);
+  assert.ok(!("callsUsd" in u.totals), "an inside figure, not part of the answer");
 });

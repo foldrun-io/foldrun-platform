@@ -196,6 +196,12 @@ export function isRunStepLine(e: Pick<LedgerEntry, "kind" | "reason" | "key">): 
   return e.kind === "adjustment" && e.reason === "usage" && /^run:[^:]+:exec:/.test(e.key ?? "");
 }
 
+/** What the gateway charged a run's model and tool calls (model-settle):
+ *  a line that names the run and nothing else of it. */
+export function isRunModelLine(e: Pick<LedgerEntry, "kind" | "reason" | "key" | "runId">): boolean {
+  return e.kind === "adjustment" && e.reason === "usage" && !!e.runId && !!e.key?.startsWith("model:");
+}
+
 /** The reasons a line can have. Stored as text; the list is the vocabulary
  *  every report, statement and burn figure reads through `entryReason`. */
 export type LedgerReason =
