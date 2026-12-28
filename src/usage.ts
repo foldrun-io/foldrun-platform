@@ -247,7 +247,10 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
       if (!(extra > 0)) continue;
       const legs = usageLegs(e.split, returned.get(e) ?? 0, renewal);
       const covered = e.split.covered;
-      const direct = covered ? splitMicro(micro(extra - renewal), [covered.computeUsd, covered.networkUsd, covered.modelUsd]) : [];
+      const normal = e.split.coveredNormal;
+      const direct = covered && normal
+        ? [covered.computeUsd - normal.computeUsd, covered.networkUsd - normal.networkUsd, covered.modelUsd - normal.modelUsd]
+        : covered ? splitMicro(micro(extra - renewal), [covered.computeUsd, covered.networkUsd, covered.modelUsd]) : [];
       const models = micro(legs.modelUsd - e.split.modelUsd - (covered?.modelUsd ?? 0) + (direct[2] ?? 0));
       // listPrice measures compute only, so leave both network amounts out.
       const code = micro(legs.computeUsd - e.split.computeUsd - (covered?.computeUsd ?? 0) + (direct[0] ?? 0));

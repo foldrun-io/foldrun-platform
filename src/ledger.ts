@@ -62,6 +62,8 @@ export interface LedgerEntry {
     coveredUsd?: number;
     /** Normal-price cash displaced when it differs from the credits spent. */
     coveredNormalUsd?: number;
+    /** Normal amounts by leg, before applying each period's rate. */
+    coveredNormal?: { modelUsd: number; computeUsd: number; networkUsd: number };
     /** Written by a settlement that moves its covered calls into the plan's
      *  sums after this line (FOL-208, 20 Nov 2026): the sweep retries that
      *  move only for a line that says so. A line without it was counted by
@@ -481,6 +483,23 @@ export function edition(): "self-hosted" | "hosted" {
 export async function readLedger(tenant: string, since?: Date): Promise<LedgerEntry[]> {
   const book = databaseEnabled() ? await readLedgerDb(tenant, undefined, since) : readLedgerFile(tenant);
   return book.filter(e => !(e.receipt && e.usd === 0) && !(since && Date.parse(e.t) < since.getTime()));
+}
+
+/** Include older charges only where they can consume a reimbursement
+ * shared with charges in the window. Keep the ledger's allocation order. */
+export async function readLedgerWindow(tenant: string, since: Date): Promise<LedgerEntry[]> {
+  const file = databaseEnabled() ? undefined : readLedgerFile(tenant);
+  const recent = file ? file.filter(e => Date.parse(e.t) >= since.getTime() && !(e.receipt && e.usd === 0)) : await readLedger(tenant, since);
+  const paid = new Set(recent.filter(e => e.usd > 0 && e.key?.startsWith(RENEWAL_PAID)).map(e => e.receipt?.closes));
+  if (!paid.size) return recent;
+  const groups = new Set<string>();
+  for (const e of recent) {
+    const closes = e.split?.awaits?.closes;
+    if (closes && paid.has(closes)) groups.add(closes);
+  }
+  if (!groups.size) return recent;
+  if (file) return file.filter(e => !(e.receipt && e.usd === 0) && (Date.parse(e.t) >= since.getTime() || groups.has(e.split?.awaits?.closes ?? "")));
+  return [...await readLedgerDb(tenant, undefined, since, [...groups]), ...recent];
 }
 
 /** The file, which stays the fallback and the thing backups already carry. */

@@ -128,7 +128,8 @@ test("gateway premiums follow non-Claude agents in both reports and measured com
     { t, runId, key: "model:mixed", kind: "adjustment", reason: "usage", usd: -1.5,
       split: { ...plain, modelUsd: 1.5, coveredUsd: 1, coveredNormalUsd: 0.5, covered: { ...plain, modelUsd: 1 }, awaits: { closes, usd: 0.5 } } },
     { t, runId, kind: "run", workspace: "desk", flow: "f", usd: 0, agents: {},
-      split: { ...plain, coveredUsd: 2, coveredNormalUsd: 1, covered: { ...plain, networkUsd: 2 } } },
+      split: { ...plain, coveredUsd: 3, coveredNormalUsd: 2, covered: { ...plain, computeUsd: 1, networkUsd: 2 },
+        coveredNormal: { ...plain, computeUsd: 1, networkUsd: 1 } } },
     { ...renewal, usd: 0.5, receipt: { closes, creditsUsd: 1 } },
   ]);
   const u = await accountUsage(tenant);
@@ -136,7 +137,7 @@ test("gateway premiums follow non-Claude agents in both reports and measured com
   const agents = u.workspaces[0]!.byAgent;
   assert.deepEqual([agents["claude-x"]!.modelUsd, agents["gpt-x"]!.modelUsd], [1, 2]);
   const h = await spendHistory(tenant);
-  assert.equal(h.platformUsd, 2);
+  assert.equal(h.platformUsd, 3);
   assert.deepEqual(Object.fromEntries(h.byAgent.map(a => [a.name, a.totalUsd])), { "desk/claude-x": 1, "desk/gpt-x": 2 });
 });
 
@@ -170,6 +171,19 @@ test("two settled executions of a loop keep their own models and credits", async
   b.listPrice = q => ({ modelUsd: q.tokenCostUsd, computeUsd: 0 });
   try {
     const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+    assert.equal(u.compute.bySize[0]?.steps, 1);
     assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, b: 100 });
   } finally { b.listPrice = listPrice; }
+});
+
+test("a rewound step without booked executions retains its compute and operator tokens", async () => {
+  const tenant = "rewound", runId = "run-rewound";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  const attempt = { n: 1, model: "writer", supply: "operator", costUsd: 1, tokens: { input: 3, output: 1 }, computeSecs: 3600 };
+  writeRun(tenant, "desk", { id: runId, flow: "f", startedAt: t, status: "completed",
+    steps: [{ ...attempt, agent: "a", status: "pending", tries: [attempt], reserved: { cpus: 1, memGiB: 1 } }] } as never);
+  appendLedgerFile(tenant, [{ t, runId, kind: "run", usd: -2, split: { ...plain, modelUsd: 1, computeUsd: 1 } }]);
+  const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+  assert.equal(u.compute.bySize[0]?.hours, 1);
+  assert.equal(u.tokens.byModel.find(r => r.model === "writer")?.inputTokens, 3);
 });

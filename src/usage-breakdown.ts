@@ -255,10 +255,11 @@ export async function usageBreakdowns(
   const meterUsd = { vcpu: 0, ram: 0, disk: 0, network_in: 0, network_out: 0 };
   // Each booked execution owns its price. Only the remainder is on the
   // final line (or estimated while the run is still open).
+  const continuations = new WeakSet<RunRecord["steps"][number]>();
   for (const run of runs) {
     const booked = executions.get(run.id);
     if (!booked) {
-      priceSteps(run, run.steps, runLegs.get(run.id));
+      priceSteps(run, meteredSteps(run), runLegs.get(run.id));
       continue;
     }
     const groups = new Map<string, RunRecord["steps"]>();
@@ -294,7 +295,9 @@ export async function usageBreakdowns(
           // Older attempts left their traffic on the step alone.
           return sum(rows) + (id === remainder ? Math.max(0, (traffic?.[key] ?? 0) - sum(tries)) : 0);
         };
-        add(id, { ...step, ...sumAttempts(rows), tries: rows, traffic: { rxBytes: bytes("rxBytes"), txBytes: bytes("txBytes") } });
+        const slice = { ...step, ...sumAttempts(rows), tries: rows, traffic: { rxBytes: bytes("rxBytes"), txBytes: bytes("txBytes") } };
+        if (id !== remainder) continuations.add(slice);
+        add(id, slice);
       }
     }
     for (const [id, steps] of groups) priceSteps(run, steps, id ? booked.get(id) : runLegs.get(run.id));
@@ -325,7 +328,7 @@ export async function usageBreakdowns(
         comp.netOutBytes += s.actual?.txBytes ?? 0;
       }
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
-      sz.steps += 1;
+      if (!continuations.has(s)) sz.steps += 1;
       sz.secs += secs;
       sz.core += (s.reserved?.cpus ?? 0) * secs;
       sz.gib += (s.reserved?.memGiB ?? 0) * secs;
