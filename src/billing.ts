@@ -651,6 +651,9 @@ export interface WalletState {
   weekResetsAt: string | null;
   /** Whether a bigger plan is on sale to this organization. */
   biggerPlan: boolean;
+  /** Top-ups owe more than the subscription can pay, now or when the full
+   *  weekly limit comes back: only a top-up starts work again. */
+  debtStops?: true;
 }
 
 /** `unsaid`: the line did not reach the person, so its day is free again. */
