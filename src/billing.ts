@@ -166,6 +166,8 @@ export interface WalletFacts {
   wallet: OneWallet | null;
   /** `up`: the next bigger plan on sale here, by name. */
   plan: { id: string; name: string; renews: boolean; up: string | null } | null;
+  /** The operator lets this organization go below zero. */
+  overdraft?: true;
   /** The plan's period is over and its renewal is being made. */
   renewing: boolean;
   /** The credits still missing for it, while the wallet cannot pay it; null: it can. */
@@ -651,8 +653,9 @@ export interface WalletState {
   weekResetsAt: string | null;
   /** Whether a bigger plan is on sale to this organization. */
   biggerPlan: boolean;
-  /** Top-ups owe more than the subscription can pay, now or when the full
-   *  weekly limit comes back: only a top-up starts work again. */
+  /** Top-ups owe more than the subscription can carry now, so new work is
+   *  refused; a top-up starts it again. Absent in a used-up week whose next one
+   *  carries the debt (`resetsAt` says when), and where an overdraft is allowed. */
   debtStops?: true;
 }
 
