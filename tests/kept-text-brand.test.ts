@@ -171,3 +171,33 @@ test("a step's call at foldrun's door: the refusal its result keeps names the or
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test("a batch's stored answer names its organization's brand, whatever host sent it and with no CloudAgent host set", async () => {
+  const door = await import("../src/gateway-door.ts");
+  const revoked = (tenant: string, id: string) => ({ id, hash: id, prefix: "mda_x", label: "x", tenant, createdAt: new Date().toISOString(), revokedAt: new Date().toISOString(), role: "viewer", workspaces: null, purpose: "gateway", gateway: { capUsd: 5, dailyUsd: null } }) as never;
+  door.setGatewayKeyLookupForTests(async () => null);
+  door.setGatewayBatchKeyLookupForTests(async (tenant, id) => revoked(tenant, id));
+  const said = async (tenant: string, host: string) => {
+    const r = await door.runBatchMessage({
+      tenant, key_id: `key-${tenant}`, params: { model: "claude-x", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }, headers: { host }, customer: null, search: null,
+      batch_id: "batch", custom_id: "item", attempt: "attempt", attempts: 1, busyRetries: 0, continuation: null, api_version: null,
+    } as never, new AbortController().signal);
+    assert.equal(r.status, 401);
+    return (r.body as { error: { message: string } }).error.message;
+  };
+  try {
+    for (const hosts of [undefined, "api.cloudagent.example"]) {
+      if (hosts) process.env.FOLDRUN_CLOUDAGENT_HOSTS = hosts;
+      else delete process.env.FOLDRUN_CLOUDAGENT_HOSTS;
+      for (const host of ["api.foldrun.example", "api.cloudagent.example"]) {
+        const where = `hosts ${hosts ?? "unset"}, sent to ${host}`;
+        assert.match(await said("iran-co", host), /`cloudagent login`/, where);
+        assert.match(await said("world-co", host), /`foldrun login`/, where);
+      }
+    }
+  } finally {
+    delete process.env.FOLDRUN_CLOUDAGENT_HOSTS;
+    door.setGatewayBatchKeyLookupForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+  }
+});

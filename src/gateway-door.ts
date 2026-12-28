@@ -2252,8 +2252,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/generate, POST /v1/code_execution, GET /v1/code_execution/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`, { "x-should-retry": "false" });
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
-  // A batch's answers are kept, and read later: in the organization's brand too.
-  const auth = await inOrgBrand(res, queued ? batchKeyLookup(queued.tenant, queued.key_id).then((k) => authenticateRecord(k, Date.now())) : authenticate(req.headers));
+  const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await inOrgBrand(res, authenticate(req.headers));
+  // A batch's answers are kept, and read later from any host: in its organization's own brand, whatever host sent it.
+  if (queued) await answerInOrgBrand(res, queued.tenant);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "gateway" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
