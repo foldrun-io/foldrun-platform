@@ -32,6 +32,7 @@ import { callbackIdentity } from "../../foldrun-core/src/flow-identity.ts";
 // the ledger in slices (billing().socketSession), the runs as any run.
 
 import { cloudPayerMark } from "./wallet-only.ts";
+import { sayToTeamOrAsIs } from "./brand-words.ts";
 import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
@@ -381,7 +382,7 @@ const realDeps: SocketDeps = {
         if (ask) {
           const { holdInterval } = await import("./reservations.ts");
           const no = await holdInterval(tenant, ask.workspace, ask.key, ask.usd);
-          return no ? no.message : null;
+          return no ? await sayToTeamOrAsIs(no.message, tenant) : null;
         }
         await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true });
         return null;
@@ -392,7 +393,8 @@ const realDeps: SocketDeps = {
       await billing().assertFunds(tenant);
       return null;
     } catch (err) {
-      return err instanceof Error ? err.message : String(err);
+      // Kept as the connection's last error, which its page shows.
+      return await sayToTeamOrAsIs(err instanceof Error ? err.message : String(err), tenant);
     }
   },
   release: async (tenant, key) => (await import("./reservations.ts")).releaseInterval(tenant, key),
@@ -421,6 +423,8 @@ const realDeps: SocketDeps = {
   meterSliceMs: 15 * 60_000,
 };
 
+/** For tests: the money check itself, whose refusal is kept as a connection's last error. */
+export const socketFundsForTests = (tenant: string) => realDeps.funds(tenant);
 let deps: SocketDeps = realDeps;
 /** Tests: replace some of the seams; null puts the real ones back. */
 export function setSocketDepsForTest(d: Partial<SocketDeps> | null): void {

@@ -27,6 +27,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { withStoreLock, writeFileWhole } from "./data-lock.ts";
+import { sayToTeamOrAsIs } from "./brand-words.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -171,7 +172,11 @@ export async function reserveAdmission(
    *  rollback (topUpsOnlyHeldUsd). Absent: the rule now. */
   claudeOnly?: boolean,
 ): Promise<string | null> {
-  return reserve(tenant, workspace, flow, payer, claudeOnly).catch((err) => creditFailure(tenant, err, flow ?? undefined, true));
+  return reserve(tenant, workspace, flow, payer, claudeOnly).catch(async (err) => {
+    // A refusal is kept by what asked (a trigger's history, an eval's result), so it is in the organization's brand from here.
+    if (err instanceof Error && (err as { status?: number }).status === 402) err.message = await sayToTeamOrAsIs(err.message, tenant);
+    return creditFailure(tenant, err, flow ?? undefined, true);
+  });
 }
 
 async function reserve(tenant: string, workspace: string, flow: string | null | undefined, payer: string | null, claudeOnly?: boolean): Promise<string | null> {

@@ -5,15 +5,15 @@
 // api.cloudagent.ir sends the model routes to the gateway door, whose
 // refusals were written in foldrun's words ("send your foldrun gateway key",
 // "foldrun's Claude models are at their limit", "run `foldrun login`"). A
-// person reading one on CloudAgent's host must read CloudAgent and koder.
+// person reading one on CloudAgent's host must read CloudAgent and `cloudagent`.
 // This rewrites only text the platform wrote, and only for CloudAgent: the
-// brand's name for the word, koder for a command, CloudAgent's docs for a
+// brand's name for the word, `cloudagent` for a command, CloudAgent's docs for a
 // link to foldrun's. Protocol names a program sends or reads keep their
 // spelling (x-foldrun-customer, FOLDRUN_TOKEN, code_review, foldrun-ignore,
 // error.foldrun), as does anything inside an address or a path. foldrun's
 // text is returned as it is, byte for byte.
 
-import { brandFacts, BRAND_NAMES, type Brand } from "./team-brand.ts";
+import { brandFacts, BRAND_NAMES, teamBrand, type Brand } from "./team-brand.ts";
 
 const hostName = (host: string) => host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
 
@@ -40,7 +40,7 @@ const VERBS = "login|logout|keys|billing|organization|profiles|project|projects|
 const NAMED = "flow|flows|project|agent|organization|profile|customer|model|key|secret|tool|skill|eval|hook|file|library|script|session|run|step|named|called";
 
 /** `text` as the brand says it: foldrun's unchanged; CloudAgent's with its
- *  name, koder's commands and its own docs. */
+ *  name, its CLI's commands and its own docs. */
 export function sayInBrand(text: string, brand: Brand): string {
   if (brand !== "cloudagent" || !/foldrun/i.test(text)) return text;
   const f = brandFacts(brand);
@@ -56,7 +56,7 @@ export function sayInBrand(text: string, brand: Brand): string {
       .replace(new RegExp(`${BEFORE}foldrun code${AFTER}`, "g"), f.coder)
       .replace(new RegExp(String.raw`(?<=[\x60(])foldrun(?= [a-z])`, "g"), f.cli)
       .replace(new RegExp(`${BEFORE}foldrun(?= (?:${VERBS})(?![\\w-]))`, "g"), f.cli)
-      // "update foldrun": the program a person updates is koder.
+      // "update foldrun": the program a person updates is `cloudagent`.
       .replace(new RegExp(`(?<=\\bupdate )foldrun${AFTER}`, "g"), f.cli)
       // Every other foldrun a person reads: the brand's name. Not a value
       // listed as an example, "(foldrun, next.js)": docs_read's library name;
@@ -65,3 +65,13 @@ export function sayInBrand(text: string, brand: Brand): string {
       .replace(new RegExp(String.raw`${BEFORE}(?<!(?<!\b(?:a|an|the|any|every) )\b(?:${NAMED}) )(?!(?<=\()foldrun,|(?<=")foldrun"|(?<=')foldrun'|(?<=\x60)foldrun\x60)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
   );
 }
+
+/** `text` in the organization's own brand, for words that are kept (a run's
+ *  record, a trigger's history, a step's trail) and so meet no request whose
+ *  host could say the brand later. Throws when the brand cannot be read. */
+export async function sayToTeam(text: string, tenant: string): Promise<string> {
+  return /foldrun/i.test(text) ? sayInBrand(text, await teamBrand(tenant)) : text;
+}
+/** The same where the words matter more than the name: said as written when
+ *  the brand cannot be read. */
+export const sayToTeamOrAsIs = (text: string, tenant: string): Promise<string> => sayToTeam(text, tenant).catch(() => text);

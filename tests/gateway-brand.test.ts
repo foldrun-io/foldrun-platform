@@ -2,7 +2,7 @@
 // 2026; foldrun-infra docs/cloudagent-koder-plan.md): api.cloudagent.ir sends
 // /v1/messages, /v1/models and the other model routes to this door, so a
 // refusal a CloudAgent customer reads (a bad key, the supply busy, a plan)
-// names CloudAgent and koder, never foldrun. On every other host the answer
+// names CloudAgent and `cloudagent`, never foldrun. On every other host the answer
 // is byte-for-byte what it was. Protocol names a program sends or reads stay
 // (x-foldrun-customer, error.foldrun, FOLDRUN_*).
 //
@@ -43,25 +43,25 @@ function ask(port: number, host: string, p: string, init: { method?: string; hea
 /** foldrun as a word a person reads: not inside a protocol name. */
 const SAYS_FOLDRUN = /(?<![\w.\-/@$"])foldrun(?![\w\-/@"]|\.\w)/i;
 
-test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other hosts' text and foldrun's brand untouched", () => {
+test("sayInBrand: CloudAgent's name and its CLI's commands; protocol names, other hosts' text and foldrun's brand untouched", () => {
   const ca = (t: string) => words.sayInBrand(t, "cloudagent");
   assert.equal(ca("send your foldrun gateway key as x-api-key"), "send your CloudAgent gateway key as x-api-key");
-  assert.equal(ca("Sign in again (run `foldrun login`): API key revoked"), "Sign in again (run `koder login`): API key revoked");
-  assert.equal(ca("make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`)"), "make one with it (`koder login`, or `koder keys create <label> --model-access --daily <usd>`)");
-  assert.equal(ca("a model from another provider may work (foldrun account model prices, or GET /v1/organization/model)"), "a model from another provider may work (koder account model prices, or GET /v1/organization/model)");
+  assert.equal(ca("Sign in again (run `foldrun login`): API key revoked"), "Sign in again (run `cloudagent login`): API key revoked");
+  assert.equal(ca("make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`)"), "make one with it (`cloudagent login`, or `cloudagent keys create <label> --model-access --daily <usd>`)");
+  assert.equal(ca("a model from another provider may work (foldrun account model prices, or GET /v1/organization/model)"), "a model from another provider may work (cloudagent account model prices, or GET /v1/organization/model)");
   assert.equal(ca("foldrun's Claude models are at their limit for now"), "CloudAgent's Claude models are at their limit for now");
   assert.equal(ca("this key runs on a foldrun subscription"), "this key runs on a CloudAgent subscription");
   assert.equal(ca("Foldrun says no."), "CloudAgent says no.");
   assert.equal(ca("ends with foldrun."), "ends with CloudAgent.");
-  assert.equal(ca("in foldrun code, or `foldrun code`"), "in koder, or `koder`");
-  assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update koder (curl -fsSL https://cloudagent.example/install.sh | bash)");
+  assert.equal(ca("in foldrun code, or `foldrun code`"), "in cloudagent, or `cloudagent`");
+  assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update cloudagent (curl -fsSL https://cloudagent.example/install.sh | bash)");
   assert.equal(ca("read them at https://docs.foldrun.io/api#errors"), "read them at https://docs.cloudagent.example/api#errors");
   assert.equal(ca("read them at https://docs.foldrun.io"), "read them at https://docs.cloudagent.example");
   // A CloudAgent site whose own address holds the word still gives its installer (Codex r1).
   const site = process.env.FOLDRUN_CLOUDAGENT_SITE_URL;
   process.env.FOLDRUN_CLOUDAGENT_SITE_URL = "https://dash-ir.foldrun.dev";
   try {
-    assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update koder (curl -fsSL https://dash-ir.foldrun.dev/install.sh | bash)");
+    assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update cloudagent (curl -fsSL https://dash-ir.foldrun.dev/install.sh | bash)");
   } finally {
     process.env.FOLDRUN_CLOUDAGENT_SITE_URL = site;
   }
@@ -81,8 +81,8 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
 
 test("catalogError on CloudAgent: the fix, the command and the docs are CloudAgent's; error.foldrun keeps its name", () => {
   const e = cat.catalogError("authentication_error", "API key revoked", "key_revoked", 401, "cloudagent");
-  assert.equal(e.message, "Sign in again, or use a current key (run `koder login`): API key revoked");
-  assert.deepEqual(e.foldrun, { code: "key_revoked", fix: "Sign in again, or use a current key", command: "koder login", command_kind: "repair", docs: "https://docs.cloudagent.example/api#errors" });
+  assert.equal(e.message, "Sign in again, or use a current key (run `cloudagent login`): API key revoked");
+  assert.deepEqual(e.foldrun, { code: "key_revoked", fix: "Sign in again, or use a current key", command: "cloudagent login", command_kind: "repair", docs: "https://docs.cloudagent.example/api#errors" });
   const plain = cat.catalogError("authentication_error", "API key revoked", "key_revoked", 401);
   assert.equal((plain.foldrun as { command: string }).command, "foldrun login", "foldrun's: as it was");
   for (const [code] of Object.entries(cat.ERROR_CATALOG)) {
@@ -163,7 +163,7 @@ test("an address both brands use: a known key's answer is in its organization's 
     assert.equal(await line("api.foldrun.example", "mda_fr"), "foldrun · key revoked\n");
     assert.match(await line("api.foldrun.example", "mda_unknown"), /^foldrun · /);
     const said = JSON.parse((await ask(d.port, "api.foldrun.example", "/v1/messages", { method: "POST", headers: { "x-api-key": "mda_ca" }, body: "{}" })).text) as { error: { message: string } };
-    assert.match(said.error.message, /koder login/);
+    assert.match(said.error.message, /cloudagent login/);
     assert.doesNotMatch(said.error.message, SAYS_FOLDRUN);
   } finally {
     door.setGatewayKeyLookupForTests(null);

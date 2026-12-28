@@ -16,6 +16,7 @@ import { parseBudget, windowStartMs, windowName, windowTurnsHint, formatBudget, 
 import { resolveTimezone } from "../../foldrun-core/src/runner.ts";
 import { configMatter } from "../../foldrun-core/src/matter.ts";
 import { settingText, settingsEnv } from "./settings.ts";
+import { sayToTeamOrAsIs } from "./brand-words.ts";
 
 /**
  * How many runs this account may drive at once: the operator's plan, else
@@ -503,10 +504,11 @@ export async function assertWaitingRoom(tenant: string, queuedJobs?: () => Promi
         ? "set by its plan"
         : `${WAITING_PER_SLOT} for each of the ${cap.slots} run${cap.slots === 1 ? "" : "s"} it may drive at once, at least ${WAITING_FLOOR}`;
   throw Object.assign(
-    new Error(
+    new Error(await sayToTeamOrAsIs(
       `this organization already has ${waiting} runs waiting for their turn, its limit (${cap.limit}: ${why}) — ` +
         "nothing was started. Runs start as earlier ones finish; stop some (`foldrun stop --status queued`) or try again later",
-    ),
+      tenant,
+    )),
     { status: 409, code: "waiting_cap", limit: cap.limit, waiting },
   );
 }

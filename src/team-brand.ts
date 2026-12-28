@@ -37,7 +37,8 @@ export const BRAND_NAMES: Record<Brand, string> = { foldrun: "foldrun", cloudage
 /** What a brand's words and links are (owner, 6 Dec 2026: "peole in dash,
  *  admin. doc. all shouldnt not see foldrun or any thing related to that";
  *  foldrun-infra docs/cloudagent-koder-plan.md §4, the names table). The
- *  CLI's words are fixed by the plan (CloudAgent's is `koder` only); every
+ *  CLI's words are fixed (CloudAgent's command and coding agent are both
+ *  `cloudagent`; owner, 28 Dec 2026: "we can retire koder"); every
  *  host is a console setting (settings.ts brand.cloudagent_*), never
  *  written here. foldrun's answer is exactly what its pages and mail said
  *  before; a CloudAgent setting left empty keeps what was said before
@@ -46,11 +47,11 @@ export const BRAND_NAMES: Record<Brand, string> = { foldrun: "foldrun", cloudage
 export interface BrandFacts {
   brand: Brand;
   name: string;
-  /** The command a person types: `foldrun` / `koder`. */
+  /** The command a person types: `foldrun` / `cloudagent`. */
   cli: string;
-  /** The coding agent's command: `foldrun code` / `koder`. */
+  /** The coding agent's command: `foldrun code` / `cloudagent`. */
   coder: string;
-  /** The prefix of the environment names a snippet shows: FOLDRUN / KODER. */
+  /** The prefix of the environment names a snippet shows: FOLDRUN / CLOUDAGENT. */
   env: string;
   /** Where a person writes for help: an address or a page. */
   support: string;
@@ -93,9 +94,9 @@ export function brandFacts(brand: Brand): BrandFacts {
   return {
     brand: "cloudagent",
     name: BRAND_NAMES.cloudagent,
-    cli: "koder",
-    coder: "koder",
-    env: "KODER",
+    cli: "cloudagent",
+    coder: "cloudagent",
+    env: "CLOUDAGENT",
     support: setting("FOLDRUN_CLOUDAGENT_SUPPORT_URL") ?? FOLDRUN_SUPPORT,
     api: setting("FOLDRUN_CLOUDAGENT_API_URL"),
     site,
@@ -186,7 +187,7 @@ export function cloudagentPublicUrl(): string | null {
 }
 
 /** core's platform.mailFace: a CloudAgent team's mail goes from CloudAgent's
- *  sender, its links to CloudAgent's address, its commands say `koder`. A
+ *  sender, its links to CloudAgent's address, its commands say `cloudagent`. A
  *  foldrun team's: null, so core sends what it always did. Throws when the
  *  team's brand cannot be read (core then sends nothing). */
 export async function teamMailFace(tenant: string): Promise<MailFace | null> {

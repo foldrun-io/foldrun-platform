@@ -29,7 +29,7 @@ export const SUBSCRIPTION_REQUIRED = "subscription_required";
 export const BILLING_UNREADABLE = "billing_unreadable";
 
 export const SUBSCRIPTION_REQUIRED_MESSAGE =
-  "this organization has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `koder billing plan pro`) to start new work; your balance, billing and history stay as they are";
+  "this organization has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `foldrun billing plan pro`) to start new work; your balance, billing and history stay as they are";
 /** No plan and nothing in the wallet, on a brand that sells no plan (owner,
  *  15 Dec 2026: subscriptions are CloudAgent's only): the way in is a top-up. */
 export const TOP_UP_REQUIRED = "top_up_required";
