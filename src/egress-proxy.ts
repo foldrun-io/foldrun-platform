@@ -152,6 +152,7 @@ import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo 
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
+import { sayToTeamOrAsIs } from "./brand-words.ts";
 import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
@@ -3444,7 +3445,7 @@ async function handleTextDoor(req: http.IncomingMessage, res: http.ServerRespons
         if (err.status === 402 && needsCredits(err.code)) {
           if (await answerCreditRefusal(res, l.tenant, "extract")) return;
         }
-        return answer(err.status, { error: err.message, code: err.code }, err.retryAfter !== undefined ? { "retry-after": String(err.retryAfter) } : {});
+        return answer(err.status, { error: await sayToTeamOrAsIs(err.message, l.tenant), code: err.code }, err.retryAfter !== undefined ? { "retry-after": String(err.retryAfter) } : {});
       }
       opsError("egress.text_door_failed", err, { tenant: l.tenant });
       await store().append(l.key, { kind: "line", text: `text: ${name} → failed on our side` }).catch(() => undefined);
@@ -3989,7 +3990,9 @@ async function forwardExchange(
     // retried a cap refusal for minutes). A 503 that only could not read
     // something just now (the plan, a block list) is the exception: it says
     // to try again, so the SDK and foldrun's engine may (Codex, 23 Nov 2026).
-    const refuse = async (status: number, message: string, transient = false) => {
+    const refuse = async (status: number, words: string, transient = false) => {
+      // The step's trail and result keep it: in the organization's brand.
+      const message = await sayToTeamOrAsIs(words, lease.tenant);
       await store().append(lease.key, { kind: "line", text: `egress: ${method} ${host} — refused: ${message}` });
       res.writeHead(status, { "content-type": "application/json", "x-should-retry": transient ? "true" : "false", ...(transient ? { "retry-after": "5" } : {}) });
       res.end(JSON.stringify({ type: "error", error: { type: "egress", message: `egress: ${message}` } }));

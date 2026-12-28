@@ -96,6 +96,7 @@ import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
 import { accountCodeSessions, accountCompute, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
 import { abortReservation, bindReservation, bindReservationOn, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
+import { sayToTeam } from "./brand-words.ts";
 import { BillingRefusal, dispatchRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
@@ -614,7 +615,9 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
  * back. Nothing was started, so nothing is charged.
  */
 async function notStartedForBilling(tenant: string, workspace: string, run: RunRecord, why: BillingRefusal): Promise<boolean> {
-  const text = `not started: ${why.message}`;
+  // Kept on the record, and from there on the run's page, its webhook and its
+  // mail. A brand that cannot be read throws: the run waits, as for a write.
+  const text = `not started: ${await sayToTeam(why.message, tenant)}`;
   // Release the reservation only after the failed record is durable.
   const stamp = runStamp(tenant, workspace, run.id);
   {

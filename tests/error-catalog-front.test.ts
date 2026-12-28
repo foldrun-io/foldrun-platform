@@ -54,7 +54,7 @@ test("no code: the status picks a default entry; a code the catalog lacks keeps 
 });
 
 test("every command in the catalog is one the CLI has, written as a fixed template", () => {
-  // The CLI's bundled docs, every page: the coding agent's commands are in koder.md (docs #126).
+  // The CLI's bundled docs, every page: the coding agent's commands are in code.md.
   const dir = path.join(import.meta.dirname, "../../foldrun-cli/docs");
   const known = fs2.existsSync(path.join(dir, "cli.md"))
     ? fs2.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => fs2.readFileSync(path.join(dir, f), "utf8")).join("\n")

@@ -13,7 +13,7 @@
 // error.foldrun), as does anything inside an address or a path. foldrun's
 // text is returned as it is, byte for byte.
 
-import { brandFacts, BRAND_NAMES, type Brand } from "./team-brand.ts";
+import { brandFacts, BRAND_NAMES, teamBrand, type Brand } from "./team-brand.ts";
 
 const hostName = (host: string) => host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
 
@@ -65,3 +65,13 @@ export function sayInBrand(text: string, brand: Brand): string {
       .replace(new RegExp(String.raw`${BEFORE}(?<!(?<!\b(?:a|an|the|any|every) )\b(?:${NAMED}) )(?!(?<=\()foldrun,|(?<=")foldrun"|(?<=')foldrun'|(?<=\x60)foldrun\x60)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
   );
 }
+
+/** `text` in the organization's own brand, for words that are kept (a run's
+ *  record, a trigger's history, a step's trail) and so meet no request whose
+ *  host could say the brand later. Throws when the brand cannot be read. */
+export async function sayToTeam(text: string, tenant: string): Promise<string> {
+  return /foldrun/i.test(text) ? sayInBrand(text, await teamBrand(tenant)) : text;
+}
+/** The same where the words matter more than the name: said as written when
+ *  the brand cannot be read. */
+export const sayToTeamOrAsIs = (text: string, tenant: string): Promise<string> => sayToTeam(text, tenant).catch(() => text);
