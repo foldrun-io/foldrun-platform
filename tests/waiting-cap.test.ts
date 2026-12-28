@@ -129,6 +129,8 @@ test("a cheap bound under the limit is an answer without reading a run; at the l
 
 test("a CloudAgent organization at the limit is told its own command", () =>
   withAccount(async () => {
+    // The brand is kept in this test's own folder: never write one to a database this shell has set.
+    if (process.env.FOLDRUN_DATABASE_URL) return;
     const { setNewTeamBrand } = await import("../src/team-brand.ts");
     put("desk", "r1", "queued");
     await assert.rejects(assertWaitingRoom("acme"), /`foldrun stop --status queued`/);
