@@ -81,7 +81,7 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "schedule_min_minutes", kind: "minutes", noun: "minutes between scheduled runs", per: "account" },
   { name: "a2a_publish", kind: "switch", noun: "flows published over A2A", per: "account" },
   { name: "runs_at_once", kind: "count", noun: "runs at once", per: "account", waits: true },
-  { name: "koder_sessions_at_once", kind: "count", noun: "cloud koder sessions at once", per: "account", waits: true },
+  { name: "koder_sessions_at_once", kind: "count", noun: "cloud coding sessions at once", per: "account", waits: true },
   { name: "browsers_at_once", kind: "count", noun: "cloud browsers at once", per: "account", waits: true },
   { name: "compute_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU the organization's running steps hold together", per: "account", waits: true },
   { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the organization's running steps hold together", per: "account", waits: true },

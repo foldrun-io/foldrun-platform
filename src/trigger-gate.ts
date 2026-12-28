@@ -37,6 +37,7 @@ import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
 import { emailDeliveryRevisionNow, selectorRevision, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
 import { libraryDir } from "../../foldrun-core/src/library.ts";
 import { cacheClient } from "./cache.ts";
+import { sayToTeamOrAsIs } from "./brand-words.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled } from "./db.ts";
 import { adminState, pauseOf } from "./admin.ts";
@@ -910,7 +911,8 @@ export async function rollbackTrigger(
       // The account's waiting cap is its own outcome (FOL-100): the page
       // says "too many runs waiting", not "could not start".
       outcome: failedOutcome(opts.code),
-      detail: opts.reason ?? "the run could not be started",
+      // Read on the triggers page, in the organization's brand. A run.before hook's reason is the customer's own words.
+      detail: opts.reason === undefined ? "the run could not be started" : opts.code === "start_refused" ? opts.reason : await sayToTeamOrAsIs(opts.reason, tenant),
     });
   } catch {
     // best effort

@@ -191,7 +191,7 @@ export function installPlatform(): void {
     ...(databaseEnabled() ? { records: pgRecords({ stepStateOn: () => setting("runs.step_state_store") === true, callsStoreOn: () => setting("runs.calls_store") === true, docsOn: () => setting("records.docs_store") === true }) } : {}),
     galleryDir: () => galleryRoot,
     // A CloudAgent team's mail wears CloudAgent's face (owner, 6 Dec 2026):
-    // its sender, links on CloudAgent's address, `koder` in a command. A
+    // its sender, links on CloudAgent's address, `cloudagent` in a command. A
     // foldrun team's: none, so core sends exactly what it always did.
     mailFace: teamMailFace,
     // FOL-713 step 6, slice 4: how long one run may be active, fixed when it

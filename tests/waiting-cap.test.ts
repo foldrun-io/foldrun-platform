@@ -127,6 +127,17 @@ test("a cheap bound under the limit is an answer without reading a run; at the l
     await assert.doesNotReject(assertWaitingRoom("acme", async () => 5), "5 jobs, but only 1 run waits for its turn");
   }, { FOLDRUN_MAX_WAITING_RUNS: "2" }));
 
+test("a CloudAgent organization at the limit is told its own command", () =>
+  withAccount(async () => {
+    // The brand is kept in this test's own folder: never write one to a database this shell has set.
+    if (process.env.FOLDRUN_DATABASE_URL) return;
+    const { setNewTeamBrand } = await import("../src/team-brand.ts");
+    put("desk", "r1", "queued");
+    await assert.rejects(assertWaitingRoom("acme"), /`foldrun stop --status queued`/);
+    await setNewTeamBrand("acme", "cloudagent");
+    await assert.rejects(assertWaitingRoom("acme"), /`cloudagent stop --status queued`/);
+  }, { FOLDRUN_MAX_WAITING_RUNS: "1" }));
+
 test("a trigger refused by the cap is logged queue-full, not failed", () =>
   withAccount(async () => {
     const flow = { name: "nightly", trigger: "schedule", steps: [STEP] } as unknown as FlowInfo;

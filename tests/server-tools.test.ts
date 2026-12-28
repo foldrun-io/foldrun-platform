@@ -3018,19 +3018,19 @@ test("docs_read library foldrun: a row deep in a long table answers its own ques
   // koder's slash commands are one long table under one heading; the row that answers sits far below the 2,000-character cut.
   const filler = Array.from({ length: 40 }, (_, k) => `| \`/cmd${k}\` | ${"does a thing with sessions, folders and models ".repeat(6)}|`).join("\n");
   ad.registerDocsSource(() => ({
-    "koder.md": `# koder\n\n## In the session\n\nThe header names the account.\n\n| Type | What it does |\n|---|---|\n${filler}\n| \`/model theme auto\\|dark\\|light\` | koder's colours: the band behind each message you send; \`band #969696\` any colour |\n`,
+    "code.md": `# foldrun code\n\n## In the session\n\nThe header names the account.\n\n| Type | What it does |\n|---|---|\n${filler}\n| \`/model theme auto\\|dark\\|light\` | the coding agent's colours: the band behind each message you send; \`band #969696\` any colour |\n`,
     "team-and-access.md": "# Team and access\n\n## Appearance\n\nThe dashboard comes in light and dark: a theme, an appearance setting.\n",
   }));
   try {
     const hits = ad.searchDocs("foldrun code theme setting color appearance", 6, 2_000);
-    const k = hits.find((h) => h.doc === "koder");
+    const k = hits.find((h) => h.doc === "code");
     assert.ok(k, `koder's table is found: ${JSON.stringify(hits.map((h) => [h.doc, h.score]))}`);
     assert.match(k!.focus?.[0] ?? "", /\/model theme/, "its best line is the theme row (color reads colour too)");
     assert.match(k!.text, /\| Type \| What it does \|\n\|---\|---\|\n\| `\/model theme/, "the snippet: heading, the table's header, then the row");
     const r = dr.readFoldrunDocs({ library: "foldrun", topic: "foldrun code theme setting color appearance", tokens: 5000 }, 100_000);
     assert.ok("result" in r, JSON.stringify(r));
     assert.match(r.result.text, /\/model theme auto/, "docs_read gives the model the row, not the table's opening");
-    assert.match(r.result.text, /… \(the rest: topic "koder#in-the-session"\)/, "and says where the rest is");
+    assert.match(r.result.text, /… \(the rest: topic "code#in-the-session"\)/, "and says where the rest is");
     assert.equal(r.result.truncated, true);
     // A short section is still whole, and a question no row answers keeps the section's opening.
     const app = ad.searchDocs("appearance dashboard light dark", 6, 2_000).find((h) => h.doc === "team-and-access");
@@ -3045,7 +3045,7 @@ test("docs_read library foldrun, Codex: a short row is found, each row comes und
   const pad = "Prices are in credits and every figure is a console setting. ".repeat(40);
   ad.registerDocsSource(() => ({
     "billing.md": `# Billing\n\n## Platform tools\n\n${pad}\n\n| Tool | Price |\n|---|---|\n| web search | 1 a search |\n| web fetch | 0.1 a page |\n\n| Code | Meaning | What to do |\n|---|---|---|\n| 402 | out of credit | top up the wallet |\n`,
-    "koder.md": `# koder\n\n## Output\n\n${pad}\n\n- \`--output-format json\` prints one object when the turn ends:\n  \`{"result": "…", "cost": 0}\`\n- \`--output-format text\` prints the answer only\n`,
+    "code.md": `# foldrun code\n\n## Output\n\n${pad}\n\n- \`--output-format json\` prints one object when the turn ends:\n  \`{"result": "…", "cost": 0}\`\n- \`--output-format text\` prints the answer only\n`,
   }));
   try {
     const price = ad.searchDocs("web search price", 6, 1_000).find((h) => h.doc === "billing")!;
@@ -3053,7 +3053,7 @@ test("docs_read library foldrun, Codex: a short row is found, each row comes und
     const code = ad.searchDocs("402 out of credit top up", 6, 1_000).find((h) => h.doc === "billing")!;
     assert.match(code.text, /\| Code \| Meaning \| What to do \|\n\|---\|---\|---\|\n\| 402 \|/, "the second table's row under the second table's header");
     assert.doesNotMatch(code.text, /\| Tool \| Price \|\n\|---\|---\|\n\| 402/, "never under the first table's");
-    const list = ad.searchDocs("output-format json object", 6, 1_000).find((h) => h.doc === "koder")!;
+    const list = ad.searchDocs("output-format json object", 6, 1_000).find((h) => h.doc === "code")!;
     assert.match(list.text, /prints one object when the turn ends:\n  `\{"result"/, "the list item with its continuation line");
     const heading = ad.searchDocs("platform tools", 6, 1_000).find((h) => h.doc === "billing")!;
     assert.equal(heading.focus, undefined, "no row says it: no focus");
@@ -3065,13 +3065,13 @@ test("docs_read library foldrun, Codex: a short row is found, each row comes und
   // a header wider than the budget never makes the snippet longer than it.
   const filler = "Other words about folders and agents and runs. ".repeat(40);
   ad.registerDocsSource(() => ({
-    "koder.md": `# koder\n\n## Where the agent works\n\nThe last choice is ticked and Enter keeps the session where it was.\n\n${filler}\n\n- cloud jobs run in a session of their own\n- symbols come from a language server\n\n  gopls for Go, pyright for Python, found in the folder\n`,
+    "code.md": `# foldrun code\n\n## Where the agent works\n\nThe last choice is ticked and Enter keeps the session where it was.\n\n${filler}\n\n- cloud jobs run in a session of their own\n- symbols come from a language server\n\n  gopls for Go, pyright for Python, found in the folder\n`,
     "wide.md": `# Wide\n\n## Wide table\n\n${filler}\n\n| ${"Column ".repeat(200)}| B |\n|---|---|\n| needle row | x |\n`,
   }));
   try {
-    const opening = ad.searchDocs("last choice ticked Enter keeps", 6, 1_000).find((h) => h.doc === "koder")!;
+    const opening = ad.searchDocs("last choice ticked Enter keeps", 6, 1_000).find((h) => h.doc === "code")!;
     assert.match(opening.text, /^## Where the agent works\n\nThe last choice is ticked/, `the stronger prose keeps the opening: ${opening.text.slice(0, 200)}`);
-    const lsp = ad.searchDocs("gopls pyright", 6, 1_000).find((h) => h.doc === "koder")!;
+    const lsp = ad.searchDocs("gopls pyright", 6, 1_000).find((h) => h.doc === "code")!;
     assert.match(lsp.text, /symbols come from a language server\n\n  gopls for Go/, "the paragraph after the blank line is the item's");
     const wide = ad.searchDocs("needle row", 6, 600).find((h) => h.doc === "wide")!;
     assert.ok(wide.text.length <= 600 + "\n… (read_doc for the rest)".length, `within the budget: ${wide.text.length}`);

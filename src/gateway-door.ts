@@ -270,16 +270,19 @@ async function inOrgBrand<T extends { who: GatewayWho } | GatewayRefusal>(res: h
   const got = await auth;
   const tenant = "who" in got ? got.who.tenant : got.tenant;
   if (!tenant || brandOf(res) !== "foldrun" || !process.env.FOLDRUN_CLOUDAGENT_HOSTS) return got;
+  await answerInOrgBrand(res, tenant);
+  return got;
+}
+async function answerInOrgBrand(res: http.ServerResponse, tenant: string): Promise<void> {
   let kept = orgBrands.get(tenant);
   if (!kept || kept.until < Date.now()) {
     // Not read: the Host's brand, as before. A name is no reason to refuse a call.
     const brand = await teamBrand(tenant).catch(() => null);
-    if (!brand) return got;
+    if (!brand) return;
     if (orgBrands.size >= 5_000) orgBrands.clear();
     orgBrands.set(tenant, (kept = { brand, until: Date.now() + ORG_BRAND_MS }));
   }
   answerBrands.set(res, kept.brand);
-  return got;
 }
 function noteCaller(res: http.ServerResponse, c: Caller): void {
   callers.set(res, c);
@@ -2250,6 +2253,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the service could not answer just now. Try again in a few seconds");
 
   const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await inOrgBrand(res, authenticate(req.headers));
+  // A batch's answers are kept, and read later from any host: in its organization's own brand, whatever host sent it.
+  if (queued) await answerInOrgBrand(res, queued.tenant);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "gateway" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -2812,6 +2817,8 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   // `gateway.refused` with no account (21 Dec 2026, supply_busy alarm, the
   // runs could only be found by time). Name it here when the door has not.
   if (!callers.has(res)) noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: opts.fromLease ? "egress" : "gateway" });
+  // A run's call has no brand's Host either, and what it is told ends up in the step's result.
+  if (opts.fromLease) await answerInOrgBrand(res, who.tenant);
   requestIdOf(res);
   watchCall(req, res, who, opts);
   return serveModelCallRouted(req, res, who, opts);

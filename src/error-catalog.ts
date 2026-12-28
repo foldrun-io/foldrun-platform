@@ -62,7 +62,7 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   allowance_used: { fix: "See your plan's limits", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   // No top-up named: this is said only where credits have no route to the model.
   plan_window_full: { fix: "See your plan's limits", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
-  model_not_in_plan: { fix: "Pick a model your plan includes, or top up the wallet", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
+  model_not_in_plan: { fix: "Pick a model your plan includes, or top up the wallet", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up credits", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   wallet_only_unfunded: { fix: "Top up credits", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   // Plan-neutral: a brand that sells no plan gets it too (owner, 15 Dec 2026); the message says whether a plan is offered.
@@ -107,7 +107,7 @@ export function actionFirst(message: string, e: FoldrunError | null): string {
 }
 
 /** A catalog entry as a brand says it (CloudAgent runbook step 0, 7 Dec
- *  2026): foldrun's as it is; CloudAgent's with koder's command, its fix in
+ *  2026): foldrun's as it is; CloudAgent's with its CLI's command, its fix in
  *  its words and its own docs (none when CloudAgent names no docs site).
  *  The field keeps its name, `foldrun`: programs read it. */
 export function brandedError(e: FoldrunError | null, brand: Brand): FoldrunError | null {
