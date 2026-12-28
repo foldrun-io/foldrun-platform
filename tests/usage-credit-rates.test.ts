@@ -11,7 +11,7 @@ const { appendLedgerFile, renewalPremiums, renewalPaid, usageLegs } = await impo
 const { membersUsage } = await import("../src/usage-members.ts");
 const { expectedRunUsd } = await import("../src/reservations.ts");
 const { usageBreakdowns } = await import("../src/usage-breakdown.ts");
-const { spendHistory } = await import("../src/usage.ts");
+const { accountUsage, spendHistory } = await import("../src/usage.ts");
 const { reserveCall, closeCall, markSettled } = await import("../src/model-usage.ts");
 const { writeRun } = await import("../../foldrun-core/src/store.ts");
 const { billing } = await import("../src/billing.ts");
@@ -90,4 +90,49 @@ test("code_run reports the credits drawn at settlement and leaves an open call a
   const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
   assert.equal(u.compute.meters.find(m => m.meter === "code")?.credits, 400);
   assert.equal(u.billed?.totalCredits, 300);
+});
+
+test("an execution settlement leaves the next step's compute, traffic and operator estimate intact", async () => {
+  const tenant = "partial", runId = "partial-run";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  writeRun(tenant, "desk", { id: runId, flow: "f", startedAt: t, status: "running",
+    steps: ["a", "b"].map(id => ({ executionId: id, agent: id, model: id, supply: "operator", costUsd: 1,
+      tokens: { input: 1, output: 1 }, status: "completed", computeSecs: 3600, reserved: { cpus: 1, memGiB: 0 },
+      traffic: { rxBytes: 1e9, txBytes: 0 } })) } as never);
+  appendLedgerFile(tenant, [{ t, runId, key: `run:${runId}:exec:a`, kind: "adjustment", reason: "usage", usd: -6,
+    split: { computeUsd: 2, networkUsd: 2, modelUsd: 2 } }]);
+  const b = billing(), { meterRates, listPrice } = b;
+  b.listPrice = q => ({ modelUsd: q.tokenCostUsd, computeUsd: 0 });
+  b.meterRates = () => ({ creditUsd: 0.01, vcpuUsdPerHour: 1, ramUsdPerGibHour: 0, diskUsdPerGibMonth: 0, networkInUsdPerGb: 1, networkOutUsdPerGb: 0, networkUsdPerGb: 1, storageUsdPerGbMonth: 0, margin: 1 });
+  try {
+    const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+    const m = Object.fromEntries(u.compute.meters.map(m => [m.meter, m.credits]));
+    assert.deepEqual([m.vcpu, m.network_in, u.billed?.totalCredits], [300, 300, 600]);
+    assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, b: 100 });
+  } finally {
+    b.listPrice = listPrice;
+    if (meterRates) b.meterRates = meterRates;
+    else delete b.meterRates;
+  }
+});
+
+test("gateway premiums follow non-Claude agents in both reports and measured compute excludes network", async () => {
+  const tenant = "agents", runId = "mixed-run";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  writeRun(tenant, "desk", { id: runId, flow: "f", startedAt: t, status: "completed",
+    steps: ["claude-x", "gpt-x"].map(model => ({ model, agent: model, status: "completed", supply: "foldrun", costUsd: 1 })) } as never);
+  appendLedgerFile(tenant, [
+    { t, runId, key: "model:mixed", kind: "adjustment", reason: "usage", usd: -1.5,
+      split: { ...plain, modelUsd: 1.5, coveredUsd: 1, coveredNormalUsd: 0.5, covered: { ...plain, modelUsd: 1 }, awaits: { closes, usd: 0.5 } } },
+    { t, runId, kind: "run", workspace: "desk", flow: "f", usd: 0, agents: {},
+      split: { ...plain, coveredUsd: 2, coveredNormalUsd: 1, covered: { ...plain, networkUsd: 2 } } },
+    { ...renewal, usd: 0.5, receipt: { closes, creditsUsd: 1 } },
+  ]);
+  const u = await accountUsage(tenant);
+  assert.equal(u.totals.platformUsd, 0);
+  const agents = u.workspaces[0]!.byAgent;
+  assert.deepEqual([agents["claude-x"]!.modelUsd, agents["gpt-x"]!.modelUsd], [1, 2]);
+  const h = await spendHistory(tenant);
+  assert.equal(h.platformUsd, 2);
+  assert.deepEqual(Object.fromEntries(h.byAgent.map(a => [a.name, a.totalUsd])), { "desk/claude-x": 1, "desk/gpt-x": 2 });
 });

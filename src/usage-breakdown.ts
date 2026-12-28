@@ -175,10 +175,18 @@ export async function usageBreakdowns(
   const returned = renewalPaid(book);
   const premiums = renewalPremiums(book, returned);
   const runLegs = new Map<string, ReturnType<typeof usageLegs>>();
+  const settled = new Map<string, Set<string>>();
+  const final = new Set<string>();
   const callExtras = new Map<string, number>();
   for (const e of book) {
     const premium = premiums.get(e) ?? 0;
     if (e.runId && e.split && (e.kind === "run" || isRunStepLine(e))) {
+      if (e.kind === "run") final.add(e.runId);
+      else {
+        const ids = settled.get(e.runId) ?? new Set<string>();
+        ids.add(e.key!.slice(`run:${e.runId}:exec:`.length));
+        settled.set(e.runId, ids);
+      }
       const legs = usageLegs(e.split, returned.get(e) ?? 0, premium);
       const total = runLegs.get(e.runId) ?? { computeUsd: 0, networkUsd: 0, modelUsd: 0 };
       total.computeUsd += legs.computeUsd;
@@ -251,10 +259,22 @@ export async function usageBreakdowns(
   const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netInBytes: 0, netOutBytes: 0 };
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
   const meterUsd = { vcpu: 0, ram: 0, disk: 0, network_in: 0, network_out: 0 };
+  // Until the final line arrives, only the booked executions share the
+  // ledger subtotal. Price the remaining steps separately at normal rates.
   for (const run of runs) {
+    const ids = !final.has(run.id) && settled.get(run.id);
+    if (!ids) {
+      priceSteps(run, run.steps, runLegs.get(run.id));
+      continue;
+    }
+    const booked = (s: RunRecord["steps"][number]) => ids.has(s.executionId ?? s.tries?.at(-1)?.execution ?? "");
+    priceSteps(run, run.steps.filter(booked), runLegs.get(run.id));
+    priceSteps(run, run.steps.filter(s => !booked(s)));
+  }
+  function priceSteps(run: RunRecord, steps: RunRecord["steps"], legs?: ReturnType<typeof usageLegs>) {
     const before = { ...comp };
     const operators: { row: TokenRow; usd: number }[] = [];
-    for (const s of run.steps) {
+    for (const s of steps) {
       // Bytes moved count whatever the status now and carried or not, as the
       // run meter reads them (a rewound loop step, a carried step run again).
       if (s.traffic) {
@@ -317,7 +337,6 @@ export async function usageBreakdowns(
         else operators.push({ row: r, usd: billedOf(p) });
       }
     }
-    const legs = runLegs.get(run.id);
     const modelWeights = operators.map(o => o.usd);
     const model = legs ? splitMicro(legs.modelUsd, modelWeights) : modelWeights;
     operators.forEach((o, i) => { o.row.billedCredits += model[i]! / creditUsd; });
