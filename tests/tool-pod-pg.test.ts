@@ -132,3 +132,21 @@ test("a Whisper lease: wanted while held, told at once, ended at release, and th
     await orm()!.execute(sql`DELETE FROM tool_leases WHERE tenant = ${T}`);
   }
 });
+
+test("a tool's first call is asked again while its name does not resolve, and for nothing else", async () => {
+  const { whenNamed } = await import("../src/tool-pod.ts");
+  const fault = (syscall: string) => Object.assign(new TypeError("fetch failed"), { cause: { syscall } });
+  let calls = 0;
+  const failing = (times: number, syscall: string) => async () => { if (++calls <= times) throw fault(syscall); return "file"; };
+  assert.equal(await whenNamed(failing(2, "getaddrinfo"), null, 200), "file");
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(whenNamed(failing(9, "connect"), null, 200), /fetch failed/);
+  assert.equal(calls, 1, "a connection that failed may have sent something");
+  calls = 0;
+  await assert.rejects(whenNamed(failing(99, "getaddrinfo"), null, 100), /fetch failed/);
+  assert.ok(calls > 1 && calls < 9, "it gives up");
+  calls = 0;
+  await assert.rejects(whenNamed(failing(9, "getaddrinfo"), AbortSignal.abort(), 200), /fetch failed/);
+  assert.equal(calls, 1, "a cancelled call is not asked again");
+});

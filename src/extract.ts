@@ -54,7 +54,7 @@ import { batchMeterAttempt, lockLiveBatchAttempt } from "./model-usage.ts";
 import { extractArtifacts, extractJobs, modelUsage } from "./schema.ts";
 import { rateLimit } from "./cache.ts";
 import { SEGMENT_TIMEOUT_MS, speechConfiguredFor, TranscribeError, transcribeWav } from "./transcribe.ts";
-import { onDemandFor, TOOL_CHANNEL, ToolStartError, toolsOnDemand, waitForTool } from "./tool-pod.ts";
+import { onDemandFor, TOOL_CHANNEL, ToolStartError, toolsOnDemand, waitForTool, whenNamed } from "./tool-pod.ts";
 import { billing, type ExtractPrices } from "./billing.ts";
 import type { CallWho, ExtractHold } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -456,13 +456,13 @@ async function parser(base: string, route: "extract" | "audio" | "probe", query:
     let res: Response;
     let body: Buffer;
     try {
-      res = await fetchFn(url, {
+      res = await whenNamed(() => fetchFn(url, {
         method: "POST",
         body: bytes as unknown as Uint8Array<ArrayBuffer>,
         headers: { "content-type": "application/octet-stream" },
         signal: abort,
         redirect: "error",
-      });
+      }), abort);
       body = res.ok ? await readCapped(res, max, route === "audio" ? "an audio segment" : "the text") : await readCapped(res, 64 * 1024, "an error");
     } catch (err) {
       if (err instanceof ExtractError) throw err;
