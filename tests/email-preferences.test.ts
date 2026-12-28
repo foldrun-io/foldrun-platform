@@ -91,3 +91,13 @@ test("honoured at send time: a run alert to an address that opted out is not sen
     globalThis.fetch = real;
   }
 });
+
+test("texts are an account-wide choice independent of mail", async () => {
+  const to = "mobile@example.test";
+  await p.setPreference("acme", to, "texts", false);
+  assert.equal(await p.mailAllowed("acme", to, "texts", null), false);
+  for (const kind of ["account", "run-alerts", "low-balance", "security", "billing"]) {
+    assert.equal(await p.mailAllowed("acme", to, kind, "desk"), true);
+  }
+  await assert.rejects(p.setPreference("acme", to, "texts", false, { workspace: "desk" }));
+});
