@@ -5701,9 +5701,15 @@ export function limits(env: NodeJS.ProcessEnv = process.env): { rpm: number; con
   return { rpm: n(env.FOLDRUN_GATEWAY_RPM, 300), concurrency: n(env.FOLDRUN_GATEWAY_CONCURRENCY, 32) };
 }
 
-/** How long one call may hold a slot before it is counted out anyway: a pod
- *  that died mid-stream never releases its slots, so each expires. */
-const SLOT_TTL_MS = 15 * 60_000;
+/** How long a slot stands after its last beat: a process that died mid-call
+ *  never releases its slots, so each is counted out this long after. The
+ *  process holding one renews it every SLOT_BEAT_MS for as long as the call
+ *  is open, however long that is. */
+const SLOT_TTL_MS = 90_000;
+const SLOT_BEAT_MS = 20_000;
+/** How long the whole set stands. Longer than one slot: during a release, an older gateway's slots in the same set
+ *  have no beat and count for up to 15 minutes. */
+const SLOT_SET_TTL_MS = 16 * 60_000;
 const localSlots = new Map<string, Set<string>>();
 
 /**
@@ -5739,7 +5745,7 @@ async function batchMinute(key: string, limit: number): Promise<RateVerdict> {
 /**
  * One of a key's open-call slots, across every gateway pod: a Redis sorted
  * set of open call ids scored by when each expires, trimmed, counted and
- * added in one script. Without Redis, a per-pod count (load control, not
+ * added in one script, and renewed until it is released. Without Redis, a per-pod count (load control, not
  * money: an outage must not stop every coding agent).
  */
 export async function takeSlot(keyId: string, limit: number, now = Date.now()): Promise<{ ok: boolean; release: () => Promise<void> }> {
@@ -5756,14 +5762,20 @@ export async function takeSlot(keyId: string, limit: number, now = Date.now()): 
         String(now + SLOT_TTL_MS),
         String(limit),
         id,
-        String(SLOT_TTL_MS),
+        String(SLOT_SET_TTL_MS),
       )) as number;
       let done = false;
+      // Written whole, not only pushed on: one that lapsed while Redis was out of reach is counted again.
+      const beat = got !== 1 ? undefined : setInterval(() => {
+        void c.multi().zadd(k, Date.now() + SLOT_TTL_MS, id).pexpire(k, SLOT_SET_TTL_MS).exec().catch(() => {});
+      }, SLOT_BEAT_MS);
+      beat?.unref();
       return {
         ok: got === 1,
         release: async () => {
           if (done || got !== 1) return;
           done = true;
+          clearInterval(beat);
           await c.zrem(k, id).catch(() => {});
         },
       };

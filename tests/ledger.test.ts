@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readLedger, recordRunCost, noteRunDeleted } from "../src/ledger.ts";
+import { readLedger, recordRunCost, noteRunDeleted, ledgerLabel } from "../src/ledger.ts";
 import { updateAdminState } from "../src/admin.ts";
 import { accountUsage } from "../src/usage.ts";
 
@@ -45,6 +45,13 @@ async function withAccount(body: () => void | Promise<void>) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("a usage line names its project, or says it was outside every one", () => {
+  const e = { t: "2026-12-28T00:00:00Z", kind: "run" as const, usd: -1 };
+  assert.equal(ledgerLabel({ ...e, workspace: "desk" }), "Run · desk");
+  assert.equal(ledgerLabel({ ...e, workspace: "desk", flow: "digest" }), "Run · desk · digest");
+  assert.equal(ledgerLabel(e), "API calls outside a project");
+});
 
 test("a free run writes nothing", async () => {
   await withAccount(async () => {

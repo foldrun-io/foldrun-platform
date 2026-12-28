@@ -217,9 +217,12 @@ function safeTenants(): string[] {
   }
 }
 
+/** How long the hourly pass leaves a run just stopped to the worker that drove it, which books the last cost. */
+const STOPPED_GRACE_MS = 180_000;
+
 /**
  * Try again, once per marked run. The hourly pass calls this per tenant;
- * a marker whose run no longer exists is dropped with a log line, because
+ * a marker whose run no longer exists in any project is dropped with a log line, because
  * there is nothing left to charge and nothing to charge it to.
  */
 export async function redriveUnsettled(
@@ -230,15 +233,21 @@ export async function redriveUnsettled(
   const settled: string[] = [];
   const still: string[] = [];
   for (const u of listUnsettled(tenant)) {
-    if (!u.workspace) {
+    // No name on a torn marker; and the old one after the project was renamed, whose run is under the new.
+    // One read decides: a rename landing between two would drop the marker of a run that is still there.
+    let run = u.workspace ? readRun(tenant, u.workspace, u.runId) : null;
+    if (!run) {
       const matches = listWorkspaces(tenant).filter(w => readRun(tenant, w.name, u.runId));
-      if (matches.length !== 1) {
+      if (matches.length > 1 || (!u.workspace && matches.length === 0)) {
         still.push(u.runId);
         continue;
       }
-      u.workspace = matches[0].name;
+      if (matches.length) {
+        u.workspace = matches[0].name;
+        run = readRun(tenant, u.workspace, u.runId);
+        if (!run) { still.push(u.runId); continue; } // moved again meanwhile: the next pass
+      }
     }
-    const run = readRun(tenant, u.workspace, u.runId);
     if (!run) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
@@ -246,6 +255,8 @@ export async function redriveUnsettled(
       continue;
     }
     if (run.status !== "completed" && run.status !== "failed") { still.push(u.runId); continue; }
+    // Stopped a moment ago: its worker may still be writing what the last call cost, and a run is charged once.
+    if (run.stopRequested && !u.attempts && Date.now() - Date.parse(run.finishedAt ?? "") < STOPPED_GRACE_MS) { still.push(u.runId); continue; }
     const result = await settleRun(tenant, u.workspace, u.runId, { charge: opts.charge, backoffMs: [], log });
     if (result === false) {
       still.push(u.runId);

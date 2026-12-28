@@ -327,7 +327,9 @@ export function ledgerLabel(e: LedgerEntry): string {
   const r = entryReason(e);
   switch (r) {
     case "usage":
-      return `Run · ${e.workspace ?? ""}${e.flow ? ` · ${e.flow}` : ""}`;
+      // A call outside every project (/v1/messages or a tool on a key), in the billing page's words.
+      if (!e.workspace) return "API calls outside a project";
+      return `Run · ${e.workspace}${e.flow ? ` · ${e.flow}` : ""}`;
     case "pod":
       return `Pod session${e.note ? ` · ${e.note.split(" ")[0]}` : ""}`;
     case "fee":
