@@ -19,7 +19,7 @@
 
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { historicalMoveUsage } from "./project-move-usage.ts";
-import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro, periodPaidUsd, spentUsd, renewalPaid, renewalPremiums, usagePremium, usageLegs, splitMicro, isRunStepLine } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { isClaude } from "./wallet-only.ts";
@@ -175,24 +175,18 @@ export async function usageBreakdowns(
   const returned = renewalPaid(book);
   const premiums = renewalPremiums(book, returned);
   const runLegs = new Map<string, ReturnType<typeof usageLegs>>();
-  const settled = new Map<string, Set<string>>();
-  const final = new Set<string>();
+  const executions = new Map<string, Map<string, ReturnType<typeof usageLegs>>>();
   const callExtras = new Map<string, number>();
   for (const e of book) {
     const premium = premiums.get(e) ?? 0;
     if (e.runId && e.split && (e.kind === "run" || isRunStepLine(e))) {
-      if (e.kind === "run") final.add(e.runId);
-      else {
-        const ids = settled.get(e.runId) ?? new Set<string>();
-        ids.add(e.key!.slice(`run:${e.runId}:exec:`.length));
-        settled.set(e.runId, ids);
-      }
       const legs = usageLegs(e.split, returned.get(e) ?? 0, premium);
-      const total = runLegs.get(e.runId) ?? { computeUsd: 0, networkUsd: 0, modelUsd: 0 };
-      total.computeUsd += legs.computeUsd;
-      total.networkUsd += legs.networkUsd;
-      total.modelUsd += legs.modelUsd;
-      runLegs.set(e.runId, total);
+      if (e.kind === "run") runLegs.set(e.runId, legs);
+      else {
+        const booked = executions.get(e.runId) ?? new Map<string, typeof legs>();
+        booked.set(e.key!.slice(`run:${e.runId}:exec:`.length), legs);
+        executions.set(e.runId, booked);
+      }
     } else if (e.key) {
       const extra = usagePremium(e, premium);
       if (extra > 0) callExtras.set(e.key, extra);
@@ -259,20 +253,55 @@ export async function usageBreakdowns(
   const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netInBytes: 0, netOutBytes: 0 };
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
   const meterUsd = { vcpu: 0, ram: 0, disk: 0, network_in: 0, network_out: 0 };
-  // Until the final line arrives, only the booked executions share the
-  // ledger subtotal. Price the remaining steps separately at normal rates.
+  // Each booked execution owns its price. Only the remainder is on the
+  // final line (or estimated while the run is still open).
   for (const run of runs) {
-    const ids = !final.has(run.id) && settled.get(run.id);
-    if (!ids) {
+    const booked = executions.get(run.id);
+    if (!booked) {
       priceSteps(run, run.steps, runLegs.get(run.id));
       continue;
     }
-    const booked = (s: RunRecord["steps"][number]) => ids.has(s.executionId ?? s.tries?.at(-1)?.execution ?? "");
-    priceSteps(run, run.steps.filter(booked), runLegs.get(run.id));
-    priceSteps(run, run.steps.filter(s => !booked(s)));
+    const groups = new Map<string, RunRecord["steps"]>();
+    const add = (id: string, step: RunRecord["steps"][number]) => {
+      const group = groups.get(id) ?? [];
+      group.push(step);
+      groups.set(id, group);
+    };
+    for (const step of meteredSteps(run)) {
+      const tries = step.tries ?? [];
+      if (!tries.some(t => t.execution)) {
+        const id = step.executionId ?? "";
+        add(booked.has(id) ? id : "", step);
+        continue;
+      }
+      // A loop can revisit the same step after a settlement boundary.
+      const parts = new Map<string, typeof tries>();
+      for (const t of tries) {
+        const id = t.execution && booked.has(t.execution) ? t.execution : "";
+        const rows = parts.get(id) ?? [];
+        rows.push(t);
+        parts.set(id, rows);
+      }
+      if (parts.size === 1) {
+        add([...parts.keys()][0]!, step);
+        continue;
+      }
+      const traffic = step.traffic ?? step.actual;
+      const remainder = parts.has("") ? "" : [...parts.keys()].at(-1);
+      for (const [id, rows] of parts) {
+        const bytes = (key: "rxBytes" | "txBytes") => {
+          const sum = (items: typeof tries) => items.reduce((n, t) => n + (t[key] ?? 0), 0);
+          // Older attempts left their traffic on the step alone.
+          return sum(rows) + (id === remainder ? Math.max(0, (traffic?.[key] ?? 0) - sum(tries)) : 0);
+        };
+        add(id, { ...step, ...sumAttempts(rows), tries: rows, traffic: { rxBytes: bytes("rxBytes"), txBytes: bytes("txBytes") } });
+      }
+    }
+    for (const [id, steps] of groups) priceSteps(run, steps, id ? booked.get(id) : runLegs.get(run.id));
   }
   function priceSteps(run: RunRecord, steps: RunRecord["steps"], legs?: ReturnType<typeof usageLegs>) {
     const before = { ...comp };
+    let computeSecs = 0;
     const operators: { row: TokenRow; usd: number }[] = [];
     for (const s of steps) {
       // Bytes moved count whatever the status now and carried or not, as the
@@ -285,6 +314,7 @@ export async function usageBreakdowns(
       if (s.carriedFrom || s.reusedFrom) continue;
       const secs = s.computeSecs ?? 0;
       if (s.reserved && secs > 0) {
+        computeSecs += secs;
         comp.coreSecs += secs * s.reserved.cpus;
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
@@ -347,7 +377,7 @@ export async function usageBreakdowns(
     const rx = comp.netInBytes - before.netInBytes, tx = comp.netOutBytes - before.netOutBytes;
     const base = { steps: 0, tokenCostUsd: 0, computeSecs: 0 };
     const compute = (coreSecs: number, gibSecs: number, diskGibSecs: number) =>
-      b.price({ ...base, compute: { coreSecs, gibSecs, diskGibSecs, flatSecs: 0, busyCpuSecs: 0 } }, null, run.pricing).computeUsd;
+      b.price({ ...base, computeSecs, compute: { coreSecs, gibSecs, diskGibSecs, flatSecs: 0, busyCpuSecs: 0 } }, null, run.pricing).computeUsd;
     const network = (netInBytes: number, netOutBytes: number) =>
       b.price({ ...base, netInBytes, netOutBytes, netBytes: netInBytes + netOutBytes }, null, run.pricing).networkUsd;
     const cw = run.pricing ? [compute(cpu, 0, 0), compute(0, ram, 0), compute(0, 0, disk)]

@@ -109,6 +109,9 @@ test("an execution settlement leaves the next step's compute, traffic and operat
     const m = Object.fromEntries(u.compute.meters.map(m => [m.meter, m.credits]));
     assert.deepEqual([m.vcpu, m.network_in, u.billed?.totalCredits], [300, 300, 600]);
     assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, b: 100 });
+    appendLedgerFile(tenant, [{ t, runId, kind: "run", workspace: "desk", usd: -1, split: { ...plain, modelUsd: 1 } }]);
+    const final = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+    assert.deepEqual(Object.fromEntries(final.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, b: 100 });
   } finally {
     b.listPrice = listPrice;
     if (meterRates) b.meterRates = meterRates;
@@ -135,4 +138,38 @@ test("gateway premiums follow non-Claude agents in both reports and measured com
   const h = await spendHistory(tenant);
   assert.equal(h.platformUsd, 2);
   assert.deepEqual(Object.fromEntries(h.byAgent.map(a => [a.name, a.totalUsd])), { "desk/claude-x": 1, "desk/gpt-x": 2 });
+});
+
+test("a tool premium survives when the only recorded model is Claude", async () => {
+  const tenant = "tool-agent", runId = "run-search";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  writeRun(tenant, "desk", { id: runId, flow: "f", startedAt: t, status: "completed",
+    steps: [{ model: "claude-x", agent: "a", status: "completed", supply: "foldrun", costUsd: 1 }] } as never);
+  appendLedgerFile(tenant, [
+    { t, runId, key: "model:search", kind: "adjustment", reason: "usage", usd: -1,
+      split: { ...plain, modelUsd: 1, coveredUsd: 2, coveredNormalUsd: 1, covered: { ...plain, modelUsd: 2 } } },
+    { t, runId, kind: "run", workspace: "desk", flow: "f", usd: 0, agents: {} },
+  ]);
+  assert.equal((await accountUsage(tenant)).workspaces[0]!.byAgent.a!.modelUsd, 3);
+  assert.equal((await spendHistory(tenant)).byAgent[0]!.totalUsd, 3);
+});
+
+test("two settled executions of a loop keep their own models and credits", async () => {
+  const tenant = "loop", runId = "run-loop";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  const tries = ["a", "b"].map((model, i) => ({ n: i + 1, model, execution: model, supply: "operator", costUsd: 1, tokens: { input: 1, output: 1 } }));
+  writeRun(tenant, "desk", { id: runId, flow: "f", startedAt: t, status: "completed",
+    steps: [{ agent: "a", status: "completed", executionId: "b", models: ["a", "b"], tries }] } as never);
+  appendLedgerFile(tenant, [
+    { t, runId, key: `run:${runId}:exec:a`, kind: "adjustment", reason: "usage", usd: 0,
+      split: { ...plain, coveredUsd: 2, coveredNormalUsd: 1, covered: { ...plain, modelUsd: 2 } } },
+    { t, runId, key: `run:${runId}:exec:b`, kind: "adjustment", reason: "usage", usd: -1, split: { ...plain, modelUsd: 1 } },
+    { t, runId, kind: "run", usd: 0, split: plain },
+  ]);
+  const b = billing(), { listPrice } = b;
+  b.listPrice = q => ({ modelUsd: q.tokenCostUsd, computeUsd: 0 });
+  try {
+    const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+    assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, b: 100 });
+  } finally { b.listPrice = listPrice; }
 });

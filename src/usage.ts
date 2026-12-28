@@ -20,7 +20,7 @@ import path from "node:path";
 import { listWorkspaces, listRuns, readRun, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
 import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro, renewalPaid, renewalPremiums, usagePremium, usageLegs, usageAgents } from "./ledger.ts";
-import { isClaude } from "./wallet-only.ts";
+import { callShares } from "./gateway-shares.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
@@ -176,40 +176,6 @@ function du(dir: string): number {
   };
   walk(dir);
   return total;
-}
-
-/** What a step's calls through the gateway cost: never those on the
- *  organization's own key, or on the operator's, which the run's charge holds. */
-function gatewayCost(s: RunRecord["steps"][number], eligibleOnly: boolean): number {
-  const cost = (call: { supply?: string; meteredAtDoor?: boolean; costUsd?: number | null; model?: string }, provider?: string) => {
-    if (call.supply !== "foldrun" && !call.meteredAtDoor) return 0;
-    if (eligibleOnly && isClaude(provider ?? s.supplyProvider ?? "", call.model ?? s.model)) return 0;
-    return call.costUsd ?? 0;
-  };
-  const tries = s.tries ?? [];
-  return tries.some(t => t.supply) ? tries.reduce((n, t) => n + cost(t, t.provider), 0) : cost(s);
-}
-
-/** What a run's model calls were charged, per agent: by what each agent's
- *  calls through the gateway cost (a proportion: the total is exact, a tool
- *  one agent alone called is shared too), else as the run's own charge was. Empty when nothing
- *  says, so the amount is left out of the agents rather than guessed. */
-function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}, premium = 0): Record<string, number> {
-  const costs: Record<string, number> = {};
-  const eligible: Record<string, number> = {};
-  for (const s of run?.steps ?? []) {
-    if ((s.status !== "completed" && s.status !== "failed") || s.carriedFrom || s.reusedFrom) continue;
-    costs[s.agent] = (costs[s.agent] ?? 0) + Math.max(0, gatewayCost(s, false));
-    if (premium) eligible[s.agent] = (eligible[s.agent] ?? 0) + Math.max(0, gatewayCost(s, true));
-  }
-  const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
-  const weights = sum(costs) > 0 ? costs : charged;
-  if (!(usd > 0) || !(sum(weights) > 0)) return {};
-  const names = Object.keys(weights);
-  const parts = splitMicro(micro(usd - premium), Object.values(weights));
-  // Only fall back to the recorded split when gateway costs are unavailable.
-  const extra = splitMicro(premium, weights === costs ? Object.values(eligible) : Object.values(weights));
-  return Object.fromEntries(names.map((agent, i) => [agent, micro(parts[i]! + (extra[i] ?? 0))]));
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;

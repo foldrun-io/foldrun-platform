@@ -1,0 +1,37 @@
+import type { RunRecord } from "../../foldrun-core/src/store.ts";
+import { micro, splitMicro } from "./ledger.ts";
+import { isClaude } from "./wallet-only.ts";
+
+/** What a step's calls through the gateway cost: never those on the
+ *  organization's own key, or on the operator's, which the run's charge holds. */
+export function gatewayTokenCost(s: RunRecord["steps"][number], eligibleOnly = false): number {
+  const cost = (call: { supply?: string; meteredAtDoor?: boolean; costUsd?: number | null; model?: string }, provider?: string) => {
+    if (call.supply !== "foldrun" && !call.meteredAtDoor) return 0;
+    if (eligibleOnly && isClaude(provider ?? s.supplyProvider ?? "", call.model ?? s.model)) return 0;
+    return Math.max(0, call.costUsd ?? 0);
+  };
+  const tries = s.tries ?? [];
+  return tries.some(t => t.supply || t.meteredAtDoor) ? tries.reduce((n, t) => n + cost(t, t.provider), 0) : cost(s);
+}
+
+/** What a run's model calls were charged, per agent: by what each agent's
+ *  calls through the gateway cost (a proportion: the total is exact, a tool
+ *  one agent alone called is shared too), else as the run's own charge was. Empty when nothing
+ *  says, so the amount is left out of the agents rather than guessed. */
+export function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}, premium = 0, includeRunning = false): Record<string, number> {
+  const costs: Record<string, number> = {};
+  const eligible: Record<string, number> = {};
+  for (const s of run?.steps ?? []) {
+    if ((!includeRunning && s.status !== "completed" && s.status !== "failed") || s.carriedFrom || s.reusedFrom) continue;
+    costs[s.agent] = (costs[s.agent] ?? 0) + gatewayTokenCost(s);
+    if (premium) eligible[s.agent] = (eligible[s.agent] ?? 0) + gatewayTokenCost(s, true);
+  }
+  const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
+  const weights = sum(costs) > 0 ? costs : charged;
+  if (!(usd > 0) || !(sum(weights) > 0)) return {};
+  const names = Object.keys(weights);
+  const parts = splitMicro(micro(usd - premium), Object.values(weights));
+  // A tool can carry a premium even when all recorded models are Claude.
+  const extra = splitMicro(premium, weights === costs && sum(eligible) > 0 ? Object.values(eligible) : Object.values(weights));
+  return Object.fromEntries(names.map((agent, i) => [agent, micro(parts[i]! + (extra[i] ?? 0))]));
+}
