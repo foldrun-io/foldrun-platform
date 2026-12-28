@@ -5707,6 +5707,9 @@ export function limits(env: NodeJS.ProcessEnv = process.env): { rpm: number; con
  *  is open, however long that is. */
 const SLOT_TTL_MS = 90_000;
 const SLOT_BEAT_MS = 20_000;
+/** How long the whole set stands. Longer than one slot: during a release, an older gateway's slots in the same set
+ *  have no beat and count for up to 15 minutes. */
+const SLOT_SET_TTL_MS = 16 * 60_000;
 const localSlots = new Map<string, Set<string>>();
 
 /**
@@ -5759,12 +5762,12 @@ export async function takeSlot(keyId: string, limit: number, now = Date.now()): 
         String(now + SLOT_TTL_MS),
         String(limit),
         id,
-        String(SLOT_TTL_MS),
+        String(SLOT_SET_TTL_MS),
       )) as number;
       let done = false;
       // Written whole, not only pushed on: one that lapsed while Redis was out of reach is counted again.
       const beat = got !== 1 ? undefined : setInterval(() => {
-        void c.multi().zadd(k, Date.now() + SLOT_TTL_MS, id).pexpire(k, SLOT_TTL_MS).exec().catch(() => {});
+        void c.multi().zadd(k, Date.now() + SLOT_TTL_MS, id).pexpire(k, SLOT_SET_TTL_MS).exec().catch(() => {});
       }, SLOT_BEAT_MS);
       beat?.unref();
       return {

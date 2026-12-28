@@ -31,6 +31,7 @@ test("an open call keeps its slot however long it runs; a dead process's comes b
       await cache()!.ping(); // the beat's write went before this on the same connection
     }
     assert.equal((await door.takeSlot(key, 1)).ok, false, "twenty minutes on, the call still holds its slot");
+    assert.ok((await cache()!.pttl(`gwc:{${key}}`)) > 15 * 60_000, "the set outlives an older gateway's 15-minute slots");
     // Its process dies: no beat, no release.
     t.mock.timers.reset();
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 20 * 60_000 + 120_000 });
