@@ -80,6 +80,7 @@ export const BILLING_TESTS = new Set([
   "one-wallet-room.test.ts",
   "one-wallet-claude.test.ts",
   "one-wallet-supply.test.ts",
+  "more-credits-simulation.test.ts",
   "one-wallet-draw.test.ts",
   "one-wallet-facts.test.ts",
   "one-wallet-load.test.ts",
