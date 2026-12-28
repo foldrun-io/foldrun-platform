@@ -335,17 +335,18 @@ export async function operatorCase(id: string): Promise<{ case: OperatorCase; me
 export const operatorFile = (id: string, file: string): Promise<CaseFileIn> => fileWhere(sql`f.id = ${file} AND c.id = ${id}`);
 
 /** An operator's answer, or an internal note. An answer waits on the customer unless a status is given; a note moves nothing. */
-export async function operatorReply(by: string, id: string, m: { body: string; files: CaseFileIn[]; internal: boolean; status?: CaseStatus }): Promise<OperatorCase> {
+export async function operatorReply(by: string, id: string, m: { body: string; files: CaseFileIn[]; internal: boolean; status?: CaseStatus }): Promise<OperatorCase & { firstAnswerKey?: string }> {
   return tx(async (q) => {
     const r = await held(q, sql`id = ${id}`);
     await addRow(q, id, { from: "support", author: by, internal: m.internal, body: m.body, files: m.files });
     if (m.internal) return forOperator(r);
     const status = m.status ?? (r.status === "closed" ? "closed" : "pending");
-    return forOperator((await q.execute(sql`
+    const answered = forOperator((await q.execute(sql`
       UPDATE support_cases SET status = ${status}, last_from = 'support', answered_at = coalesce(answered_at, now()), updated_at = clock_timestamp(),
         assignee = coalesce(assignee, ${by}),
         closed_at = ${status === "closed" ? sql`coalesce(closed_at, now())` : sql`NULL`}, solved = ${status === "closed" ? sql`solved` : sql`NULL`}
       WHERE id = ${id} RETURNING *`)).rows[0] as Row);
+    return r.last_from === "customer" ? { ...answered, firstAnswerKey: `answer:${id}:${iso(r.waiting_since)}` } : answered;
   });
 }
 

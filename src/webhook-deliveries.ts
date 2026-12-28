@@ -46,6 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
+import { tellByText } from "./sms.ts";
 import { faNum, oneLine } from "../../foldrun-core/src/mail-layout.ts";
 import { memberFileContents } from "./data-lock.ts";
 import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
@@ -567,7 +568,7 @@ export async function ownerEmail(tenant: string): Promise<string | null> {
 /** The account owner's login address alone — no billing contact behind it.
  *  For a caller that IS the billing contact (the hosted wallet's warning
  *  address), where falling back to billing().contactEmail would ask itself. */
-export async function ownerLoginEmail(tenant: string): Promise<string | null> {
+export async function ownerLoginEmail(tenant: string, strict = false): Promise<string | null> {
   try {
     const { ownerOf } = await import("./ownership.ts");
     let people: { id: string; email: string; tenant: string; createdAt: string; owner?: boolean }[];
@@ -582,7 +583,8 @@ export async function ownerLoginEmail(tenant: string): Promise<string | null> {
     const { expandPeople } = await import("./people.ts");
     const owner = ownerOf(expandPeople(people), tenant);
     if (owner?.email) return owner.email;
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     // no people file on this install
   }
   return null;
@@ -601,6 +603,8 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
   const subId = subOfKey(workspace);
   const sub = subId ? await getSubscription(tenant, subId) : null;
   const m = switchedOffMail({ brand, workspace, subId, description: sub?.description ?? null, origin: originOf(sub?.url ?? ""), shown: subId ? "" : webhookTarget(tenant, workspace).shown, reason: String(e.disabledReason), base });
+  if (subId) void tellByText({ tenant, brand, email: to, category: "account", id: "stopped",
+    values: { what: "اشتراک وب‌هوک" }, key: `webhook:${subId}:${e.disabledAt}` });
   await sendMail({ tenant, mail, face: mailFaceOf(brand), to, category: "account", ...(subId ? {} : { workspace }), subject: m.subject, text: m.text });
 }
 

@@ -7,6 +7,7 @@
 // because secrets are missing. Never one per run: each is a mark one worker
 // claims (flow-proof.ts), and a completed run clears them.
 
+import { tellByText } from "./sms.ts";
 import { recordedFlowName } from "../../foldrun-core/src/flow-identity.ts";
 import { personStopped, type FailureKind } from "../../foldrun-core/src/failure.ts";
 import { sendMail } from "../../foldrun-core/src/mail.ts";
@@ -121,6 +122,8 @@ async function mailOwner(tenant: string, workspace: string, flow: FlowInfo, mark
     if (mark && !(await claimFlowMark(tenant, workspace, flow.name, mark, { told: true }))) return;
     const base = ((brand === "cloudagent" ? cloudagentPublicUrl() : "") || process.env.FOLDRUN_PUBLIC_URL || "").replace(/\/+$/, "");
     const text = flowMailText(brand, write(base ? `${base}/dashboard/${encodeURIComponent(workspace)}/${page}` : ""));
+    if (mark === "flow-off") void tellByText({ tenant, brand, email: to, category: "run-alerts", workspace,
+      id: "stopped", values: { what: "فلوی " + flow.name }, key: `flow-mail:${workspace}:${id.key}` });
     const r = await sendMail({
       tenant, mail, face: mailFaceOf(brand), to, category: "run-alerts", workspace, ...text,
       // Sent because the project's notify: reaches nobody: the reader is the flow's owner.
