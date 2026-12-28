@@ -187,3 +187,35 @@ test("a rewound step without booked executions retains its compute and operator 
   assert.equal(u.compute.bySize[0]?.hours, 1);
   assert.equal(u.tokens.byModel.find(r => r.model === "writer")?.inputTokens, 3);
 });
+
+test("an old move snapshot without execution IDs keeps booked credits, including a tokenless operator", async () => {
+  const tenant = "old-move", runId = "run-old";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  writeRun(tenant, "desk", { id: runId, startedAt: t, status: "completed", steps: [
+    { agent: "a", status: "completed", supply: "operator", model: "first", costUsd: 2, tokens: null, computeSecs: 60, reserved: { cpus: 1, memGiB: 0 } },
+    { agent: "b", status: "completed", supply: "operator", model: "second", costUsd: 1, tokens: { input: 1, output: 1 } },
+  ] } as never);
+  appendLedgerFile(tenant, [
+    { t, runId, key: `run:${runId}:exec:a`, kind: "adjustment", reason: "usage", usd: -4, split: { ...plain, computeUsd: 1, modelUsd: 3 } },
+    { t, runId, kind: "run", usd: 0, split: plain },
+  ]);
+  const b = billing(), { listPrice } = b;
+  b.listPrice = q => ({ modelUsd: q.tokenCostUsd, computeUsd: 0 });
+  try {
+    const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
+    assert.equal(u.compute.meters.find(m => m.meter === "vcpu")?.credits, 100);
+    assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { first: 200, second: 100 });
+  } finally { b.listPrice = listPrice; }
+});
+
+test("gateway shares count rewound attempts and only the current execution of a carried step", async () => {
+  const { callShares } = await import("../src/gateway-shares.ts");
+  const attempt = { model: "gpt-x", supply: "foldrun", costUsd: 1 };
+  const run = { id: "here", steps: [
+    { ...attempt, agent: "loop", status: "pending", tries: [attempt] },
+    { ...attempt, agent: "again", status: "skipped", carriedFrom: "old", executionRun: "here", executionId: "new",
+      tries: [{ ...attempt, execution: "old", costUsd: 9 }, { ...attempt, execution: "new" }] },
+    { agent: "other", status: "completed", supply: "foldrun", model: "claude-x", costUsd: 1 },
+  ] };
+  assert.deepEqual(callShares(5, run as never, {}, 2), { loop: 2, again: 2, other: 1 });
+});

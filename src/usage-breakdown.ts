@@ -300,6 +300,19 @@ export async function usageBreakdowns(
         add(id, slice);
       }
     }
+    // Older move snapshots kept the meters but no execution IDs. With a
+    // final line, all of those meters together own the full settlement.
+    const final = runLegs.get(run.id);
+    if (final && groups.size === 1 && groups.has("") && !run.steps.some(s => s.executionId || s.tries?.some(t => t.execution))) {
+      const total = { ...final };
+      for (const legs of booked.values()) {
+        total.computeUsd += legs.computeUsd;
+        total.networkUsd += legs.networkUsd;
+        total.modelUsd += legs.modelUsd;
+      }
+      priceSteps(run, groups.get("")!, total);
+      continue;
+    }
     for (const [id, steps] of groups) priceSteps(run, steps, id ? booked.get(id) : runLegs.get(run.id));
   }
   function priceSteps(run: RunRecord, steps: RunRecord["steps"], legs?: ReturnType<typeof usageLegs>) {
@@ -350,7 +363,7 @@ export async function usageBreakdowns(
           })
         : [{ model: s.model ?? "unknown", provider: undefined as string | undefined, supply: s.supply, door: s.meteredAtDoor ?? false, tokens: s.tokens ?? null, cost: s.costUsd ?? 0 }];
       // What reached the account's own key or the operator's sent directly; foldrun's door is in model_usage (above).
-      const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (listed && p.cost > 0)));
+      const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (p.cost > 0 && (listed || p.supply === "operator"))));
       if (!here.length) continue;
       // The operator's: billed from what the attempts here cost, each attempt its share.
       const billedOf = (p: (typeof parts)[number]) =>

@@ -1,4 +1,4 @@
-import type { RunRecord } from "../../foldrun-core/src/store.ts";
+import { meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { micro, splitMicro } from "./ledger.ts";
 import { isClaude } from "./wallet-only.ts";
 
@@ -21,7 +21,7 @@ export function gatewayTokenCost(s: RunRecord["steps"][number], eligibleOnly = f
 export function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}, premium = 0, includeRunning = false): Record<string, number> {
   const costs: Record<string, number> = {};
   const eligible: Record<string, number> = {};
-  for (const s of run?.steps ?? []) {
+  for (const s of run?.steps ? meteredSteps(run) : []) {
     if ((!includeRunning && s.status !== "completed" && s.status !== "failed") || s.carriedFrom || s.reusedFrom) continue;
     costs[s.agent] = (costs[s.agent] ?? 0) + gatewayTokenCost(s);
     if (premium) eligible[s.agent] = (eligible[s.agent] ?? 0) + gatewayTokenCost(s, true);

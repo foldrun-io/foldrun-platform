@@ -88,7 +88,7 @@ test("a fenced move resumes from checkpoints and switches revision ownership exa
   await pool.query(`
     INSERT INTO run_records (tenant,workspace,run_id,status,started_at,summary,record)
     VALUES ($1,'desk','retained','completed','2026-12-01','{}',
-      '{"payer":"original-payer","startedBy":"original-actor","steps":[{"agent":"a","status":"completed","computeSecs":8,"supplyProvider":"anthropic","retryModels":["one","two"],"costEstimated":true,"tries":[{"n":1,"attempt":2,"costUsd":0.3,"costEstimated":true,"result":"private reply"}],"instruction":"private prompt"}]}')
+      '{"payer":"original-payer","startedBy":"original-actor","steps":[{"agent":"a","status":"completed","computeSecs":8,"executionId":"exec-a","supplyProvider":"anthropic","retryModels":["one","two"],"costEstimated":true,"tries":[{"n":1,"execution":"exec-a","attempt":2,"costUsd":0.3,"costEstimated":true,"result":"private reply"}],"instruction":"private prompt"}]}')
   `, [source]);
   await pool.query(`INSERT INTO run_outputs (tenant,workspace,run_id,agent,manifest,files,bytes)
     VALUES ($1,'desk','retained','a',$2,1,$3)`, [source, ref, contents.length]);
@@ -179,10 +179,11 @@ test("a fenced move resumes from checkpoints and switches revision ownership exa
   assert.equal(history.rows[0].record.billingOrigin, source);
   assert.equal(history.rows[0].record.startedBy, "original-actor");
   const accounting = await pool.query("SELECT data->'run' AS run FROM platform_marks WHERE tenant=$1 AND kind='project-move-usage' AND key='retained'", [source]);
+  assert.equal(accounting.rows[0].run.steps[0].executionId, "exec-a");
   assert.equal(accounting.rows[0].run.steps[0].computeSecs, 8);
   assert.equal(accounting.rows[0].run.steps[0].instruction, undefined);
   assert.equal(accounting.rows[0].run.steps[0].supplyProvider, "anthropic");
-  assert.deepEqual(accounting.rows[0].run.steps[0].tries, [{ n: 1, attempt: 2, costUsd: 0.3, costEstimated: true }]);
+  assert.deepEqual(accounting.rows[0].run.steps[0].tries, [{ n: 1, execution: "exec-a", attempt: 2, costUsd: 0.3, costEstimated: true }]);
   assert.equal(accounting.rows[0].run.steps[0].costEstimated, true);
   const sessions = await pool.query("SELECT owner,client,archived FROM code_sessions WHERE tenant=$1 ORDER BY owner", [target]);
   assert.deepEqual(sessions.rows, [{ owner: "former", client: null, archived: true }, { owner: "receiver", client: null, archived: false }]);
