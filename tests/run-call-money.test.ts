@@ -35,6 +35,8 @@ test("runCallRows: a run's finished calls with their step meter, margin and sett
   ]);
   assert.equal((await usage.runCallRows("acme", ["r1", "r2"])).length, 3);
   assert.deepEqual(await usage.runCallRows("acme", []), []);
+  const page = await usage.runCallRowsFor(new Map([["acme", ["r1"]], ["other", ["r2"]]]));
+  assert.deepEqual(page.map(r => r.runId), ["r1", "r1"], "each payer is restricted to its own requested runs");
   assert.deepEqual(await usage.runCallRows("other", ["r1"]), [], "another account's rows are never read");
 });
 

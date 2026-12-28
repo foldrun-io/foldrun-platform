@@ -22,7 +22,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
@@ -868,6 +868,9 @@ export async function callCosts(tenant: string, ids: readonly string[], margin =
 
 /** One finished call of a run, as much as its money needs (FOL-660). */
 export interface RunCallMoney {
+  /** Requested for attributing subscription premiums to eligible steps. */
+  provider?: string;
+  model?: string;
   runId: string;
   /** The step that made it (its meterId), null when the row does not say. */
   meter: string | null;
@@ -884,9 +887,16 @@ export interface RunCallMoney {
  *  still open is left out: what a person is shown counts what has ended,
  *  and an open row holds its worst case (FOL-588). One query. A store that
  *  cannot be read throws: the caller falls back to the steps' own figures. */
-export async function runCallRows(tenant: string, runIds: readonly string[]): Promise<RunCallMoney[]> {
-  if (!runIds.length) return [];
-  const pick = (x: { runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+export async function runCallRows(tenant: string, runIds: readonly string[], includeModel = false): Promise<RunCallMoney[]> {
+  return runCallRowsFor(new Map([[tenant, runIds]]), includeModel);
+}
+
+/** One page may include runs moved from several original payers. */
+export async function runCallRowsFor(groups: ReadonlyMap<string, readonly string[]>, includeModel = false): Promise<RunCallMoney[]> {
+  const wanted = [...groups].filter(([, ids]) => ids.length);
+  if (!wanted.length) return [];
+  const pick = (x: { provider: string; model: string; runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+    ...(includeModel ? { provider: x.provider, model: x.model } : {}),
     runId: x.runId as string,
     meter: x.meter ?? null,
     settledKey: x.settledKey,
@@ -896,13 +906,13 @@ export async function runCallRows(tenant: string, runIds: readonly string[]): Pr
   });
   if (databaseEnabled()) {
     const rows = await ormRequired()
-      .select({ runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
+      .select({ provider: modelUsage.provider, model: modelUsage.model, runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
       .from(modelUsage)
-      .where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, [...runIds]), sql`${modelUsage.status} <> 'open'`));
+      .where(and(or(...wanted.map(([tenant, ids]) => and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, [...ids])))), sql`${modelUsage.status} <> 'open'`));
     return rows.map((r) => pick({ ...r, costUsd: Number(r.costUsd), margin: r.margin === null || r.margin === undefined ? null : Number(r.margin) }));
   }
-  const want = new Set(runIds);
-  return readFileStrict().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
+  const want = new Map(wanted.map(([tenant, ids]) => [tenant, new Set(ids)]));
+  return readFileStrict().filter((x) => x.runId !== null && want.get(x.tenant)?.has(x.runId) && x.status !== "open").map(pick);
 }
 
 /** Who served the calls a run's step made (its meterId): the one that wrote
@@ -1145,6 +1155,21 @@ export async function markCoveredCounted(tenant: string, key: string, t: Pick<Re
     writeFile(rows);
     return ids;
   });
+}
+
+/** Include the whole settlement when a report cuts across UTC days. */
+export async function callsByKeys(tenant: string, keys: string[]): Promise<ModelUsageRow[]> {
+  if (!keys.length) return [];
+  if (!databaseEnabled()) {
+    const wanted = new Set(keys);
+    return readFile().filter(x => x.tenant === tenant && x.settledKey && wanted.has(x.settledKey));
+  }
+  const rows: ModelUsageRow[] = [];
+  for (let i = 0; i < keys.length; i += 1000) {
+    const batch = await ormRequired().select().from(modelUsage).where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.settledKey, keys.slice(i, i + 1000))));
+    rows.push(...batch.map(fromDb));
+  }
+  return rows;
 }
 
 /** The rows one settlement key claimed: what its ledger line charges. */

@@ -19,7 +19,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { listWorkspaces, listRuns, readRun, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
-import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro } from "./ledger.ts";
+import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro, renewalPaid, renewalPremiums, usagePremium, usageLegs, usageAgents } from "./ledger.ts";
+import { callShares } from "./gateway-shares.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
@@ -177,32 +178,6 @@ function du(dir: string): number {
   return total;
 }
 
-/** What a step's calls through the gateway cost: never those on the
- *  organization's own key, or on the operator's, which the run's charge holds. */
-function gatewayCost(s: RunRecord["steps"][number]): number {
-  const through = (x: { supply?: string; meteredAtDoor?: boolean }) => x.supply === "foldrun" || x.meteredAtDoor === true;
-  const tries = s.tries ?? [];
-  if (tries.some((t) => t.supply)) return tries.reduce((n, t) => n + (through(t) ? t.costUsd ?? 0 : 0), 0);
-  return through(s) ? s.costUsd ?? 0 : 0;
-}
-
-/** What a run's model calls were charged, per agent: by what each agent's
- *  calls through the gateway cost (a proportion: the total is exact, a tool
- *  one agent alone called is shared too), else as the run's own charge was. Empty when nothing
- *  says, so the amount is left out of the agents rather than guessed. */
-function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}): Record<string, number> {
-  const costs: Record<string, number> = {};
-  for (const s of run?.steps ?? []) {
-    if ((s.status !== "completed" && s.status !== "failed") || s.carriedFrom || s.reusedFrom) continue;
-    costs[s.agent] = (costs[s.agent] ?? 0) + Math.max(0, gatewayCost(s));
-  }
-  const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
-  const weights = sum(costs) > 0 ? costs : charged;
-  if (!(usd > 0) || !(sum(weights) > 0)) return {};
-  const parts = splitMicro(usd, Object.values(weights));
-  return Object.fromEntries(Object.keys(weights).map((agent, i) => [agent, parts[i]!]));
-}
-
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
 
@@ -256,18 +231,47 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const current = new Set<string>();
   // What each run's calls through the gateway were charged: lines of their own.
   const calls = new Map<string, Calls>();
+  const modelPremiums = new Map<string, number>();
   const charged = new Map<string, Record<string, number>>();
-  for (const e of await readLedger(tenant)) {
+  const runExtras = new Map<string, { amount: Calls; agents: Record<string, number> }[]>();
+  const book = await readLedger(tenant);
+  const returned = renewalPaid(book);
+  const premiums = renewalPremiums(book, returned);
+  for (const e of book) {
     if (e.kind === "run" && e.runId && e.agents) charged.set(e.runId, e.agents);
-    if (!isRunModelLine(e)) continue;
+    if (!isRunModelLine(e)) {
+      if (!e.runId || !e.split || !(e.kind === "run" || isRunStepLine(e))) continue;
+      // The measured bucket already prices the work at normal rates.
+      const renewal = premiums.get(e) ?? 0;
+      const extra = usagePremium(e, renewal);
+      if (!(extra > 0)) continue;
+      const legs = usageLegs(e.split, returned.get(e) ?? 0, renewal);
+      const covered = e.split.covered;
+      const normal = e.split.coveredNormal;
+      const direct = covered && normal
+        ? [covered.computeUsd - normal.computeUsd, covered.networkUsd - normal.networkUsd, covered.modelUsd - normal.modelUsd]
+        : covered ? splitMicro(micro(extra - renewal), [covered.computeUsd, covered.networkUsd, covered.modelUsd]) : [];
+      const models = micro(legs.modelUsd - e.split.modelUsd - (covered?.modelUsd ?? 0) + (direct[2] ?? 0));
+      // listPrice measures compute only, so leave both network amounts out.
+      const code = micro(legs.computeUsd - e.split.computeUsd - (covered?.computeUsd ?? 0) + (direct[0] ?? 0));
+      const parts = runExtras.get(e.runId) ?? [];
+      parts.push({ amount: { models, code }, agents: e.agents ?? {} });
+      runExtras.set(e.runId, parts);
+      continue;
+    }
     // At the price they were charged; one the operator waived, at what it lists at,
     // as the compute beside it is (the page says it is measured, not billed).
-    const usd = e.waived?.length ? (billing().modelChargeOf?.(e.cost ?? 0) ?? e.cost ?? 0) : spentUsd(e);
+    const usd = e.waived?.length ? (billing().modelChargeOf?.(e.cost ?? 0) ?? e.cost ?? 0) : spentUsd(e) + (premiums.get(e) ?? 0);
     const code = (e.split?.computeUsd ?? 0) + (e.split?.covered?.computeUsd ?? 0) > 0 || e.waived?.includes("compute") ? usd : 0; // a line is all code_run or none of it
+    if (!code && !e.waived?.length) modelPremiums.set(e.runId!, (modelPremiums.get(e.runId!) ?? 0) + usagePremium(e, premiums.get(e) ?? 0));
     const was = calls.get(e.runId!) ?? NO_CALLS;
     calls.set(e.runId!, { models: was.models + usd - code, code: was.code + code });
   }
 
+  const measured = (id: string) => (runExtras.get(id) ?? []).reduce(
+    (sum, { amount }) => ({ models: sum.models + amount.models, code: sum.code + amount.code }),
+    calls.get(id) ?? NO_CALLS,
+  );
   for (const ws of listWorkspaces(tenant)) {
     if (!scopeAllows(opts.workspaces ?? null, ws.name)) continue;
     const wsBucket = bucket();
@@ -278,8 +282,9 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
       if (run.billingOrigin && run.billingOrigin !== tenant) continue;
       current.add(run.id);
       const ofRun = calls.get(run.id) ?? NO_CALLS;
-      addRun(wsBucket, run, limits, ofRun);
-      addRun((byFlow[run.flow] ??= bucket()), run, limits, ofRun);
+      const all = measured(run.id);
+      addRun(wsBucket, run, limits, all);
+      addRun((byFlow[run.flow] ??= bucket()), run, limits, all);
       // Steps attribute to their agent; the run count on an agent bucket
       // means "runs this agent took part in".
       const seen = new Set<string>();
@@ -298,7 +303,13 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
         a.gibSecs += secs * lim.memoryGiB;
         a.diskGibSecs += secs * lim.diskGiB;
       }
-      for (const [agent, usd] of Object.entries(callShares(ofRun.models, run, charged.get(run.id)))) (byAgent[agent] ??= bucket()).callsUsd += usd;
+      // A run or execution premium follows its recorded agents, independently
+      // of which agent made the most gateway calls.
+      for (const { amount, agents } of runExtras.get(run.id) ?? []) {
+        for (const [agent, usd] of Object.entries(callShares(amount.models, null, agents))) (byAgent[agent] ??= bucket()).callsUsd += usd;
+        for (const [agent, usd] of Object.entries(callShares(amount.code, null, agents))) (byAgent[agent] ??= bucket()).codeUsd += usd;
+      }
+      for (const [agent, usd] of Object.entries(callShares(ofRun.models, run, charged.get(run.id), modelPremiums.get(run.id)))) (byAgent[agent] ??= bucket()).callsUsd += usd;
       for (const [agent, usd] of Object.entries(callShares(ofRun.code, run, charged.get(run.id)))) (byAgent[agent] ??= bucket()).codeUsd += usd;
     }
 
@@ -341,7 +352,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const accountWide = (opts.workspaces ?? null) === null;
   if (accountWide) {
     for (const run of await historicalMoveUsage(tenant)) {
-      if (!current.has(run.id)) addRun(totals, run, limits, calls.get(run.id));
+      if (!current.has(run.id)) addRun(totals, run, limits, measured(run.id));
     }
   }
   // The storage meter has one measure (storage-measure.ts): the directory
@@ -511,6 +522,8 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
   };
 
   const book = await readLedger(tenant);
+  const returned = renewalPaid(book);
+  const premiums = renewalPremiums(book, returned);
   const runLines = new Map(book.filter((e) => e.kind === "run" && e.runId).map((e) => [e.runId!, e]));
   const records = new Map<string, RunRecord | null>(); // each read once: a run may have many such lines
   const recordOf = (ws: string, id: string) => {
@@ -529,7 +542,8 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     // A run settled step by step (FOL-713 B3b-3) may have steps a boundary
     // booked on lines of their own (`run:<id>:exec:…`): their money is the
     // run's too, and its final line counts the run once, a zero included.
-    const usd = spentUsd(e);
+    const premium = premiums.get(e) ?? 0;
+    const usd = spentUsd(e) + premium;
     const stepLine = isRunStepLine(e) && usd > 0;
     const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
     // A run charged nothing itself still counts as one when its calls were.
@@ -543,9 +557,9 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     periods.add(period);
     totalUsd += usd;
     if (e.split) {
-      const paid = e.split.covered;
-      modelUsd += e.split.modelUsd + (paid?.modelUsd ?? 0);
-      platformUsd += e.split.computeUsd + e.split.networkUsd + (paid ? paid.computeUsd + paid.networkUsd : 0);
+      const legs = usageLegs(e.split, returned.get(e) ?? 0, premium);
+      modelUsd += legs.modelUsd;
+      platformUsd += legs.computeUsd + legs.networkUsd;
     } else {
       unsplitUsd += usd;
     }
@@ -555,9 +569,10 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     const ws = of.workspace ?? "?";
     if (of.flow) add(byFlow, `${ws}/${of.flow}`, period, usd, runs);
     else unattributedUsd += usd;
-    // The run's record says what each agent's calls cost; not asked when the charge names one agent.
-    const ask = calls && of.workspace && Object.keys(of.agents ?? {}).length !== 1;
-    const agents = calls ? callShares(usd, ask ? recordOf(of.workspace!, e.runId!) : null, of.agents) : e.agents ?? {};
+    // Even a single agent on the compute line need not be the one using a premium model.
+    const modelPremium = calls && !e.split?.computeUsd && !e.split?.covered?.computeUsd ? usagePremium(e, premium) : 0;
+    const ask = calls && of.workspace && (modelPremium > 0 || Object.keys(of.agents ?? {}).length !== 1);
+    const agents = calls ? callShares(usd, ask ? recordOf(of.workspace!, e.runId!) : null, of.agents, modelPremium) : usageAgents(e, premium);
     for (const [agent, share] of Object.entries(agents)) {
       add(byAgent, `${ws}/${agent}`, period, share, 0);
     }

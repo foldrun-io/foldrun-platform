@@ -92,7 +92,7 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   // nothing, and the older estimate (and a workspace budget's room) stands
   // (Codex review).
   const withCovered = claudeOnly ?? billing().planClaudeOnly?.() === true;
-  const covered = (e: { split?: { coveredUsd?: number; subPeriod?: string } }) => (withCovered || e.split?.subPeriod ? Math.max(0, e.split?.coveredUsd ?? 0) : 0);
+  const covered = (e: { split?: { coveredUsd?: number; coveredNormalUsd?: number; subPeriod?: string } }) => (withCovered || e.split?.subPeriod ? Math.max(0, e.split?.coveredNormalUsd ?? e.split?.coveredUsd ?? 0) : 0);
   const charges = (await readLedger(tenant))
     .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0 || covered(e) > 0))
     .slice(-SAMPLE)

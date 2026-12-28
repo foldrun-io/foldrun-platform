@@ -5,7 +5,7 @@
 // Two views of one number, kept apart on purpose:
 //
 //   · CONSUMPTION (tokens.byModel, compute.meters): what the period's runs
-//     and model calls used, priced at the rates in force now. Read from the
+//     and model calls used, using settled charges where available. Read from the
 //     run records and model_usage, which already hold every fact.
 //   · BILLED (billed): what the ledger charged over the period, which is
 //     the bill. A run admitted before a price change, or a waiver, makes the
@@ -19,10 +19,11 @@
 
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { historicalMoveUsage } from "./project-move-usage.ts";
-import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { readLedger, entryReason, micro, periodPaidUsd, spentUsd } from "./ledger.ts";
+import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { readLedger, entryReason, micro, periodPaidUsd, spentUsd, renewalPaid, renewalPremiums, usagePremium, usageLegs, splitMicro, isRunStepLine } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
-import { callsInDays } from "./model-usage.ts";
+import { isClaude } from "./wallet-only.ts";
+import { callsByKeys, callsInDays, type ModelUsageRow } from "./model-usage.ts";
 import { codeSecondsInDays } from "./code-jobs.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import type { StorageBasis } from "./storage-measure.ts";
@@ -168,6 +169,30 @@ export async function usageBreakdowns(
   }
   const runIds = new Set(runs.map((r) => r.id));
 
+  // Allocate before filtering: a renewal or another call on the same
+  // settlement can fall outside the requested days or workspace.
+  const book = await readLedger(tenant);
+  const returned = renewalPaid(book);
+  const premiums = renewalPremiums(book, returned);
+  const runLegs = new Map<string, ReturnType<typeof usageLegs>>();
+  const executions = new Map<string, Map<string, ReturnType<typeof usageLegs>>>();
+  const callExtras = new Map<string, number>();
+  for (const e of book) {
+    const premium = premiums.get(e) ?? 0;
+    if (e.runId && e.split && (e.kind === "run" || isRunStepLine(e))) {
+      const legs = usageLegs(e.split, returned.get(e) ?? 0, premium);
+      if (e.kind === "run") runLegs.set(e.runId, legs);
+      else {
+        const booked = executions.get(e.runId) ?? new Map<string, typeof legs>();
+        booked.set(e.key!.slice(`run:${e.runId}:exec:`.length), legs);
+        executions.set(e.runId, booked);
+      }
+    } else if (e.key) {
+      const extra = usagePremium(e, premium);
+      if (extra > 0) callExtras.set(e.key, extra);
+    }
+  }
+
   // ---- tokens
   const rows = new Map<string, TokenRow>();
   const row = (supply: TokenRow["supply"], provider: string, model: string): TokenRow => {
@@ -184,11 +209,29 @@ export async function usageBreakdowns(
 
   // code_run's calls (FOL-303) are compute: their own meter below, never a "model" row.
   let codeCredits = 0;
-  for (const c of await callsInDays(tenant, period.from, period.to)) {
+  const calls = await callsInDays(tenant, period.from, period.to);
+  const normalCharge = (c: ModelUsageRow) => typeof c.margin === "number" ? c.costUsd * c.margin
+    : c.provider === "foldrun" && c.model === "tool:code_run" ? c.costUsd : b.modelChargeOf?.(c.costUsd) ?? c.costUsd;
+  const keys = new Set(calls.flatMap(c => c.settledKey && callExtras.has(c.settledKey) ? [c.settledKey] : []));
+  const groups = new Map<string, ModelUsageRow[]>();
+  for (const c of await callsByKeys(tenant, [...keys])) {
+    if (!c.settledKey || c.covered || isClaude(c.provider, c.model)) continue;
+    const group = groups.get(c.settledKey) ?? [];
+    group.push(c);
+    groups.set(c.settledKey, group);
+  }
+  const extraById = new Map<string, number>();
+  for (const [key, group] of groups) {
+    group.sort((a, b) => a.id.localeCompare(b.id));
+    const shares = splitMicro(callExtras.get(key)!, group.map(normalCharge));
+    group.forEach((c, i) => extraById.set(c.id, shares[i]!));
+  }
+  for (const c of calls) {
     // A scoped caller sees the calls of their own runs, never host jobs.
     if (!accountWide && !(c.runId && runIds.has(c.runId))) continue;
+    const charged = (normalCharge(c) + (extraById.get(c.id) ?? 0)) / creditUsd;
     if (c.provider === "foldrun" && c.model === "tool:code_run") {
-      codeCredits += (typeof c.margin === "number" ? c.costUsd * c.margin : c.costUsd) / creditUsd;
+      codeCredits += charged;
       continue;
     }
     // The Usage page and CLI both display the model column verbatim.
@@ -203,14 +246,80 @@ export async function usageBreakdowns(
     r.providerCostUsd = micro((r.providerCostUsd ?? 0) + c.costUsd);
     if (c.status === "estimated" || c.status === "open") r.estimatedCalls = (r.estimatedCalls ?? 0) + 1;
     // A row keeps the margin it was held at (a tool's is 1); older rows, today's.
-    r.billedCredits += (typeof c.margin === "number" ? c.costUsd * c.margin : b.modelChargeOf?.(c.costUsd) ?? c.costUsd) / creditUsd;
+    r.billedCredits += charged;
   }
 
   let byokTokens = 0;
   const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netInBytes: 0, netOutBytes: 0 };
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
+  const meterUsd = { vcpu: 0, ram: 0, disk: 0, network_in: 0, network_out: 0 };
+  // Each booked execution owns its price. Only the remainder is on the
+  // final line (or estimated while the run is still open).
+  const continuations = new WeakSet<RunRecord["steps"][number]>();
   for (const run of runs) {
-    for (const s of run.steps) {
+    const booked = executions.get(run.id);
+    if (!booked) {
+      priceSteps(run, meteredSteps(run), runLegs.get(run.id));
+      continue;
+    }
+    const groups = new Map<string, RunRecord["steps"]>();
+    const add = (id: string, step: RunRecord["steps"][number]) => {
+      const group = groups.get(id) ?? [];
+      group.push(step);
+      groups.set(id, group);
+    };
+    for (const step of meteredSteps(run)) {
+      const tries = step.tries ?? [];
+      if (!tries.some(t => t.execution)) {
+        const id = step.executionId ?? "";
+        add(booked.has(id) ? id : "", step);
+        continue;
+      }
+      // A loop can revisit the same step after a settlement boundary.
+      const parts = new Map<string, typeof tries>();
+      for (const t of tries) {
+        const id = t.execution && booked.has(t.execution) ? t.execution : "";
+        const rows = parts.get(id) ?? [];
+        rows.push(t);
+        parts.set(id, rows);
+      }
+      if (parts.size === 1) {
+        add([...parts.keys()][0]!, step);
+        continue;
+      }
+      const traffic = step.traffic ?? step.actual;
+      const remainder = parts.has("") ? "" : [...parts.keys()].at(-1);
+      for (const [id, rows] of parts) {
+        const bytes = (key: "rxBytes" | "txBytes") => {
+          const sum = (items: typeof tries) => items.reduce((n, t) => n + (t[key] ?? 0), 0);
+          // Older attempts left their traffic on the step alone.
+          return sum(rows) + (id === remainder ? Math.max(0, (traffic?.[key] ?? 0) - sum(tries)) : 0);
+        };
+        const slice = { ...step, ...sumAttempts(rows), tries: rows, traffic: { rxBytes: bytes("rxBytes"), txBytes: bytes("txBytes") } };
+        if (id !== remainder) continuations.add(slice);
+        add(id, slice);
+      }
+    }
+    // Older move snapshots kept the meters but no execution IDs. With a
+    // final line, all of those meters together own the full settlement.
+    const final = runLegs.get(run.id);
+    if (final && groups.size === 1 && groups.has("") && !run.steps.some(s => s.executionId || s.tries?.some(t => t.execution))) {
+      const total = { ...final };
+      for (const legs of booked.values()) {
+        total.computeUsd += legs.computeUsd;
+        total.networkUsd += legs.networkUsd;
+        total.modelUsd += legs.modelUsd;
+      }
+      priceSteps(run, groups.get("")!, total);
+      continue;
+    }
+    for (const [id, steps] of groups) priceSteps(run, steps, id ? booked.get(id) : runLegs.get(run.id));
+  }
+  function priceSteps(run: RunRecord, steps: RunRecord["steps"], legs?: ReturnType<typeof usageLegs>) {
+    const before = { ...comp };
+    let computeSecs = 0;
+    const operators: { row: TokenRow; usd: number }[] = [];
+    for (const s of steps) {
       // Bytes moved count whatever the status now and carried or not, as the
       // run meter reads them (a rewound loop step, a carried step run again).
       if (s.traffic) {
@@ -221,6 +330,7 @@ export async function usageBreakdowns(
       if (s.carriedFrom || s.reusedFrom) continue;
       const secs = s.computeSecs ?? 0;
       if (s.reserved && secs > 0) {
+        computeSecs += secs;
         comp.coreSecs += secs * s.reserved.cpus;
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
@@ -231,7 +341,7 @@ export async function usageBreakdowns(
         comp.netOutBytes += s.actual?.txBytes ?? 0;
       }
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
-      sz.steps += 1;
+      if (!continuations.has(s)) sz.steps += 1;
       sz.secs += secs;
       sz.core += (s.reserved?.cpus ?? 0) * secs;
       sz.gib += (s.reserved?.memGiB ?? 0) * secs;
@@ -253,11 +363,11 @@ export async function usageBreakdowns(
           })
         : [{ model: s.model ?? "unknown", provider: undefined as string | undefined, supply: s.supply, door: s.meteredAtDoor ?? false, tokens: s.tokens ?? null, cost: s.costUsd ?? 0 }];
       // What reached the account's own key or the operator's sent directly; foldrun's door is in model_usage (above).
-      const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (listed && p.cost > 0)));
+      const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (p.cost > 0 && (listed || p.supply === "operator"))));
       if (!here.length) continue;
       // The operator's: billed from what the attempts here cost, each attempt its share.
       const billedOf = (p: (typeof parts)[number]) =>
-        b.listPrice({ tokenCostUsd: listed ? billedTokenCost({ credential: s.credential, supply: p.supply, meteredAtDoor: p.door, costUsd: p.cost }) : billedTokenCost(s), cpuSecs: 0, gibSecs: 0, computeSecs: 0 }).modelUsd / creditUsd;
+        b.listPrice({ tokenCostUsd: listed ? billedTokenCost({ credential: s.credential, supply: p.supply, meteredAtDoor: p.door, costUsd: p.cost }) : billedTokenCost(s), cpuSecs: 0, gibSecs: 0, computeSecs: 0 }).modelUsd;
       for (const p of here) {
         const supply = p.supply === "operator" ? "operator" : "own";
         // A listed attempt's provider: what its row recorded — every listed row is written with it when known, so
@@ -270,9 +380,35 @@ export async function usageBreakdowns(
         r.cacheReadTokens += p.tokens?.cacheRead ?? 0;
         r.cacheWriteTokens += p.tokens?.cacheWrite ?? 0;
         if (supply === "own") byokTokens += (p.tokens?.input ?? 0) + (p.tokens?.output ?? 0);
-        else r.billedCredits += billedOf(p);
+        else operators.push({ row: r, usd: billedOf(p) });
       }
     }
+    const modelWeights = operators.map(o => o.usd);
+    const model = legs ? splitMicro(legs.modelUsd, modelWeights) : modelWeights;
+    operators.forEach((o, i) => { o.row.billedCredits += model[i]! / creditUsd; });
+
+    // Weight settled legs at the run's normal prices. With no settlement
+    // the same weights are the estimate. Keep full precision until display.
+    const cpu = comp.coreSecs - before.coreSecs, ram = comp.gibSecs - before.gibSecs, disk = comp.diskGibSecs - before.diskGibSecs;
+    const rx = comp.netInBytes - before.netInBytes, tx = comp.netOutBytes - before.netOutBytes;
+    const base = { steps: 0, tokenCostUsd: 0, computeSecs: 0 };
+    const compute = (coreSecs: number, gibSecs: number, diskGibSecs: number) =>
+      b.price({ ...base, computeSecs, compute: { coreSecs, gibSecs, diskGibSecs, flatSecs: 0, busyCpuSecs: 0 } }, null, run.pricing).computeUsd;
+    const network = (netInBytes: number, netOutBytes: number) =>
+      b.price({ ...base, netInBytes, netOutBytes, netBytes: netInBytes + netOutBytes }, null, run.pricing).networkUsd;
+    const cw = run.pricing ? [compute(cpu, 0, 0), compute(0, ram, 0), compute(0, 0, disk)]
+      : rates ? [cpu * rates.vcpuUsdPerHour / 3600, ram * rates.ramUsdPerGibHour / 3600, disk * rates.diskUsdPerGibMonth / 3600 / MONTH_HOURS] : [0, 0, 0];
+    const nw = run.pricing ? [network(rx, 0), network(0, tx)]
+      : rates ? [rx * rates.networkInUsdPerGb / TRAFFIC_GB, tx * rates.networkOutUsdPerGb / TRAFFIC_GB] : [0, 0];
+    const allocate = (usd: number | undefined, weights: number[], fallback: number[]) =>
+      usd === undefined ? weights : splitMicro(usd, weights.some(w => w > 0) ? weights : fallback);
+    const c = allocate(legs?.computeUsd, cw, [cpu || (ram || disk ? 0 : 1), ram, disk]);
+    const n = allocate(legs?.networkUsd, nw, [rx, tx || (rx ? 0 : 1)]);
+    meterUsd.vcpu += c[0]!;
+    meterUsd.ram += c[1]!;
+    meterUsd.disk += c[2]!;
+    meterUsd.network_in += n[0]!;
+    meterUsd.network_out += n[1]!;
   }
   const byModel = [...rows.values()]
     .map((r) => ({ ...r, billedCredits: r3(r.billedCredits) }))
@@ -287,13 +423,12 @@ export async function usageBreakdowns(
   const overGb = includedGb === null ? 0 : Math.max(0, storageGb - includedGb);
 
   // ---- the ledger over the period: pod sessions, the bill, the plan fee
-  const ledger = accountWide ? (await readLedger(tenant)).filter((e) => e.t.slice(0, 10) >= period.from && e.t.slice(0, 10) <= period.to) : [];
+  const ledger = accountWide ? book.filter((e) => e.t.slice(0, 10) >= period.from && e.t.slice(0, 10) <= period.to) : [];
   const hours = (secs: number) => secs / 3600;
   // Each pod meter is the sum of its ledger lines (the kind is the note's
   // first word). The browser meter is both of Chromium's pods: the account's
   // pool and the per-step browse pod.
-  // A session the plan covered is written at $0 (coveredUsd on it): it ran,
-  // so it counts here too (Codex, 3 Dec 2026), its credits adding nothing.
+  // A session paid entirely by the plan still counts, even with no cash charge.
   const podLines = (...kinds: string[]) => ledger.filter((e) => e.usd <= 0 && entryReason(e) === "pod" && kinds.includes((e.note ?? "").split(" ")[0] ?? ""));
   const podMeter = (meter: "search" | "browser" | "warm", kinds: string[], note: string): MeterLine => {
     const lines = podLines(...kinds);
@@ -309,7 +444,7 @@ export async function usageBreakdowns(
       quantity: accountWide ? r3(hours(secs)) : null,
       unit: "pod-hour",
       rateCreditsPerUnit: null,
-      credits: r3(lines.reduce((n, e) => n + spentUsd(e), 0) / creditUsd),
+      credits: r3(lines.reduce((n, e) => n + spentUsd(e) + (premiums.get(e) ?? 0), 0) / creditUsd),
       sessions: lines.length,
       networkGb: r3(net / GB),
       // Each way only where some session measured it: a period of older
@@ -319,11 +454,11 @@ export async function usageBreakdowns(
       note,
     };
   };
-  const storageCredits = ledger.filter((e) => (e.note ?? "").startsWith("storage") && entryReason(e) === "fee").reduce((n, e) => n + spentUsd(e), 0) / creditUsd;
+  const storageCredits = ledger.filter((e) => (e.note ?? "").startsWith("storage") && entryReason(e) === "fee").reduce((n, e) => n + spentUsd(e) + (premiums.get(e) ?? 0), 0) / creditUsd;
   // A plan sold in credits: its price bought the credits its use is counted in,
   // so the two are never added.
   const inCredits = credits?.wallet !== undefined || ledger.some((e) => periodPaidUsd(e) > 0);
-  const billedUsd = ledger.filter((e) => e.kind !== "expire" && !(inCredits && (e.key ?? "").startsWith("codingplan:")) && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e), 0);
+  const billedUsd = ledger.filter((e) => e.kind !== "expire" && !(inCredits && (e.key ?? "").startsWith("codingplan:")) && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e) + (premiums.get(e) ?? 0), 0);
 
   const meters: MeterLine[] = [
     { meter: "vcpu", quantity: r3(hours(comp.coreSecs)), unit: "vCPU-hour", rateCreditsPerUnit: rateCredits(rates, rates?.vcpuUsdPerHour), credits: 0 },
@@ -351,11 +486,7 @@ export async function usageBreakdowns(
     }
   }
   for (const m of meters) {
-    // The deprecated both-ways row carries no credits of its own: network_in
-    // and network_out price the same bytes, and a client adding up the rows
-    // must not count them twice (Codex, 3 Dec 2026).
-    if (m.meter === "storage" || m.meter === "network" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
-    m.credits = r3(m.quantity * m.rateCreditsPerUnit);
+    if (Object.hasOwn(meterUsd, m.meter)) m.credits = r3(meterUsd[m.meter as keyof typeof meterUsd] / creditUsd);
   }
 
   const perHour = (core: number, gib: number, disk: number): number | null =>

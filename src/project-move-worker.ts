@@ -267,12 +267,12 @@ async function transferProjectHistory(tx: Db, move: MoveOffer) {
         'id', run_id, 'startedAt', started_at, 'steps', coalesce((
           SELECT jsonb_agg(s.value - ARRAY(
             SELECT k FROM jsonb_object_keys(s.value) AS k WHERE k NOT IN (
-              'status','agent','traffic','carriedFrom','reusedFrom','computeSecs','reserved','actual',
+              'executionId','executionRun','executionsHere','status','agent','traffic','carriedFrom','reusedFrom','computeSecs','reserved','actual',
               'size','supply','supplyProvider','credential','model','models','retryModels','tokens','costUsd','costEstimated','meteredAtDoor','tries'
             )
           ) || jsonb_build_object('tries', (
             SELECT jsonb_agg(t.value - ARRAY(
-              SELECT k FROM jsonb_object_keys(t.value) AS k WHERE k NOT IN ('n','attempt','model','provider','supply','meteredAtDoor','tokens','costUsd','costEstimated')
+              SELECT k FROM jsonb_object_keys(t.value) AS k WHERE k NOT IN ('execution','computeSecs','rxBytes','txBytes','n','attempt','model','provider','supply','meteredAtDoor','tokens','costUsd','costEstimated')
             ))
             FROM jsonb_array_elements(coalesce(nullif(s.value->'tries','null'::jsonb),'[]'::jsonb)) t
           )))
