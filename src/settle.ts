@@ -234,15 +234,20 @@ export async function redriveUnsettled(
   const still: string[] = [];
   for (const u of listUnsettled(tenant)) {
     // No name on a torn marker; and the old one after the project was renamed, whose run is under the new.
-    if (!u.workspace || !readRun(tenant, u.workspace, u.runId)) {
+    // One read decides: a rename landing between two would drop the marker of a run that is still there.
+    let run = u.workspace ? readRun(tenant, u.workspace, u.runId) : null;
+    if (!run) {
       const matches = listWorkspaces(tenant).filter(w => readRun(tenant, w.name, u.runId));
       if (matches.length > 1 || (!u.workspace && matches.length === 0)) {
         still.push(u.runId);
         continue;
       }
-      if (matches.length) u.workspace = matches[0].name;
+      if (matches.length) {
+        u.workspace = matches[0].name;
+        run = readRun(tenant, u.workspace, u.runId);
+        if (!run) { still.push(u.runId); continue; } // moved again meanwhile: the next pass
+      }
     }
-    const run = readRun(tenant, u.workspace, u.runId);
     if (!run) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
