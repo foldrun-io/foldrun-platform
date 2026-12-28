@@ -141,6 +141,8 @@ export interface PlanAllowanceBars {
 /** One wallet, everything in credits, as GET /v1/usage's `wallet` says it
  *  (foldrun-infra docs/one-wallet-plan.md). Whole credits, rounded down. */
 export interface OneWallet {
+  /** Subscription multiplier outside Claude. Defaults to 1. */
+  otherRate?: number;
   /** What can still be spent: the two parts together, never below zero. */
   leftCredits: number;
   /** The live period's credits; null without one. */
@@ -173,14 +175,26 @@ export interface WalletFacts {
   ends: { kind: "topup" | "gift"; credits: number; endsAt: string }[];
   neverEndsCredits: number;
   /** Old terms: when the renewal moves this plan to one wallet, and to what. */
-  changes: { at: string; name: string; credits: number; week: number; claudeDiscount: number } | null;
+  changes: { at: string; name: string; credits: number; week: number; claudeDiscount: number; otherRate?: number } | null;
 }
 
-/** What Claude costs an organization from its subscription's credits, USD per
- *  million tokens; a model its plan does not include is not listed. */
+type SubscriberRates = Pick<CustomerModelRates, "inputPerMTok" | "outputPerMTok"> &
+  Partial<Pick<CustomerModelRates, "cacheReadPerMTok" | "cacheWritePerMTok">>;
+
+/** Model rates are subscription USD per million tokens. Meter and tool
+ *  rows keep the top-up price in usd alongside subscriptionUsd. */
 export interface SubscriberPrices {
+  /** Subscription multiplier outside Claude. Defaults to 1. */
+  otherRate?: number;
   discount: number;
-  prices: { provider: string; model: string; inputPerMTok: number; outputPerMTok: number; over?: { inputPerMTok: number; outputPerMTok: number } }[];
+  prices: (SubscriberRates & {
+    provider: string;
+    model: string;
+    topUp?: CustomerModelPrice;
+    over?: SubscriberRates & { overPromptTokens?: number };
+  })[];
+  meters?: (PricingCatalogue["meters"][number] & { subscriptionUsd: number })[];
+  tools?: (NonNullable<PricingCatalogue["tools"]>[number] & { subscriptionUsd: number })[];
 }
 
 export interface AccountCredits {
@@ -201,6 +215,8 @@ export interface AccountCredits {
  *  Max; Ultra 23 Dec), as the public reads it. Every figure is the operator's console
  *  setting at `version`; a size whose price is not set is not listed. */
 export interface SubscriptionTerms {
+  /** Subscription multiplier outside Claude. Defaults to 1. */
+  otherRate?: number;
   id: "starter" | "pro" | "max" | "ultra";
   name: string;
   /** What thirty days cost, USD. */
@@ -839,7 +855,7 @@ export interface Billing {
   } | null>;
   /** One wallet's facts, or null where it does not apply. */
   walletFacts?(tenant: string): Promise<WalletFacts | null>;
-  /** Claude's prices from this organization's subscription credits, or null. */
+  /** Prices from this organization's subscription credits, or null. */
   subscriberPrices?(tenant: string): Promise<SubscriberPrices | null>;
   /** The public catalogue of plans and rates. Absent: nothing is sold. */
   catalogue?(): PricingCatalogue;

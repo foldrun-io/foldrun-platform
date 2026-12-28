@@ -868,6 +868,9 @@ export async function callCosts(tenant: string, ids: readonly string[], margin =
 
 /** One finished call of a run, as much as its money needs (FOL-660). */
 export interface RunCallMoney {
+  /** Requested for attributing subscription premiums to eligible steps. */
+  provider?: string;
+  model?: string;
   runId: string;
   /** The step that made it (its meterId), null when the row does not say. */
   meter: string | null;
@@ -884,9 +887,10 @@ export interface RunCallMoney {
  *  still open is left out: what a person is shown counts what has ended,
  *  and an open row holds its worst case (FOL-588). One query. A store that
  *  cannot be read throws: the caller falls back to the steps' own figures. */
-export async function runCallRows(tenant: string, runIds: readonly string[]): Promise<RunCallMoney[]> {
+export async function runCallRows(tenant: string, runIds: readonly string[], includeModel = false): Promise<RunCallMoney[]> {
   if (!runIds.length) return [];
-  const pick = (x: { runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+  const pick = (x: { provider: string; model: string; runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+    ...(includeModel ? { provider: x.provider, model: x.model } : {}),
     runId: x.runId as string,
     meter: x.meter ?? null,
     settledKey: x.settledKey,
@@ -896,7 +900,7 @@ export async function runCallRows(tenant: string, runIds: readonly string[]): Pr
   });
   if (databaseEnabled()) {
     const rows = await ormRequired()
-      .select({ runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
+      .select({ provider: modelUsage.provider, model: modelUsage.model, runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
       .from(modelUsage)
       .where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, [...runIds]), sql`${modelUsage.status} <> 'open'`));
     return rows.map((r) => pick({ ...r, costUsd: Number(r.costUsd), margin: r.margin === null || r.margin === undefined ? null : Number(r.margin) }));
@@ -1145,6 +1149,21 @@ export async function markCoveredCounted(tenant: string, key: string, t: Pick<Re
     writeFile(rows);
     return ids;
   });
+}
+
+/** Include the whole settlement when a report cuts across UTC days. */
+export async function callsByKeys(tenant: string, keys: string[]): Promise<ModelUsageRow[]> {
+  if (!keys.length) return [];
+  if (!databaseEnabled()) {
+    const wanted = new Set(keys);
+    return readFile().filter(x => x.tenant === tenant && x.settledKey && wanted.has(x.settledKey));
+  }
+  const rows: ModelUsageRow[] = [];
+  for (let i = 0; i < keys.length; i += 1000) {
+    const batch = await ormRequired().select().from(modelUsage).where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.settledKey, keys.slice(i, i + 1000))));
+    rows.push(...batch.map(fromDb));
+  }
+  return rows;
 }
 
 /** The rows one settlement key claimed: what its ledger line charges. */

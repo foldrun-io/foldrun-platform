@@ -60,6 +60,8 @@ export interface LedgerEntry {
     /** What a plan the account bought covered instead of the wallet (15 Nov
      *  2026): not part of the charge, so not part of the sum. Absent: nothing. */
     coveredUsd?: number;
+    /** Normal-price cash displaced when it differs from the credits spent. */
+    coveredNormalUsd?: number;
     /** Written by a settlement that moves its covered calls into the plan's
      *  sums after this line (FOL-208, 20 Nov 2026): the sweep retries that
      *  move only for a line that says so. A line without it was counted by
@@ -187,6 +189,52 @@ export function renewalPaid(book: LedgerEntry[]): Map<LedgerEntry, number> {
     }
   }
   return out;
+}
+
+/** A renewal returns cash to top-up. Only the difference between that
+ * cash and the credits consumed adds to usage for the original work. */
+export function renewalPremiums(book: LedgerEntry[], returned?: Map<LedgerEntry, number>): Map<LedgerEntry, number> {
+  const premiums = new Map<LedgerEntry, number>();
+  const renewals = new Map(book.filter(e => e.key?.startsWith(RENEWAL_PAID) && e.receipt?.creditsUsd)
+    .map(e => [e.receipt!.closes, { cash: e.usd, premium: micro(Number(e.receipt!.creditsUsd) - e.usd) }]));
+  if (renewals.size) for (const [e, cash] of returned ?? renewalPaid(book)) {
+    const r = renewals.get(e.split?.awaits?.closes);
+    if (!r || !(r.cash > 0)) continue;
+    const share = micro(r.premium * cash / r.cash);
+    premiums.set(e, share);
+    r.premium = micro(r.premium - share);
+    r.cash = micro(r.cash - cash);
+  }
+  return premiums;
+}
+
+/** Credits above normal price, whether drawn at settlement or on renewal. */
+export function usagePremium(e: LedgerEntry, renewal: number): number {
+  const normal = e.split?.coveredNormalUsd;
+  return micro(renewal + (normal === undefined ? 0 : (e.split?.coveredUsd ?? 0) - normal));
+}
+
+/** Spending by leg, including the premium on the cash a renewal returned.
+ *  Draw the reimbursed part in the same order as settlement. */
+export function usageLegs(s: NonNullable<LedgerEntry["split"]>, cash: number, premium: number) {
+  const keys = ["computeUsd", "networkUsd", "modelUsd"] as const;
+  const weights = keys.map(k => {
+    const paid = Math.min(cash, s[k]);
+    cash = micro(cash - paid);
+    return paid;
+  });
+  const extra = splitMicro(premium, weights);
+  const legs = { computeUsd: 0, networkUsd: 0, modelUsd: 0 };
+  keys.forEach((k, i) => { legs[k] = micro(s[k] + (s.covered?.[k] ?? 0) + extra[i]!); });
+  return legs;
+}
+
+/** Distribute extra credits without changing the recorded agent shares. */
+export function usageAgents(e: LedgerEntry, premium: number) {
+  const agents = e.agents ?? {};
+  if (!premium) return agents;
+  const extra = splitMicro(premium, Object.values(agents));
+  return Object.fromEntries(Object.entries(agents).map(([name, usd], i) => [name, micro(usd + extra[i]!)]));
 }
 
 /** A run's step booked on its own line before its final one (FOL-713
