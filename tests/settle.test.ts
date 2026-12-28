@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { settleRun, listUnsettled, redriveUnsettled, unsettledCount } from "../src/settle.ts";
+import { beginSettlement, settleRun, listUnsettled, redriveUnsettled, unsettledCount } from "../src/settle.ts";
 import { readRun, writeRun, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger } from "../src/ledger.ts";
 
@@ -101,5 +101,31 @@ test("a torn legacy obligation is recovered from its run id", async () => {
     const result = await redriveUnsettled("acme", { charge: async () => { charges++; return null; } });
     assert.deepEqual(result, { settled: ["run-1"], still: [] });
     assert.equal(charges, 1);
+  });
+});
+
+test("the hourly pass leaves a run stopped a moment ago to its worker, and charges it minutes later", async () => {
+  await withRun(async () => {
+    const run = readRun("acme", "desk", "run-1")!;
+    writeRun("acme", "desk", { ...run, status: "failed", stopRequested: true, finishedAt: new Date().toISOString() } as never);
+    beginSettlement("acme", "desk", "run-1");
+    let charges = 0;
+    const charge = async () => { charges++; return null; };
+    assert.deepEqual((await redriveUnsettled("acme", { charge })).still, ["run-1"]);
+    assert.equal(charges, 0, "its last call may not be written yet");
+    writeRun("acme", "desk", { ...readRun("acme", "desk", "run-1")!, finishedAt: new Date(Date.now() - 4 * 60_000).toISOString() } as never);
+    assert.deepEqual((await redriveUnsettled("acme", { charge })).settled, ["run-1"]);
+    assert.equal(charges, 1);
+  });
+});
+
+test("a run that owes under its project's old name is charged under the new one, not dropped", async () => {
+  await withRun(async () => {
+    beginSettlement("acme", "oldname", "run-1");
+    let where = "";
+    const got = await redriveUnsettled("acme", { charge: async (_t, w) => { where = w; return null; } });
+    assert.deepEqual(got.settled, ["run-1"]);
+    assert.equal(where, "desk");
+    assert.deepEqual(listUnsettled("acme"), []);
   });
 });
