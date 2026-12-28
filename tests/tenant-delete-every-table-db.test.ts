@@ -48,6 +48,9 @@ const KEPT: Record<string, string> = {
   mcp_oauth_tokens: "under @install; the organization's are found by the record (below)",
 };
 
+/** Made by billing's migrations: the public edition, which GitHub tests, has none of them; the hosted one has all. */
+const BILLING = ["meter_closes", "run_executions", "hold_funding", "coding_plans", "plan_renewal_attempts", "plan_request_receipts", "partner_topups", "login_pool_calls"];
+
 test("deleting an organization leaves no row of it in any table but the ones kept on purpose", opts, async () => {
   const { migrate, ormRequired } = await import("../src/db.ts");
   await migrate();
@@ -110,7 +113,8 @@ test("deleting an organization leaves no row of it in any table but the ones kep
     if ((await db.execute(sql.raw(`select 1 from "${table}" where tenant = '${tenant}' limit 1`))).rows.length) left.push(table);
   }
   assert.deepEqual(left.filter((t) => !Object.hasOwn(KEPT, t)), [], "left behind and not on the list");
-  assert.deepEqual(Object.keys(KEPT).filter((t) => !left.includes(t)), [], "on the list, but deleted or gone: take it off");
+  const noBilling = !BILLING.some((t) => tables.includes(t));
+  assert.deepEqual(Object.keys(KEPT).filter((t) => !left.includes(t) && !(noBilling && BILLING.includes(t))), [], "on the list, but deleted or gone: take it off");
   const tokens = (await db.execute(sql`delete from mcp_oauth_tokens where key like ${tenant + "-%"} and tenant = '@install' returning key`)).rows.map((r) => r.key);
   assert.deepEqual(tokens, [`${tenant}-other`], "its own tokens are gone, another organization's stay");
   assert.equal((await db.execute(sql`delete from customer_limits where tenant = ${tenant + "other"} returning tenant`)).rows.length, 1, "another organization's rows stay");
