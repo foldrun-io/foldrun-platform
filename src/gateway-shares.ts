@@ -29,12 +29,11 @@ export function callShares(usd: number, run: RunRecord | null, charged: Record<s
     if (premium) eligible[s.agent] = (eligible[s.agent] ?? 0) + gatewayTokenCost(s, true);
   }
   const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
-  const left = (w: Record<string, number>, of: "all" | "eligible") => {
-    const rest = Object.fromEntries(Object.entries(w).map(([a, n]) => [a, Math.max(0, micro(n - (matched[a]?.[of] ?? 0)))]));
-    if (sum(rest) > 0) Object.assign(w, rest);
-  };
-  left(costs, "all");
-  left(eligible, "eligible");
+  // Under a billionth of a dollar left is float dust, not a call.
+  const less = (n: number, by = 0) => (by && n - by < 1e-9 ? 0 : n - by);
+  const rest = Object.fromEntries(Object.entries(costs).map(([a, n]) => [a, less(n, matched[a]?.all)]));
+  if (sum(rest) > 0) Object.assign(costs, rest);
+  for (const a of Object.keys(eligible)) eligible[a] = less(eligible[a]!, matched[a]?.eligible);
   const weights = sum(costs) > 0 ? costs : charged;
   if (!(usd > 0) || !(sum(weights) > 0)) return {};
   const names = Object.keys(weights);
