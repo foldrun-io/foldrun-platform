@@ -17,8 +17,10 @@ export function gatewayTokenCost(s: RunRecord["steps"][number], eligibleOnly = f
 /** What a run's model calls were charged, per agent: by what each agent's
  *  calls through the gateway cost (a proportion: the total is exact, a tool
  *  one agent alone called is shared too), else as the run's own charge was. Empty when nothing
- *  says, so the amount is left out of the agents rather than guessed. */
-export function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}, premium = 0, includeRunning = false): Record<string, number> {
+ *  says, so the amount is left out of the agents rather than guessed.
+ *  `matched`: per agent, the cost of the calls whose charge is already given
+ *  to it, so what is left is not weighed by them again. */
+export function callShares(usd: number, run: RunRecord | null, charged: Record<string, number> = {}, premium = 0, includeRunning = false, matched: Record<string, { all: number; eligible: number }> = {}): Record<string, number> {
   const costs: Record<string, number> = {};
   const eligible: Record<string, number> = {};
   for (const s of run?.steps ? meteredSteps(run) : []) {
@@ -27,6 +29,12 @@ export function callShares(usd: number, run: RunRecord | null, charged: Record<s
     if (premium) eligible[s.agent] = (eligible[s.agent] ?? 0) + gatewayTokenCost(s, true);
   }
   const sum = (w: Record<string, number>) => Object.values(w).reduce((n, v) => n + v, 0);
+  const left = (w: Record<string, number>, of: "all" | "eligible") => {
+    const rest = Object.fromEntries(Object.entries(w).map(([a, n]) => [a, Math.max(0, micro(n - (matched[a]?.[of] ?? 0)))]));
+    if (sum(rest) > 0) Object.assign(w, rest);
+  };
+  left(costs, "all");
+  left(eligible, "eligible");
   const weights = sum(costs) > 0 ? costs : charged;
   if (!(usd > 0) || !(sum(weights) > 0)) return {};
   const names = Object.keys(weights);
