@@ -15,7 +15,7 @@
 // before anything reaches a parser, so a length is known and capped up front.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
-import { holdToolLease, STT_FA, STT_GEN, sttOnDemandFor, ToolStartError, toolStartMs, waitForTool } from "./tool-pod.ts";
+import { holdToolLease, STT_FA, STT_GEN, sttOnDemandFor, ToolStartError, toolStartMs, waitForTool, whenNamed } from "./tool-pod.ts";
 
 export const SAMPLE_RATE = 16_000;
 /** The longest recording taken, in seconds. `/talk` records at most 60. */
@@ -163,7 +163,7 @@ async function inference(base: string, wav: Buffer, language: string, signal: Ab
   // The body read too: a connection lost or a timeout mid-answer is the
   // service failing, not this server.
   try {
-    res = await fetchFn(`${base}/inference`, { method: "POST", body: form, signal, redirect: "error" });
+    res = await whenNamed(() => fetchFn(`${base}/inference`, { method: "POST", body: form, signal, redirect: "error" }), signal);
     raw = await res.text();
   } catch (err) {
     if (signal.aborted) throw stopped(timeoutMs);

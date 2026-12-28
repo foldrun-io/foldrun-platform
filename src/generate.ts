@@ -6,7 +6,7 @@ import { putFile } from "../../foldrun-core/src/storage.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing, type CreditError } from "./billing.ts";
 import { rateLimit } from "./cache.ts";
-import { GENERATE, generateOnDemandFor, holdToolLease, waitForTool } from "./tool-pod.ts";
+import { GENERATE, generateOnDemandFor, holdToolLease, waitForTool, whenNamed } from "./tool-pod.ts";
 import { holdFileCall, type CallWho } from "./model-gateway.ts";
 import { assertProjectMoveAccess } from "./project-move-fence.ts";
 import { assertStorageFunded } from "./entitlement.ts";
@@ -113,13 +113,13 @@ export async function generate<T>(
       lease = await holdToolLease(GENERATE, tenant);
       base = await waitForTool(tenant, stop, process.env, undefined, GENERATE);
     }
-    const send = () => sendJob(base + "/generate", {
+    const send = () => whenNamed(() => sendJob(base + "/generate", {
       method: "POST",
       body,
       headers: { "content-type": "application/json" },
       redirect: "error",
       signal: AbortSignal.any([stop, AbortSignal.timeout(35000)]),
-    });
+    }), stop);
     let res = await send();
     // It makes one file at a time and says 503 while it does: a deck and its PDF asked for together take turns.
     for (const until = Date.now() + busyMs; res.status === 503 && Date.now() < until; res = await send()) {

@@ -578,6 +578,21 @@ export class ToolStartError extends Error {
   }
 }
 
+/** A tool's request, asked again while its name does not resolve. A Service seconds old is known to one DNS
+ *  server before the other, so the call right after a good /health can miss it (28 Dec 2026, the demo account's first
+ *  file). Nothing was sent, so asking again is safe; any other failure is the caller's. */
+export async function whenNamed<T>(send: () => Promise<T>, signal?: AbortSignal | null, forMs = 10_000): Promise<T> {
+  for (const until = Date.now() + forMs, wait = Math.min(500, forMs / 4); ; ) {
+    try {
+      return await send();
+    } catch (err) {
+      const cause = (err as { cause?: { syscall?: string } } | null)?.cause;
+      if (cause?.syscall !== "getaddrinfo" || signal?.aborted || Date.now() + wait > until) throw err;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+}
+
 /** The account's pod URL for a tool once it answers /health — after a cold
  *  start this waits for a runner node, the image pull and (Whisper) the model
  *  load: toolStartMs, apart from the tool's own timeouts. Throws
