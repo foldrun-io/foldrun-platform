@@ -2700,7 +2700,7 @@ async function handleOperator(
         return deny(503, "operator: session messages are unavailable");
       }
       // Only the turn the platform admitted as the session's, in its own project, and only its first step (the turn).
-      if (!turn || turn.workspace !== workspace || lease.step !== 0) return deny(403, "operator: only a koder session's own cloud turn can message another session — this run is not one");
+      if (!turn || turn.workspace !== workspace || lease.step !== 0) return deny(403, "operator: only a coding session's own cloud turn can message another session — this run is not one");
       try {
         await sendFromTurn(turn, body.to, text);
       } catch (err) {
@@ -2721,7 +2721,7 @@ async function handleOperator(
     }
     const own = run?.context?.id;
     const parent = typeof own === "string" ? cloudJobParent(own) : null;
-    if (!run || run.test === true || !own || !parent) return deny(403, "operator: only a cloud job started by a koder session can message it");
+    if (!run || run.test === true || !own || !parent) return deny(403, "operator: only a cloud job started by a coding session can message it");
     try {
       await sendSessionMessage({ tenant: lease.tenant, workspace, context: parent, sender: `run:${lease.runId}`, senderName: `cloud job ${lease.agent}`, fromContext: own, text, fromPlace: "cloud" });
     } catch (err) {

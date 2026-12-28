@@ -605,10 +605,10 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
 }
 
 /** The mail that says a webhook was switched off, in the team's brand's
- *  words: its name, its CLI's command (`koder` on CloudAgent), its address. */
+ *  words: its name, its CLI's command (`cloudagent` on CloudAgent), its address. */
 export function switchedOffMail(d: { brand: Brand; workspace: string; subId: string | null; description: string | null; origin: string; shown: string; reason: string; base: string }): { subject: string; text: string } {
   const name = BRAND_NAMES[d.brand];
-  // The CLI's own word for the brand (`koder` on CloudAgent).
+  // The CLI's own word for the brand (`cloudagent` on CloudAgent).
   const cli = brandFacts(d.brand).cli;
   const { workspace, subId, base } = d;
   const description = oneLine(d.description ?? "");   // typed by a customer: never a line of its own

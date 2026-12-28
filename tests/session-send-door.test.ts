@@ -66,8 +66,8 @@ if (!url) {
       assert.equal(waiting[0]!.fromContext, "code-parent1.job1-ab12cd", "the sender is the job's own conversation");
       assert.match(waiting[0]!.from, /cloud job coder/);
       assert.equal((await listSessionMessages(T, "desk", "code-parent1.job1-ab12cd", { waiting: true })).length, 0, "nothing came back to the job");
-      await assert.rejects(httpChannel(plain.url)!.report!("x"), /only a cloud job started by a koder session/);
-      await assert.rejects(httpChannel(noctx.url)!.report!("x"), /only a cloud job started by a koder session/);
+      await assert.rejects(httpChannel(plain.url)!.report!("x"), /only a cloud job started by a coding session/);
+      await assert.rejects(httpChannel(noctx.url)!.report!("x"), /only a cloud job started by a coding session/);
       assert.equal((await listSessionMessages(T, "desk", "code-parent1", { waiting: true })).length, 1, "the refused ones left nothing");
       await job.release();
       await plain.release();

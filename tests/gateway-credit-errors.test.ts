@@ -1455,5 +1455,5 @@ test("a plan's limit is said as a sentence, with no terminal command in it (Clau
   const e = catalogError("billing_error", LIMIT, "plan_window_full", 402, "cloudagent") as { message: string; foldrun: { command: string } };
   assert.match(e.message, /^This request is too large/);
   assert.doesNotMatch(e.message, /`|billing plans/);
-  assert.match(e.foldrun.command, /koder billing plans/);
+  assert.match(e.foldrun.command, /^cloudagent billing plans$/);
 });

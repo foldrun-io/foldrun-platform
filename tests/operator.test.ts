@@ -183,7 +183,7 @@ test("session_send — a cloud job reaches only the session that started it; any
     await assert.rejects(httpChannel(noGrant.url)!.report!("hi"), /not granted tools: \[peers\]/, "no grant, no line");
     await assert.rejects(httpChannel(asTest.url)!.report!("hi"), /a test run sends no session message/);
     // A run with no record, or one that is no koder job (its conversation is not <session>.job<n>-<request>), has no target.
-    await assert.rejects(httpChannel(notAJob.url)!.report!("hi"), /only a cloud job started by a koder session can message it/);
+    await assert.rejects(httpChannel(notAJob.url)!.report!("hi"), /only a cloud job started by a coding session can message it/);
     await noGrant.release();
     await asTest.release();
     await notAJob.release();

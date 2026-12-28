@@ -14,7 +14,7 @@ process.env.FOLDRUN_DATA ??= fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-warm
 const { warmOutcome } = await import("../src/runtime-warm.ts");
 
 test("a warm refused for want of credits is a refusal, not a failure", () => {
-  assert.equal(warmOutcome("not warmed: cloud runs' compute is paid from wallet top-ups … top up with `koder billing top-up <usd>`"), "refused");
+  assert.equal(warmOutcome("not warmed: cloud runs' compute is paid from wallet top-ups … top up with `foldrun billing top-up <usd>`"), "refused");
   assert.equal(warmOutcome("not warmed: new paid work waits on this organization"), "refused");
 });
 
