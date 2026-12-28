@@ -111,6 +111,7 @@ data/
 /tests/one-wallet-room.test.ts
 /tests/one-wallet-claude.test.ts
 /tests/one-wallet-supply.test.ts
+/tests/more-credits-simulation.test.ts
 /tests/one-wallet-draw.test.ts
 /tests/one-wallet-facts.test.ts
 /tests/one-wallet-load.test.ts
