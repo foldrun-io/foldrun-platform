@@ -68,7 +68,7 @@ export async function serpApiSearch(
 ): Promise<{ results: SearchResult[]; via: string } | { error: SearchError }> {
   const key = deps.key ?? process.env.SERPAPI_API_KEY;
   if (!key) return { error: "unavailable" };
-  const params = new URLSearchParams({ engine: "google", q: `${q.query}${siteTerms(q.allowed_domains, q.blocked_domains)}`, num: "10", api_key: key });
+  const params = new URLSearchParams({ engine: "google", q: `${q.query}${siteTerms(q.allowed_domains, q.blocked_domains)}`, api_key: key });
   // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
   // SerpApi accepts a Google location and gl. There is no timezone parameter
   // and a user's language cannot be inferred from their location.

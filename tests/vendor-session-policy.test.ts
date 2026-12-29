@@ -62,7 +62,7 @@ test("Steel: proxyUrl is the door with its credential; release and status pass; 
   assert.equal(b.solveCaptcha, true);
   assert.equal(enforceVendorRequest({ method: "POST", url: "https://api.steel.dev/v1/sessions/s1/release", body: null }, door, mint).action, "pass");
   assert.equal(enforceVendorRequest({ method: "GET", url: "https://api.steel.dev/v1/sessions/s1", body: null }, door, mint).action, "pass");
-  assert.equal(enforceVendorRequest({ method: "GET", url: "wss://connect.steel.dev/?apiKey=x&sessionId=s1", body: null, upgrade: true }, door, mint).action, "pass");
+  assert.equal(enforceVendorRequest({ method: "GET", url: "wss://connect.steel.dev/?token=t", body: null, upgrade: true }, door, mint, () => true).action, "pass");
   assert.equal(enforceVendorRequest({ method: "GET", url: "https://connect.steel.dev/whatever", body: null }, door, mint).action, "refuse");
   assert.equal(enforceVendorRequest({ method: "POST", url: "https://api.steel.dev/v1/scrape", body: body({ url: "https://x" }) }, door, mint).action, "refuse", "Steel's scrape API would load pages without the door");
 });
@@ -104,13 +104,16 @@ test("Browserless: only the websocket connection, with externalProxyServer set t
   assert.equal(enforceVendorRequest({ method: "GET", url: "wss://production-lon.browserless.io/stealth?token=T&timeout=60000", body: null, upgrade: true }, door, mint).action, "rewrite");
 });
 
-test("Steel: a websocket with no session would start a new one without the door — refused (Codex review)", () => {
-  const ok = { method: "GET", url: "wss://connect.steel.dev/?apiKey=K&sessionId=s1", body: null, upgrade: true };
-  assert.equal(enforceVendorRequest(ok, door, mint).action, "pass");
-  assert.equal(enforceVendorRequest({ ...ok, url: "wss://connect.steel.dev/?apiKey=K" }, door, mint).action, "refuse", "no sessionId");
-  assert.equal(enforceVendorRequest({ ...ok, url: "wss://connect.steel.dev/?apiKey=K&sessionId=s1&proxyUrl=http://x" }, door, mint).action, "refuse", "nothing else on the address");
-  assert.equal(enforceVendorRequest(ok, door, mint, (_v, id) => id === "s2").action, "refuse", "a session not started through the door");
-  assert.equal(enforceVendorRequest(ok, door, mint, (_v, id) => id === "s1").action, "pass");
+test("Steel admits only the exact secure socket returned for this lease", () => {
+  const address = "wss://connect.steel.dev/?token=opaque";
+  const check = (url: string, known = address) => enforceVendorRequest({ method: "GET", url, body: null, upgrade: true }, door, mint, (v, socket) => v === "steel" && socket === known).action;
+  assert.equal(check(address), "pass");
+  for (const url of [address + "&proxyUrl=http://x", address + "2", address.replace("opaque", "other"), address.replace("?", "other?")]) {
+    assert.equal(check(url), "refuse");
+  }
+  for (const url of ["ws://connect.steel.dev/?token=t", "wss://connect.steel.dev/", "wss://connect.steel.dev:1/?token=t", "wss://connect.steel.dev/?apiKey=K", "wss://user@connect.steel.dev/?token=t", "wss://connect.steel.dev/?token=%24%7BKEY%7D"]) {
+    assert.equal(check(url, url), "refuse");
+  }
 });
 
 test("anything not a vendor this door serves is refused, and says why", () => {

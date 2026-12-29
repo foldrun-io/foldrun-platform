@@ -16,7 +16,7 @@
 //     purpose, before an agent can use it.
 //
 // The endpoints are those web browse calls (gallery.ts web/browse.mjs,
-// vendorPlan, checked against each vendor's docs on 29 Sep 2026), and the
+// vendorPlan, checked against each vendor's docs on 29 Dec 2026), and the
 // proxy fields are the ones it already sends for a customer's own proxy.
 // Pure: the proxy does the I/O.
 
@@ -48,6 +48,17 @@ export function vendorForHost(host: string): "browserbase" | "steel" | "hyperbro
   return null;
 }
 
+/** Only the exact session address returned by Steel can be registered.
+ * The /e/ door transports wss as https until the upgrade. */
+export function steelSocket(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let u: URL;
+  try { u = new URL(value); } catch { return null; }
+  if (u.protocol !== "wss:" || u.host !== "connect.steel.dev" || u.username || u.password || u.hash ||
+      !u.search || u.searchParams.has("apiKey") || /\$|%24%7b/i.test(u.href)) return null;
+  return u.href;
+}
+
 /** The door with the credential in it, as a proxy URL. */
 export function doorUrl(door: VendorDoor, c: MintedCredential): string {
   const u = new URL(door.server);
@@ -77,9 +88,8 @@ export function enforceVendorRequest(
   r: { method: string; url: string; body: Buffer | null; upgrade?: boolean },
   door: VendorDoor,
   mint: () => MintedCredential,
-  /** Was this session started through this rule (its id seen in a rewritten
-   *  start's answer)? Without it, only the id's presence is checked. */
-  knownSession?: (vendor: string, id: string) => boolean,
+  /** Was this exact socket in a session start response on this lease? */
+  knownSession?: (vendor: string, socket: string) => boolean,
 ): VendorPolicyResult {
   let u: URL;
   try {
@@ -115,17 +125,13 @@ export function enforceVendorRequest(
     }
     case "steel": {
       if (u.hostname === "connect.steel.dev") {
-        // The browser's own connection to a session already made through the
-        // API. Without a sessionId Steel starts a NEW session with its own
-        // defaults — no door (Codex review) — so one is required, it must be
-        // one started here, and nothing else may ride on the address.
-        if (!r.upgrade) return refuse("connect.steel.dev takes the session's websocket only");
-        const sid = u.searchParams.get("sessionId");
-        if (!id(sid ?? undefined)) return refuse("a Steel connection must name a session started through foldrun");
-        if (knownSession && !knownSession("steel", sid!)) return refuse("that Steel session was not started through foldrun's door");
-        if ([...u.searchParams.keys()].some((k) => k !== "apiKey" && k !== "sessionId")) return refuse("only apiKey and sessionId may be on a Steel connection");
+        if (m !== "GET" || !r.upgrade) return refuse("connect.steel.dev takes the session's websocket only");
+        const socket = steelSocket(r.url);
+        if (!socket || socket !== r.url) return refuse("a Steel connection must name a session started through foldrun");
+        if (!knownSession?.("steel", socket)) return refuse("that Steel session was not started through foldrun's door");
         return { action: "pass" };
       }
+      if (u.hostname !== "api.steel.dev" || r.upgrade) return refuse("unexpected Steel endpoint");
       if (m === "POST" && p === "/v1/sessions") {
         const body = json(r.body);
         if (!body) return refuse("a session request that is not a JSON object");
