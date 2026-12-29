@@ -6,6 +6,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { GALLERY } from "../src/gallery.ts";
 import { BROWSE_MODES, BROWSE_STEPS } from "../../foldrun-core/src/web-actions.ts";
 import { BROWSER_APIS } from "../../foldrun-core/src/providers.ts";
@@ -96,4 +101,20 @@ test("Parallel reaches older errors beyond five pages before saving its checkpoi
   const st = { vendorId: "m" };
   assert.equal((await api.parallel.check(st)).items.length, 6);
   assert.deepEqual((await api.parallel.check(st)).items, []);
+});
+
+test("a monitor with more changes than it shows keeps the whole list in its file", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "monitor-"));
+  const cwd = path.join(root, "agents", "a"), file = path.join(root, "state", "web-monitor", "m.json");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ watching: "q", vendorId: "v" }));
+  fs.writeFileSync(path.join(root, "monitor.mjs"), GALLERY.find((t) => t.name === "web")!.extra!.find((f) => f.file === "web/monitor.mjs")!.content);
+  // Every request is answered here; nothing leaves this machine.
+  fs.writeFileSync(path.join(root, "answers.mjs"), `const events = Array.from({ length: 150 }, (_, i) => ({ event_type: "error", timestamp: "t" + i, error_message: "busy" }));
+globalThis.fetch = async () => Response.json({ events });`);
+  const out = execFileSync(process.execPath, ["--import", pathToFileURL(path.join(root, "answers.mjs")).href, path.join(root, "monitor.mjs"), "--query", "q", "--name", "m"], { cwd, encoding: "utf8", env: { PATH: process.env.PATH, FOLDRUN_WEB_MONITOR_VIA: "parallel", PARALLEL_API_KEY: "k" } });
+  assert.match(out, /150 changes[\s\S]*and 50 more \(all in /);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).changes.length, 150);
+  fs.rmSync(root, { recursive: true });
 });
