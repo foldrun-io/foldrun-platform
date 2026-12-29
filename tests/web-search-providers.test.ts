@@ -1,6 +1,6 @@
 // web action=search against a search API holds the call's options, whatever
 // the API itself supports: site= is enforced on what comes back (Brave and
-// Parallel have no domain filter), and time_range= on an API that cannot
+// Parallel are filtered locally), and time_range= on an API that cannot
 // filter by date is refused, never quietly dropped. Runs the gallery's real
 // program with fetch stubbed — no network.
 //
@@ -31,15 +31,16 @@ globalThis.fetch = async (url, init) => {
     { title: "B", url: "https://blog.example.com/b", description: "b", snippet: "b", excerpts: ["b"] },
     { title: "C", url: "https://other.org/c", description: "c", snippet: "c", excerpts: ["c"] },
   ];
-  const body = { web: { results: rows }, results: rows };
+  const body = { web: { results: rows }, results: String(url).includes("ydc-index.io") ? { web: rows } : rows,
+    organic_results: [{ title: "Page", link: "https://example.com/" + (String(url).includes("&start=10") ? "second" : "first") }] };
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 };
 `);
 
-function search(via: string, secret: string, args: string[]) {
+function search(via: string, secret: string, args: string[], env = {}) {
   return spawnSync(process.execPath, ["--import", stub, file, ...args], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH, FOLDRUN_WEB_SEARCH_VIA: via, [secret]: "k" },
+    env: { PATH: process.env.PATH, FOLDRUN_WEB_SEARCH_VIA: via, [secret]: "k", ...env },
   });
 }
 
@@ -91,10 +92,11 @@ test("an API that cannot filter by domain is asked for more than count when site
   const r = search("parallel", "PARALLEL_API_KEY", ["--query", "strata", "--site", "example.com", "--count", "3"]);
   assert.equal(r.status, 0, r.stderr);
   const body = JSON.parse(fs.readFileSync(path.join(dir, "requests.log"), "utf8").replace(/^\S+ /, ""));
-  assert.ok(body.max_results > 3, `asked for ${body.max_results}`);
+  assert.equal(body.max_results, undefined);
+  assert.equal(body.advanced_settings.max_results, 20);
   fs.rmSync(path.join(dir, "requests.log"), { force: true });
   search("parallel", "PARALLEL_API_KEY", ["--query", "strata", "--count", "3"]);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "requests.log"), "utf8").replace(/^\S+ /, "")).max_results, 3, "no site=, no extra");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "requests.log"), "utf8").replace(/^\S+ /, "")).advanced_settings.max_results, 3, "no site=, no extra");
 });
 
 test("a provider that times out or answers 503 is asked again, and a third failure is reported", () => {
@@ -129,4 +131,54 @@ globalThis.fetch = async () => {
   assert.notEqual(gone.status, 0);
   assert.match(gone.stderr, /unreachable: fetch failed/);
   assert.equal(fs.readFileSync(count, "utf8"), "3", "three tries, then it says so");
+});
+
+function requests(via: string, secret: string, args: string[], env = {}) {
+  const log = path.join(dir, "requests.log");
+  fs.rmSync(log, { force: true });
+  const r = search(via, secret, ["--query", "strata", ...args], env);
+  assert.equal(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => {
+    const [url, ...body] = line.split(" ");
+    return { url: new URL(url), body: JSON.parse(body.join(" ") || "{}") };
+  });
+  return { calls, out: r.stdout };
+}
+
+test("Brave and You.com map languages and omit unlisted language and country codes independently", () => {
+  for (const [tag, lang, country] of [
+    ["zh-TW", "zh-hant", "TW"], ["zh-HK", "zh-hant", "HK"], ["zh", "zh-hans", undefined],
+    ["pt-BR", "pt-br", "BR"], ["pt", "pt-pt", undefined], ["no-NO", "nb", "NO"],
+    ["fa-IR", undefined, undefined], ["fa-AU", undefined, "AU"], ["en-IE", "en", undefined], ["jp-GR", "jp", "GR"],
+  ]) {
+    const args = ["--language", tag!];
+    const brave = requests("brave", "BRAVE_SEARCH_API_KEY", args).calls[0].url.searchParams;
+    assert.equal(brave.get("search_lang"), lang ?? null, tag);
+    assert.equal(brave.get("country"), country ?? null, tag);
+    const you = requests("you", "YOU_API_KEY", args).calls[0].body;
+    assert.equal(you.language, lang === "jp" ? undefined : lang?.toUpperCase(), tag);
+    assert.equal(you.country, country === "GR" ? undefined : country, tag);
+  }
+});
+
+test("Linkup sends the requested count up to 20", () => {
+  for (const count of [3, 15, 25]) {
+    assert.equal(requests("linkup", "LINKUP_API_KEY", ["--count", String(count)]).calls[0].body.maxResults, Math.min(count, 20));
+  }
+});
+
+test("SerpApi asks for page two only above ten, with the same key placeholder through egress", () => {
+  for (const count of [10, 11]) {
+    const { calls, out } = requests("serpapi", "SERPAPI_API_KEY", ["--count", String(count)], {
+      SERPAPI_API_KEY: "${SERPAPI_API_KEY}", FOLDRUN_EGRESS: "http://door/e/lease",
+    });
+    assert.deepEqual(calls.map((c) => c.url.searchParams.get("start")), count > 10 ? [null, "10"] : [null]);
+    for (const { url } of calls) {
+      assert.equal(url.pathname, "/e/lease/https://serpapi.com/search");
+      assert.equal(url.searchParams.has("num"), false);
+      assert.equal(url.searchParams.get("api_key"), "${SERPAPI_API_KEY}");
+    }
+    assert.match(out, /example.com\/first/);
+    assert.equal(out.includes("example.com/second"), count > 10);
+  }
 });

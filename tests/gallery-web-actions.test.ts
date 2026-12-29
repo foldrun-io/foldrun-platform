@@ -34,3 +34,66 @@ test("each vendor's lacks is the same in core and in the tool", () => {
     assert.deepEqual(inTool, b.lacks ?? [], b.name);
   }
 });
+
+// Run the same provider tables the tool runs, with local answers only.
+function providers(action: string, callApi: (url: string, init: { body: string }) => unknown) {
+  const src = GALLERY.find((t) => t.name === "web")!.extra!.find((f) => f.file === `web/${action}.mjs`)!.content;
+  const start = src.indexOf(action === "extract" ? "function attribute(" : "const PROVIDERS =");
+  const end = src.indexOf("\n};", start) + 3;
+  const responses = action === "answer" ? src.slice(src.indexOf("function fromResponses"), src.indexOf("\n}", src.indexOf("function fromResponses")) + 2) : "";
+  return new Function("callApi", "apiKey", "values", "Fail", src.slice(start, end) + "\n" + responses + "\nreturn PROVIDERS;")(callApi, () => "k", {}, Error);
+}
+
+test("a cancelled Firecrawl job stops polling", async () => {
+  const api = providers("crawl", (_url, init) => init.body ? { id: "c" } : { status: "cancelled" });
+  await assert.rejects(api.firecrawl.crawl("https://example.com", 1), /crawl cancelled/);
+});
+
+test("Perplexity requests fast effort and reads search results", async () => {
+  const api = providers("answer", (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.effort, "fast");
+    assert.equal(body.preset, undefined);
+    return { output_text: "yes", output: [{ type: "search_results", results: [{ url: "u", title: "t" }] }] };
+  });
+  assert.deepEqual(await api.perplexity.answer("q"), { text: "yes", sources: [{ url: "u", title: "t" }] });
+});
+
+test("Zyte preserves nested items and properties and enforces attribute limits", async () => {
+  const api = providers("extract", (_url, init) => ({ customAttributes: { values: JSON.parse(init.body).customAttributes } }));
+  const extract = (v: unknown) => api.zyte.extract("u", { properties: { rows: v } });
+  const kind = { type: "string", enum: ["a", "b"], description: "category" };
+  const attrs = await extract({ type: "array", items: { type: "object", properties: { kind } } });
+  assert.deepEqual(attrs.rows.items.properties.kind, kind);
+  assert.equal((await api.zyte.extract("u", null, "x".repeat(301))).result.description.length, 300);
+  await assert.rejects(extract({ type: "array" }), /items/);
+  await assert.rejects(extract({ type: "object" }), /attributes/);
+  await assert.rejects(extract({ enum: ["a"] }), /enum/);
+  await assert.rejects(api.zyte.extract("u", { properties: Array(21).fill(kind) }), /20 attributes/);
+});
+
+test("Parallel collects errors and older events once, across pages and checks", async () => {
+  const error = (timestamp: string) => ({ event_type: "error", timestamp, error_message: "busy" });
+  const event = (id: string) => ({ event_type: "event", event_id: id, event_date: id, output: "ok" });
+  const events: (ReturnType<typeof error> | ReturnType<typeof event>)[] = [error("3"), error("2")];
+  const api = providers("monitor", (url) => url.includes("cursor=") ? { events: [event("1")] } : { events, next_cursor: "more" });
+  const st = { vendorId: "m" };
+  const dates = async () => (await api.parallel.check(st)).items.map((item: { date: string }) => item.date);
+  assert.deepEqual(await dates(), ["3", "2", "1"]);
+  assert.deepEqual(await dates(), []);
+  events.unshift(error("4"));
+  assert.deepEqual(await dates(), ["4"]);
+  events.unshift(event("5"));
+  assert.deepEqual(await dates(), ["5"]);
+  assert.deepEqual(await dates(), []);
+});
+
+test("Parallel reaches older errors beyond five pages before saving its checkpoint", async () => {
+  const api = providers("monitor", (url) => {
+    const page = Number(new URL(url).searchParams.get("cursor") ?? 1);
+    return { events: [{ event_type: "error", timestamp: String(page) }], next_cursor: page < 6 ? String(page + 1) : null };
+  });
+  const st = { vendorId: "m" };
+  assert.equal((await api.parallel.check(st)).items.length, 6);
+  assert.deepEqual((await api.parallel.check(st)).items, []);
+});

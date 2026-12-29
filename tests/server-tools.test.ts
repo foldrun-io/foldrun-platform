@@ -326,6 +326,7 @@ test("SerpApi: results mapped, no key is unavailable, a 429 is too_many_requests
   });
   assert.deepEqual(ok, { results: [{ url: "https://a.com/1", title: "One", snippet: "s", page_age: "2 days ago" }], via: "serpapi" });
   const q = new URL(asked).searchParams;
+  assert.equal(q.has("num"), false);
   assert.equal(q.get("gl"), "au");
   assert.equal(q.get("location"), "Sydney, New South Wales, Australia");
   assert.match(q.get("q")!, /site:a\.com/);

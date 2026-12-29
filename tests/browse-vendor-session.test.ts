@@ -1,7 +1,7 @@
 // `web.browse.vendor_session:` → each vendor's own request. The vendor table is
 // lifted out of the browse program and run with a fetch that records what it
 // is sent, so every mapping is checked against the field names in the
-// vendors' docs (2026-09-29) without a vendor key.
+// vendors' docs (2026-12-29) without a vendor key.
 //
 //   node --test tests/browse-vendor-session.test.ts
 
@@ -26,7 +26,7 @@ function vendors(session: Record<string, unknown>, env: Record<string, string> =
   const replies: Record<string, unknown> = {
     "https://api.browserbase.com/v1/sessions": { id: "bb-1", connectUrl: "wss://connect.browserbase.com/bb-1" },
     "https://api.browserbase.com/v1/contexts": { id: "ctx-1" },
-    "https://api.steel.dev/v1/sessions": { id: "st-1", profileId: "prof-1", sessionViewerUrl: "https://steel/view" },
+    "https://api.steel.dev/v1/sessions": { id: "st-1", websocketUrl: "wss://connect.steel.dev/?token=opaque%2Bvalue", profileId: "prof-1", sessionViewerUrl: "https://steel/view" },
     "https://api.hyperbrowser.ai/api/session": { id: "hb-1", wsEndpoint: "wss://hb/1", liveUrl: "https://hb/live" },
     "https://api.hyperbrowser.ai/api/profile": { id: "hbp-1", name: "portal" },
   };
@@ -45,7 +45,7 @@ function vendors(session: Record<string, unknown>, env: Record<string, string> =
   const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", "bound", `${block}\nreturn VENDORS;`);
   const V = lifted(fetch, fs, path, cwd, proc, AbortSignal, bound) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
   const SESSION = session;
-  return { V, SESSION, calls, root, cwd, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { V, SESSION, replies, calls, root, cwd, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 test("Browserbase: proxy location, captcha off, stealth, recording off, ads, region, timeout, a saved context, options merged", async () => {
@@ -97,20 +97,31 @@ test("Browserbase: proxy true, and your own proxy from a secret", async () => {
   } finally { t2.done(); }
 });
 
-test("Steel: geolocation with its city spelling, captcha, humanized, ads, timeout in ms; a profile made then reused; released at the end", async () => {
-  const s = { proxy: { country: "US", state: "CA", city: "Los Angeles" }, captcha: true, stealth: true, block: ["ads"], timeout: 600, keep: "portal" };
+test("Steel: geolocation with its city spelling, captcha, stealth, region, recording, ads, timeout in ms; a profile made then reused; released at the end", async () => {
+  const s = { proxy: { country: "VN", city: "HO_CHI MINH CITY" }, captcha: true, stealth: true, record: false, region: "eu-west", block: ["ads"], timeout: 600, keep: "portal" };
   const t = vendors(s);
   try {
     const e = await t.V.steel.endpoint("SK", s);
     assert.equal(t.calls[0].headers["steel-api-key"], "SK");
     assert.deepEqual(t.calls[0].body, {
-      useProxy: { geolocation: { country: "US", state: "CA", city: "LOS_ANGELES" } },
-      solveCaptcha: true, stealthConfig: { humanizeInteractions: true }, blockAds: true, timeout: 600000, persistProfile: true,
+      useProxy: { geolocation: { country: "VN", city: "HO_CHI MINH CITY" } },
+      solveCaptcha: true, stealth: true, recording: false, region: "eu-west", blockAds: true, timeout: 600000, persistProfile: true,
     });
-    assert.equal(e.ws, "wss://connect.steel.dev?apiKey=SK&sessionId=st-1");
+    assert.equal(e.ws, "wss://connect.steel.dev/?token=opaque%2Bvalue");
     assert.deepEqual(e.release, { url: "https://api.steel.dev/v1/sessions/st-1/release", method: "POST", headers: { "steel-api-key": "SK" } });
     await t.V.steel.endpoint("SK", s);
     assert.equal((t.calls[1].body as { profileId?: string }).profileId, "prof-1", "the profile Steel made is the one reused");
+  } finally { t.done(); }
+});
+
+test("Steel rejects a missing or unsafe socket without disclosing the key", async () => {
+  const t = vendors({});
+  try {
+    for (const websocketUrl of [undefined, "ws://connect.steel.dev/?token=t", "wss://connect.steel.dev.evil/?token=t", "wss://x@connect.steel.dev/?token=t", "wss://connect.steel.dev:444/?token=t"]) {
+      t.replies["https://api.steel.dev/v1/sessions"] = { id: "s", websocketUrl };
+      await assert.rejects(t.V.steel.endpoint("SK", {}), /^Error: Steel returned an invalid websocketUrl$/);
+      assert.equal(t.calls.at(-1)?.url, "https://api.steel.dev/v1/sessions/s/release");
+    }
   } finally { t.done(); }
 });
 

@@ -116,7 +116,7 @@ import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, tra
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
-import { enforceVendorRequest, vendorForHost, type MintedCredential } from "./vendor-session-policy.ts";
+import { enforceVendorRequest, steelSocket, vendorForHost, type MintedCredential } from "./vendor-session-policy.ts";
 import { readRun } from "../../foldrun-core/src/store.ts";
 import { runPlatformHooks, type LeaseHooks, type PlatformHookResult } from "../../foldrun-core/src/platform-hooks.ts";
 import { cloudJobParent } from "../../foldrun-core/src/conversation.ts";
@@ -3590,11 +3590,18 @@ async function vendorGate(
   const onAnswer = v.started
     ? async (status: number, answer: Buffer) => {
         if (status < 200 || status >= 300) return;
-        let id: unknown;
-        try { id = (JSON.parse(answer.toString("utf8")) as { id?: unknown }).id; } catch { return; }
-        if (typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id)) {
-          await vendorCredentialStore().addSession(lease.key, lease.grant.vendorDoor!.vendor, id, Math.ceil(LEASE_MAX_AGE_MS / 1000));
+        let reply: { id?: unknown; websocketUrl?: unknown };
+        try { reply = JSON.parse(answer.toString("utf8")); } catch { return; }
+        if (typeof reply?.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(reply.id)) return;
+        const vendor = lease.grant.vendorDoor!.vendor;
+        let id = reply.id;
+        if (vendor === "steel") {
+          // Pin the whole address without storing Steel's bearer token.
+          const socket = steelSocket(reply.websocketUrl);
+          if (!socket || new URL(target).origin !== "https://api.steel.dev") return;
+          id = sha(socket);
         }
+        await vendorCredentialStore().addSession(lease.key, vendor, id, Math.ceil(LEASE_MAX_AGE_MS / 1000));
       }
     : undefined;
   return { override: { ...(v.target ? { target: v.target } : {}), ...(hasBody ? { body: v.body ?? body } : {}), ...(onAnswer ? { onAnswer } : {}) } };
@@ -3620,13 +3627,9 @@ async function vendorDecision(
   const door = lease.grant.vendorDoor!;
   // A connection to a session (Steel's connect address): known only if this
   // lease started it — looked up before the rules, which ask synchronously.
-  let known = false;
-  try {
-    const sid = new URL(target).searchParams.get("sessionId");
-    if (upgrade && sid) known = await vendorCredentialStore().hasSession(lease.key, door.vendor, sid);
-  } catch {
-    known = false;
-  }
+  const policyUrl = upgrade && vendorForHost(new URL(target).host) === "steel" ? target.replace(/^https:/, "wss:") : target;
+  const socket = upgrade && door.vendor === "steel" ? steelSocket(policyUrl) : null;
+  const known = socket && await vendorCredentialStore().hasSession(lease.key, "steel", sha(socket));
   let minted: VendorCredential | null = null;
   const mint = (): MintedCredential => {
     minted ??= mintVendorCredential({
@@ -3646,7 +3649,7 @@ async function vendorDecision(
   try {
     // A test run never starts a vendor browser: nothing is minted for it,
     // so no credential can show up in a test-mode refusal (Codex review).
-    r = enforceVendorRequest({ method, url: target, body, upgrade }, { server: door.server }, lease.test ? () => { throw new Error("test run"); } : mint, () => known);
+    r = enforceVendorRequest({ method, url: policyUrl, body, upgrade }, { server: door.server }, lease.test ? () => { throw new Error("test run"); } : mint, (_vendor, address) => !!known && address === socket);
   } catch {
     r = { action: "refuse", reason: "vendor browser held to network: — a test run does not start a vendor browser" };
   }
