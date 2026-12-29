@@ -42,8 +42,10 @@ function vendors(session: Record<string, unknown>, env: Record<string, string> =
     }
     return p;
   };
-  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", "bound", `${block}\nreturn VENDORS;`);
-  const V = lifted(fetch, fs, path, cwd, proc, AbortSignal, bound) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
+  // The program's own helper runs a child process; here the call is noted.
+  const releaseSession = (r: { url: string; method: string; headers: Record<string, string> }) => { calls.push({ ...r, body: undefined }); };
+  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", "bound", "releaseSession", `${block}\nreturn VENDORS;`);
+  const V = lifted(fetch, fs, path, cwd, proc, AbortSignal, bound, releaseSession) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
   const SESSION = session;
   return { V, SESSION, replies, calls, root, cwd, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
