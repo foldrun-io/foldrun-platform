@@ -302,7 +302,8 @@ test("three matching failures from before the rule: the gate switches the flow o
 
 test("a mail the gate could not send is tried again at the next trigger: switched off, and missing secrets", async () => {
   const ok = globalThis.fetch;
-  const busy = (async () => new Response("slow down", { status: 429 })) as typeof fetch;
+  // A used-up day: core gives up on it at once. "Too fast" it waits out and asks again itself (core 2a25033).
+  const busy = (async () => new Response("daily sending quota exceeded", { status: 429 })) as typeof fetch;
   const thrice = async () => {
     globalThis.fetch = busy;
     await admitTrigger(T, "desk", theFlow());
