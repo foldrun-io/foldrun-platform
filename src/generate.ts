@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
-import { GENERATE_TEMPLATES, generateName, withFormat } from "../../foldrun-core/src/generate-input.ts";
+import { GENERATE_ARCHIVES, GENERATE_TEMPLATES, generateName, withFormat } from "../../foldrun-core/src/generate-input.ts";
 import { apiFilePath, newFileId } from "../../foldrun-core/src/api-files.ts";
 import { putFile } from "../../foldrun-core/src/storage.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -67,7 +67,7 @@ export function prepareGenerate(input: Input) {
   if (
     [markdown, spec, files].filter((x) => x !== undefined).length !== 1 ||
     (markdown !== undefined && (typeof markdown !== "string" || !["txt", "md", "docx", "pptx", "pdf", "png"].includes(format))) ||
-    (format === "zip" ? !Array.isArray(files) || !files.length : files !== undefined)
+    (GENERATE_ARCHIVES.includes(format) ? !Array.isArray(files) || !files.length : files !== undefined)
   )
     throw new GenerateError(400, "Supply exactly one compatible markdown, spec or files input.");
   if (input.max_usd !== undefined && !(typeof input.max_usd === "number" && input.max_usd >= usd))
