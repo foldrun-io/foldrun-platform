@@ -17,7 +17,7 @@ import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import { writeFileWhole } from "./data-lock.ts";
 import path from "node:path";
-import { accountDir, listTenants, listWorkspaces, readRun, writeRunAsync, runListMeter, meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { executionTries, accountDir, listTenants, listWorkspaces, readRun, writeRunAsync, runListMeter, meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
@@ -57,7 +57,7 @@ const chargeRun: Charge = async (tenant, workspace, runId, run) => {
     // was admitted under, when it was stamped with them.
     // And who pays (FOL-595): the member the run was admitted for.
     // The steps as the meter read them (saved goes a dead worker never wrote as rows included, FOL-713 B3b-4).
-    { flow: run.flow, steps: meteredSteps(run), pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}), startedAt: run.startedAt, endedAt: run.finishedAt },
+    { flow: run.flow, uncharged: billing().enabled() && !!billing().refundTries && run.steps.some(s => executionTries(s).some(t => t.ours)), steps: meteredSteps(run), pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}), startedAt: run.startedAt, endedAt: run.finishedAt },
   );
 };
 
@@ -106,7 +106,8 @@ export async function settleRun(
       // step lines a boundary booked: the guard hears the whole run.
       const heard = entry && entry.runTotalUsd !== undefined && entry.runTotalUsd > -entry.usd ? { ...entry, usd: -entry.runTotalUsd } : entry;
       void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, heard);
-      dropUnsettled(tenant, runId);
+      // Keep the existing retry obligation while a call still has no charge.
+      if (!await billing().refundTries?.(tenant, run)) dropUnsettled(tenant, runId);
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -159,7 +160,7 @@ export function beginSettlement(tenant: string, workspace: string, runId: string
   });
 }
 
-function readUnsettled(tenant: string, runId: string): Unsettled | null {
+export function readUnsettled(tenant: string, runId: string): Unsettled | null {
   if (marksInDatabase()) {
     try {
       const row = markGet<Unsettled>(tenant, "unsettled", runId);
@@ -258,7 +259,7 @@ export async function redriveUnsettled(
     // Stopped a moment ago: its worker may still be writing what the last call cost, and a run is charged once.
     if (run.stopRequested && !u.attempts && Date.now() - Date.parse(run.finishedAt ?? "") < STOPPED_GRACE_MS) { still.push(u.runId); continue; }
     const result = await settleRun(tenant, u.workspace, u.runId, { charge: opts.charge, backoffMs: [], log });
-    if (result === false) {
+    if (result === false || readUnsettled(tenant, u.runId)) {
       still.push(u.runId);
       continue;
     }

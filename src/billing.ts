@@ -725,6 +725,7 @@ export interface Billing {
    *  (settle-turns.ts); `held` throws when it is no longer the only one.
    *  `more`: it stopped at its time with work left. Absent: an install that
    *  bills nothing has nothing to settle. */
+  refundTries?(tenant: string, run: import("../../foldrun-core/src/store.ts").RunRecord): Promise<boolean>;
   settleModelCalls?(opts?: { recover?: boolean; held?: (ask?: boolean) => Promise<unknown> }): Promise<{ lines: number; calls: number; more?: boolean }>;
   /** The quick half of that sweep (FOL-741): only the calls a plan covered, charged within a minute so a plan's line
    *  and allowance are not five minutes behind the call. Same claim and line as the full sweep, only earlier; what

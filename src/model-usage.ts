@@ -824,7 +824,7 @@ export async function callsOfRun(tenant: string, runId: string): Promise<ModelUs
     const rows = await ormRequired().select().from(modelUsage).where(and(eq(modelUsage.tenant, tenant), eq(modelUsage.runId, runId)));
     return rows.map(fromDb);
   }
-  return readFile().filter((x) => x.tenant === tenant && x.runId === runId);
+  return readFileStrict().filter((x) => x.tenant === tenant && x.runId === runId);
 }
 
 /** One call as its caller is shown it (6 Dec 2026, owner: "platform shows the cost it needs to be pulled from
@@ -868,6 +868,7 @@ export async function callCosts(tenant: string, ids: readonly string[], margin =
 
 /** One finished call of a run, as much as its money needs (FOL-660). */
 export interface RunCallMoney {
+  createdAt?: string;
   /** Requested for attributing subscription premiums to eligible steps. */
   provider?: string;
   model?: string;
@@ -895,9 +896,10 @@ export async function runCallRows(tenant: string, runIds: readonly string[], inc
 export async function runCallRowsFor(groups: ReadonlyMap<string, readonly string[]>, includeModel = false): Promise<RunCallMoney[]> {
   const wanted = [...groups].filter(([, ids]) => ids.length);
   if (!wanted.length) return [];
-  const pick = (x: { provider: string; model: string; runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+  const pick = (x: { createdAt: Date | string; provider: string; model: string; runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
     ...(includeModel ? { provider: x.provider, model: x.model } : {}),
     runId: x.runId as string,
+    createdAt: new Date(x.createdAt).toISOString(),
     meter: x.meter ?? null,
     settledKey: x.settledKey,
     covered: x.covered === true,
@@ -906,7 +908,7 @@ export async function runCallRowsFor(groups: ReadonlyMap<string, readonly string
   });
   if (databaseEnabled()) {
     const rows = await ormRequired()
-      .select({ provider: modelUsage.provider, model: modelUsage.model, runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
+      .select({ createdAt: modelUsage.createdAt, provider: modelUsage.provider, model: modelUsage.model, runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
       .from(modelUsage)
       .where(and(or(...wanted.map(([tenant, ids]) => and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, [...ids])))), sql`${modelUsage.status} <> 'open'`));
     return rows.map((r) => pick({ ...r, costUsd: Number(r.costUsd), margin: r.margin === null || r.margin === undefined ? null : Number(r.margin) }));
@@ -1292,7 +1294,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     settledAt: r.settledAt ? r.settledAt.toISOString() : null,
     ...(lastSeenAt ? { lastSeenAt: lastSeenAt.toISOString() } : {}),
     margin: r.margin === null || r.margin === undefined ? null : Number(r.margin),
-    ...(r.covered ? { covered: true } : {}),
+    ...(r.covered ? { covered: true, coveredCountedAt: r.coveredCountedAt?.toISOString() ?? null } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.meter ? { meter: r.meter } : {}),

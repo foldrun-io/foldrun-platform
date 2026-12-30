@@ -69,6 +69,10 @@ export interface LedgerEntry {
      *  move only for a line that says so. A line without it was counted by
      *  the release before, or waived, and its calls are only marked. */
     planMove?: true;
+    /** Credit windows actually debited at settlement. */
+    settlementMargin?: number;
+    draws?: { buckets: string[]; usd: number; credits: number; start?: string; end?: string }[];
+    returned?: { key: string; wallet: number; plan: number; premium: number; awaiting: number };
     /** One wallet: the period whose credits paid part of this line, counted
      *  in its sums by the write that made the line. */
     subPeriod?: string;
@@ -174,18 +178,29 @@ export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
 /** What a line used: its charge, and the part a period's credits paid. */
 export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
 
+/** A renewal may only replace wallet charges the customer still owes. */
+export function awaitingPayment(book: LedgerEntry[]) {
+  const returned = new Map<string, number>();
+  for (const line of book) {
+    const r = line.split?.returned;
+    if (r?.awaiting) returned.set(r.key, micro((returned.get(r.key) ?? 0) + r.awaiting));
+  }
+  return (e: LedgerEntry) => Math.max(0, micro((e.split?.awaits?.usd ?? 0) - (returned.get(e.key ?? "") ?? 0)));
+}
+
 /** What a renewed period paid back of each charge written before it began: the
  *  give-back line's amount over the charges that wait on it, in the book's
  *  order, as it was worked out (foldrun-admin subscription-draw.ts). */
 export function renewalPaid(book: LedgerEntry[]): Map<LedgerEntry, number> {
   const out = new Map<LedgerEntry, number>();
+  const remaining = awaitingPayment(book);
   for (const line of book) {
     if (!(line.usd > 0) || !line.key?.startsWith(RENEWAL_PAID)) continue;
     let left = line.usd;
     for (const e of book) {
       if (!(left > 0)) break;
       if (!e.split?.awaits || e.split.awaits.closes !== line.receipt?.closes) continue;
-      const got = Math.min(left, e.split.awaits.usd);
+      const got = Math.min(left, remaining(e));
       left = micro(left - got);
       out.set(e, got);
     }
@@ -861,6 +876,7 @@ export async function recordRunCost(
    *  charge — it simply does not appear in the by-flow breakdown. */
   attribution?: {
     flow?: string;
+    uncharged?: boolean;
     steps?: { agent: string; costUsd?: number | null; computeSecs?: number | null; status?: string; credential?: string; supply?: StepSupply; tries?: StepAttempt[] }[];
     /** The prices the work started under (the run's admission snapshot, an
      *  assistant job's start); absent: the live prices. */
@@ -893,7 +909,7 @@ export async function recordRunCost(
   // them out of the by-flow history too — so the desk that costs the
   // platform the most would be the one it could see least about. Write the
   // line at zero, with the meter and the reason on it.
-  if (!(charge > 0) && !(waive && (m.tokenCostUsd > 0 || m.steps > 0 || m.computeSecs > 0))) return null;
+  if (!(charge > 0) && !attribution?.uncharged && !(waive && (m.tokenCostUsd > 0 || m.steps > 0 || m.computeSecs > 0))) return null;
   // Charged already? One indexed read on the database; the file scan
   // otherwise. The insert repeats the check under the ledger lock.
   if (databaseEnabled() ? await runChargedDb(tenant, runId) : (await readLedgerFile(tenant)).some((e) => e.kind === "run" && e.runId === runId)) return null;
