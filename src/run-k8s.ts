@@ -3220,7 +3220,7 @@ async function runStepInK8sOnce(
     args.emit("info", timingLine(timing));
     // A snapshot step whose patch was lost did not do its job, whatever the agent said.
     if (outputsLost) args.emit("error", outputsLost);
-    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
+    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost, ...ours(observed) } : outcome;
     if (settledOutcome.ours && (oom || abandoned() || args.stopRequested?.())) delete settledOutcome.ours;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {

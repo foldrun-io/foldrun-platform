@@ -40,7 +40,8 @@ test("runCallRows on Postgres: meter, margin, covered and settlement key of each
   await usage.closeCall(old.id, { tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.25 });
   assert.equal(await usage.markSettled([a.id], "model:k1"), 1);
   const rows = (await usage.runCallRows(T, ["r1", "r-none"])).sort((x, y) => x.costUsd - y.costUsd);
-  assert.deepEqual(rows, [
+  assert.ok(rows.every((r) => Math.abs(Date.now() - Date.parse(r.createdAt!)) < 600_000), "each says when its call began");
+  assert.deepEqual(rows.map(({ createdAt: _at, ...r }) => r), [
     { runId: "r1", meter: null, settledKey: null, covered: false, costUsd: 0.25, margin: 1.2 },
     { runId: "r1", meter: "m-a", settledKey: "model:k1", covered: false, costUsd: 0.5, margin: 1.2 },
     { runId: "r1", meter: "m-b", settledKey: null, covered: true, costUsd: 2, margin: 1 },

@@ -19,8 +19,8 @@
 
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { historicalMoveUsage } from "./project-move-usage.ts";
-import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { readLedger, entryReason, micro, periodPaidUsd, spentUsd, renewalPaid, renewalPremiums, usagePremium, usageLegs, splitMicro, isRunStepLine } from "./ledger.ts";
+import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, unchargedTry, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { readLedger, entryReason, micro, periodPaidUsd, spentUsd, renewalPaid, renewalPremiums, usagePremium, usageLegs, splitMicro, isRunStepLine, triesReturned } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { isClaude } from "./wallet-only.ts";
 import { callsByKeys, callsInDays, type ModelUsageRow } from "./model-usage.ts";
@@ -177,6 +177,9 @@ export async function usageBreakdowns(
   const runLegs = new Map<string, ReturnType<typeof usageLegs>>();
   const executions = new Map<string, Map<string, ReturnType<typeof usageLegs>>>();
   const callExtras = new Map<string, number>();
+  // What failed tries of ours gave back (FOL-662).
+  const tries = triesReturned(book);
+  const backById = new Map<string, number>();
   for (const e of book) {
     const premium = premiums.get(e) ?? 0;
     if (e.runId && e.split && (e.kind === "run" || isRunStepLine(e))) {
@@ -214,8 +217,15 @@ export async function usageBreakdowns(
     : c.provider === "foldrun" && c.model === "tool:code_run" ? c.costUsd : b.modelChargeOf?.(c.costUsd) ?? c.costUsd;
   const keys = new Set(calls.flatMap(c => c.settledKey && callExtras.has(c.settledKey) ? [c.settledKey] : []));
   const groups = new Map<string, ModelUsageRow[]>();
-  for (const c of await callsByKeys(tenant, [...keys])) {
-    if (!c.settledKey || c.covered || isClaude(c.provider, c.model)) continue;
+  const returnedCalls = new Map<string, ModelUsageRow[]>();
+  for (const c of await callsByKeys(tenant, [...keys, ...tries.keys()])) {
+    const back = c.settledKey ? tries.get(c.settledKey) : undefined;
+    if (back) {
+      const of = returnedCalls.get(c.settledKey!) ?? [];
+      of.push(c);
+      returnedCalls.set(c.settledKey!, of);
+    }
+    if (!c.settledKey || !callExtras.has(c.settledKey) || c.covered || isClaude(c.provider, c.model)) continue;
     const group = groups.get(c.settledKey) ?? [];
     group.push(c);
     groups.set(c.settledKey, group);
@@ -226,10 +236,18 @@ export async function usageBreakdowns(
     const shares = splitMicro(callExtras.get(key)!, group.map(normalCharge));
     group.forEach((c, i) => extraById.set(c.id, shares[i]!));
   }
+  // Only the calls of the tries themselves: the run says which those are.
+  const byRun = new Map(runs.map((r) => [r.id, r]));
+  for (const [key, of] of returnedCalls) {
+    of.sort((a, b) => a.id.localeCompare(b.id));
+    const mine = of.filter((c) => { const run = c.runId && byRun.get(c.runId); return run && unchargedTry(run, c); });
+    const back = splitMicro(tries.get(key)!.usd, (mine.length ? mine : of).map((c) => normalCharge(c) + (extraById.get(c.id) ?? 0)));
+    (mine.length ? mine : of).forEach((c, i) => backById.set(c.id, back[i]!));
+  }
   for (const c of calls) {
     // A scoped caller sees the calls of their own runs, never host jobs.
     if (!accountWide && !(c.runId && runIds.has(c.runId))) continue;
-    const charged = (normalCharge(c) + (extraById.get(c.id) ?? 0)) / creditUsd;
+    const charged = (normalCharge(c) + (extraById.get(c.id) ?? 0) - (backById.get(c.id) ?? 0)) / creditUsd;
     if (c.provider === "foldrun" && c.model === "tool:code_run") {
       codeCredits += charged;
       continue;
@@ -458,7 +476,7 @@ export async function usageBreakdowns(
   // A plan sold in credits: its price bought the credits its use is counted in,
   // so the two are never added.
   const inCredits = credits?.wallet !== undefined || ledger.some((e) => periodPaidUsd(e) > 0);
-  const billedUsd = ledger.filter((e) => e.kind !== "expire" && !(inCredits && (e.key ?? "").startsWith("codingplan:")) && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e) + (premiums.get(e) ?? 0), 0);
+  const billedUsd = ledger.filter((e) => e.kind !== "expire" && !(inCredits && (e.key ?? "").startsWith("codingplan:")) && entryReason(e) !== "refund" && entryReason(e) !== "dispute").reduce((n, e) => n + spentUsd(e) + (premiums.get(e) ?? 0) - ((e.key && tries.get(e.key)?.usd) || 0), 0);
 
   const meters: MeterLine[] = [
     { meter: "vcpu", quantity: r3(hours(comp.coreSecs)), unit: "vCPU-hour", rateCreditsPerUnit: rateCredits(rates, rates?.vcpuUsdPerHour), credits: 0 },
