@@ -119,22 +119,21 @@ globalThis.fetch = async () => Response.json({ events });`);
   fs.rmSync(root, { recursive: true });
 });
 
-test("a PDF step takes A4 or the page's own @page size, and nothing else (FOL-287)", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-pdf-size-"));
-  try {
-    const file = path.join(dir, "web", "browse.mjs");
-    fs.mkdirSync(path.dirname(file));
-    for (const f of GALLERY.find((t) => t.name === "web")!.extra!) fs.writeFileSync(path.join(dir, f.file), f.content);
-    const run = (size: string) => {
-      try {
-        return execFileSync(process.execPath, [file, "--url", "https://example.com", "--actions", JSON.stringify([{ pdf: "outputs/a.pdf", size }])], { cwd: dir, encoding: "utf8", stdio: "pipe", env: { PATH: process.env.PATH, HOME: dir }, timeout: 20_000 });
-      } catch (err) {
-        return String((err as { stderr?: string }).stderr) + String((err as { stdout?: string }).stdout);
-      }
-    };
-    assert.match(run("letter"), /pdf size is "a4" \(the default\) or "css"/);
-    assert.doesNotMatch(run("css"), /pdf size is/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+test("a PDF step takes A4 or the page's own @page size, and nothing else (FOL-287)", async () => {
+  // The tool's own two cases, run with a page that only notes what it was asked for: no browser needed.
+  const cases = [...program.matchAll(/\n( *)case "pdf":[\s\S]*?\n\1(?=case ")/g)].map((m) => m[0]);
+  assert.equal(cases.length, 2, "the check and the step");
+  const check = new Function("step", "fail", `const v = step.pdf, n = 1, isSel = (x) => typeof x === "string", insideCwd = () => {}; switch ("pdf") { ${cases[0]} }`);
+  const refused = (step: unknown) => { let why = ""; check(step, (m: string) => { why = m; }); return why; };
+  assert.match(refused({ pdf: "outputs/a.pdf", size: "letter" }), /pdf size is "a4" \(the default\) or "css"/);
+  for (const size of [undefined, "a4", "css"]) assert.equal(refused({ pdf: "outputs/a.pdf", size }), "");
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const draw = new AsyncFunction("step", "page", "path", "fs", `const v = step.pdf, cwd = "/w", t = {}, insideCwd = (x) => path.join(cwd, x), bound = (x) => x; switch ("pdf") { ${cases[1]} }`);
+  const asked = async (step: { pdf: string; size?: string }) => {
+    let options: Record<string, unknown> = {};
+    await draw(step, { pdf: async (o: Record<string, unknown>) => { options = o; } }, path, { mkdirSync() {}, existsSync: () => true });
+    return [options.format, options.preferCSSPageSize];
+  };
+  assert.deepEqual(await asked({ pdf: "outputs/a.pdf" }), ["A4", undefined]);
+  assert.deepEqual(await asked({ pdf: "outputs/a.pdf", size: "css" }), ["A4", true]);
 });
