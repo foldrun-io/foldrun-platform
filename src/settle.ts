@@ -93,9 +93,12 @@ export async function settleRun(
   beginSettlement(tenant, workspace, runId);
   const charge = opts.charge ?? chargeRun;
   let lastError = "";
+  let written: LedgerEntry | null = null;
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {
-      const entry = await charge(tenant, workspace, runId, run);
+      const entry = (written = await charge(tenant, workspace, runId, run) ?? written);
+      // Before the wallet guard below: no card is charged over money about to come back.
+      const callsLeft = await billing().refundTries?.(tenant, run);
       // Settled, or nothing to settle: the run's hold on the caps is over.
       await releaseReservation(tenant, runId).catch(() => {});
       // A charge that took the balance across the warning line starts the
@@ -107,7 +110,7 @@ export async function settleRun(
       const heard = entry && entry.runTotalUsd !== undefined && entry.runTotalUsd > -entry.usd ? { ...entry, usd: -entry.runTotalUsd } : entry;
       void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, heard);
       // Keep the existing retry obligation while a call still has no charge.
-      if (!await billing().refundTries?.(tenant, run)) dropUnsettled(tenant, runId);
+      if (!callsLeft) dropUnsettled(tenant, runId);
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);

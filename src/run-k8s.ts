@@ -72,7 +72,7 @@ import { BROWSER_CONFINED_ENV } from "../../foldrun-core/src/browse-egress.ts";
 import { ACCOUNT_LABEL, accountSegment, ensureSearchPod, perAccountSearchEnabled, searchUrl } from "./search-k8s.ts";
 import { SEARCH_DOOR_ENV, SEARCH_HELD_ENV } from "../../foldrun-core/src/search-egress.ts";
 import { hostedBrowserDefault } from "./browser-default.ts";
-import { BROWSER_APP, browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
+import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
 import { issueBootstrap } from "./live-control-door.ts";
 import { takeoverEnabled } from "./live-control.ts";
 import { setting } from "./settings.ts";
@@ -2386,7 +2386,7 @@ async function runStepInK8sOnce(
     }
     if (applied.status !== 0) {
       const reason = `pod create failed:\n${applied.out.slice(0, 800)}`;
-      if (applied.status !== null) throw new Error(reason);
+      if (applied.status !== null && !TRANSIENT.test(applied.out)) throw new Error(reason);
       return { status: "failed", result: null, costUsd: null, reason, ...ours("pod_create") };
     }
     created = true;
@@ -3221,14 +3221,6 @@ async function runStepInK8sOnce(
     // A snapshot step whose patch was lost did not do its job, whatever the agent said.
     if (outputsLost) args.emit("error", outputsLost);
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
-    // The driver can request a retry. Only the cluster can confirm the loss.
-    if (ran?.variant === "slim" && ran.pod && args.tenant && outcome.status === "failed" && outcome.browserPod?.lost && !outcome.failRun && !oom) {
-      const seg = accountSegment(args.tenant);
-      if (seg) {
-        const pool = await kc(["get", "pods", "-n", ns, "-l", `app=${BROWSER_APP},${ACCOUNT_LABEL}=${seg}`, "-o", "jsonpath={.items[*].metadata.uid}"], undefined, 10_000, { stdoutOnly: true });
-        if (pool.status === 0 && !pool.out.trim()) Object.assign(settledOutcome, ours("browser_lost"));
-      }
-    }
     if (settledOutcome.ours && (oom || abandoned() || args.stopRequested?.())) delete settledOutcome.ours;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {

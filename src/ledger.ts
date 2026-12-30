@@ -178,6 +178,18 @@ export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
 /** What a line used: its charge, and the part a period's credits paid. */
 export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
 
+/** What failed tries gave back of each charge (FOL-662), by its key. */
+export function triesReturned(book: LedgerEntry[]): Map<string, { usd: number; premium: number }> {
+  const out = new Map<string, { usd: number; premium: number }>();
+  for (const { split } of book) {
+    const r = split?.returned;
+    if (!r) continue;
+    const had = out.get(r.key) ?? { usd: 0, premium: 0 };
+    out.set(r.key, { usd: micro(had.usd + r.wallet + r.plan), premium: micro(had.premium + r.premium) });
+  }
+  return out;
+}
+
 /** A renewal may only replace wallet charges the customer still owes. */
 export function awaitingPayment(book: LedgerEntry[]) {
   const returned = new Map<string, number>();
