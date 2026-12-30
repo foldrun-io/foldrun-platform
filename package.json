@@ -14,7 +14,7 @@
     "prepare": "(test ! -f .githooks/install.sh || sh .githooks/install.sh)"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.25.0",
