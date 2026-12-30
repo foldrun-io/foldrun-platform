@@ -25,7 +25,8 @@ import path from "node:path";
 import type { Db } from "./db.ts";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { configMatter } from "../../foldrun-core/src/matter.ts";
-import { readLedger, asMeter, micro, type RunMeter, type LedgerEntry } from "./ledger.ts";
+import { asMeter, micro, type RunMeter } from "./meter.ts";
+import type { LedgerEntry } from "./ledger.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { hosted } from "./billing-hosted.ts";
 import type { ModelPrice } from "./model-gateway.ts";
@@ -984,6 +985,8 @@ export const freeBilling: Billing = {
   // Without billing the ledger holds run costs at list price: what was
   // spent, nothing owed, no balance.
   async ledgerTotals(tenant) {
+    // Loaded when asked: ledger.ts prices a run through this door.
+    const { readLedger } = await import("./ledger.ts");
     let spent = 0;
     for (const e of await readLedger(tenant)) if (e.kind === "run") spent += -e.usd;
     const r = Math.round(spent * 1e6) / 1e6;
