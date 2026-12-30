@@ -118,3 +118,23 @@ globalThis.fetch = async () => Response.json({ events });`);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).changes.length, 150);
   fs.rmSync(root, { recursive: true });
 });
+
+test("a PDF step takes A4 or the page's own @page size, and nothing else (FOL-287)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-pdf-size-"));
+  try {
+    const file = path.join(dir, "web", "browse.mjs");
+    fs.mkdirSync(path.dirname(file));
+    for (const f of GALLERY.find((t) => t.name === "web")!.extra!) fs.writeFileSync(path.join(dir, f.file), f.content);
+    const run = (size: string) => {
+      try {
+        return execFileSync(process.execPath, [file, "--url", "https://example.com", "--actions", JSON.stringify([{ pdf: "outputs/a.pdf", size }])], { cwd: dir, encoding: "utf8", stdio: "pipe", env: { PATH: process.env.PATH, HOME: dir }, timeout: 20_000 });
+      } catch (err) {
+        return String((err as { stderr?: string }).stderr) + String((err as { stdout?: string }).stdout);
+      }
+    };
+    assert.match(run("letter"), /pdf size is "a4" \(the default\) or "css"/);
+    assert.doesNotMatch(run("css"), /pdf size is/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
