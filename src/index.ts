@@ -24,7 +24,7 @@ import { materialiseGallery } from "./gallery.ts";
 import { edition } from "./ledger.ts";
 import { bedrockCost } from "./bedrock-catalogue.ts";
 import { servedRouteOf } from "./model-usage.ts";
-import { billing } from "./billing.ts";
+import { billing, type OperatorWaive } from "./billing.ts";
 import { registerPlatform, hostUrlProblem } from "../../foldrun-core/src/platform.ts";
 import { teamMailFace } from "./team-brand.ts";
 import { platformExtractHooks } from "./extract.ts";
@@ -60,7 +60,7 @@ import { syncPublicShares } from "./shares.ts";
 import { tenantKey } from "./tenant-keys.ts";
 import { egressHooks } from "./egress-proxy.ts";
 import { markScheduleDirty } from "./scheduler.ts";
-import { runComputeMeter, runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { runComputeMeter, runMeter, workspaceDir, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { budgetTokenSpend } from "../../foldrun-core/src/run-budget.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
@@ -88,6 +88,18 @@ let installed = false;
 export function galleryRootFor(env: NodeJS.ProcessEnv = process.env, root = (): string => dataRoot()): string {
   if (env.KUBERNETES_SERVICE_HOST) return path.join(os.tmpdir(), "foldrun-gallery");
   return path.join(root(), "gallery");
+}
+
+/** The run with every step that used time read as over: one a loop wound back to pending still spent its seconds. */
+const asRan = (run: RunRecord): RunRecord => ({
+  ...run,
+  steps: run.steps.map((s) => ((s.computeSecs ?? 0) > 0 && s.status !== "completed" && s.status !== "failed" && !s.carriedFrom ? { ...s, status: "completed" as const } : s)),
+});
+
+/** What a run has used and is charged when it ends: its compute and traffic. The gateway charges its models apart. */
+export function usedSoFarUsd(run: RunRecord, waive: OperatorWaive | null): number {
+  const ran = asRan(run);
+  return billing().price({ ...runMeter(ran), compute: runComputeMeter(ran) }, waive, run.pricing ?? null).totalUsd;
 }
 
 /** Plug the platform into core. Idempotent. */
@@ -210,6 +222,18 @@ export function installPlatform(): void {
     // between groups, where every earlier step has its seconds recorded.
     // A step's second model (tools: [debate, review], FOL-444) is metered where it was called, so not in the
     // bill above; it is spent all the same, so the budget counts it (carried steps spent theirs elsewhere).
+    // Credits gone: the step under way finishes, no new one starts (owner, 30 Dec 2026; FOL-445).
+    stepMayStart: async ({ tenant, run }) => {
+      const b = billing();
+      if (!b.enabled() || !b.stepRefusal) return null;
+      try {
+        return await b.stepRefusal(tenant, usedSoFarUsd(run, await b.waive(tenant, run.pricing ?? null)));
+      } catch (err) {
+        // Money that cannot be read just now ends nobody's run.
+        opsError("run.step_credit_check_failed", err, { tenant, runId: run.id });
+        return null;
+      }
+    },
     runSpend: (run) =>
       billing().price(runMeter(run), null, run.pricing ?? null).totalUsd +
       run.steps.reduce((sum, s) => sum + (s.carriedFrom ? 0 : (s.sideCostUsd ?? 0)), 0),
@@ -232,10 +256,7 @@ export function installPlatform(): void {
       return typeof c === "number" && c > 0 ? Math.round((1 / c) * 1e6) / 1e6 : null;
     },
     budgetSpend: (run) => {
-      const ran = {
-        ...run,
-        steps: run.steps.map((s) => ((s.computeSecs ?? 0) > 0 && s.status !== "completed" && s.status !== "failed" && !s.carriedFrom ? { ...s, status: "completed" as const } : s)),
-      };
+      const ran = asRan(run);
       // The compute meter too, as settlement prices it (reserved cores, GiB, disk).
       return billing().price({ ...runMeter(ran), compute: runComputeMeter(ran), tokenCostUsd: 0 }, null, run.pricing ?? null).totalUsd + budgetTokenSpend(run);
     },

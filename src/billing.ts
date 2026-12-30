@@ -769,8 +769,14 @@ export interface Billing {
   /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
-   *  the account's plan lock (model-gateway.ts admitCall). */
-  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude"): Promise<{ status: number; code: string; message: string } | null>;
+   *  the account's plan lock (model-gateway.ts admitCall). `finish`: the
+   *  call is a running step's, which may go a set amount below zero. */
+  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude", opts?: { finish?: boolean }): Promise<{ status: number; code: string; message: string } | null>;
+  /** Whether a run may start another step (FOL-445): refused once the
+   *  organization's credits are spent, `owedUsd` being what this run has used
+   *  and not been charged. Null: it may. The step already running finishes
+   *  (`walletOnlyRoom`'s `finish`). Absent: no such rule. */
+  stepRefusal?(tenant: string, owedUsd: number): Promise<string | null>;
   /** Whether the account may store `addBytes` more now (FOL-784): once plan
    *  credit pays Claude only, storage past the plan is the top-ups', and a
    *  new upload waits while they cannot pay another day of what is stored
