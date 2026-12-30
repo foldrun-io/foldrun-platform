@@ -36,6 +36,7 @@ import { entitlementOf } from "./entitlement.ts";
 import { sandboxComputeCaps } from "./limits.ts";
 import type { PodSize } from "./pod-sizes.ts";
 import { runPodManifest, runnerImageFor, scheduledAt, sharedLayerEnabled, SHARED_SUBPATH, unschedulable } from "./run-k8s.ts";
+import { readUsed, used } from "./runtime-used.ts";
 import { expireRuntimeArchives, runtimeStoreOn, saveRuntime, SHARED_SCOPE, variantOf } from "./runtime-archives.ts";
 import { withHousekeeping } from "./housekeeping.ts";
 import { markList, markPut, marksInDatabase } from "./marks.ts";
@@ -224,39 +225,6 @@ export function warmPodManifest(name: string, image: string, tenant: string, spe
 }
 
 // ---------------------------------------------------------------- the shared layer's upkeep
-
-const usedFile = () => path.join(dataRoot(), ".runtime-shared-used.json");
-const used = new Map<string, number>();
-let usedFlushed = 0;
-
-/**
- * A step reported "runtime <fp>: shared". The run pod cannot touch the entry
- * (its mount is read-only), so the worker keeps the last-used clock instead,
- * flushed at most once a minute; the janitor below keeps what was used.
- */
-export function noteSharedUse(line: string): void {
-  const m = /runtime ([0-9a-f]{16}): shared/.exec(line);
-  if (!m) return;
-  used.set(m[1], Date.now());
-  if (Date.now() - usedFlushed < 60_000) return;
-  usedFlushed = Date.now();
-  try {
-    const all = readUsed();
-    for (const [fp, at] of used) all[fp] = Math.max(all[fp] ?? 0, at);
-    fs.writeFileSync(`${usedFile()}.tmp`, JSON.stringify(all));
-    fs.renameSync(`${usedFile()}.tmp`, usedFile());
-  } catch {
-    // a lost clock only means an entry may be rebuilt a little sooner
-  }
-}
-
-function readUsed(): Record<string, number> {
-  try {
-    return JSON.parse(fs.readFileSync(usedFile(), "utf8")) as Record<string, number>;
-  } catch {
-    return {};
-  }
-}
 
 const maxAgeDays = () => {
   const raw = Number(process.env.FOLDRUN_RUNTIME_MAX_AGE_DAYS);

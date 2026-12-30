@@ -37,7 +37,7 @@ import type { PoolClient } from "pg";
 import { db, databaseEnabled } from "./db.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { requestLockName, runOfRequest } from "./run-lookup.ts";
-import { withAdmissionLock } from "./flow-admission.ts";
+import { withAdmissionLock } from "./admission-lock.ts";
 import { heldFence } from "./records-pg.ts";
 import { StaleFence } from "./pg-sync.ts";
 import { readRun, deletedRequestRun, type RunRecord } from "../../foldrun-core/src/store.ts";

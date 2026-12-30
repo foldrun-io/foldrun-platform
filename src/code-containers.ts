@@ -28,11 +28,10 @@ import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
-// The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
-import { chargeTail, codeAtOnce, expireLateCodeJobs, isFinal, liveOneCallJobs, memFinishedAt, memJob, memSentAt } from "./code-jobs.ts";
+import { CONTAINER_IDLE_S, chargeTail, codeAtOnce, expireLateCodeJobs, isFinal, liveOneCallJobs, memFinishedAt, memJob, memSentAt } from "./code-job-rows.ts";
 
-/** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
-export const CONTAINER_IDLE_S = 300;
+export { CONTAINER_IDLE_S } from "./code-job-rows.ts";
+
 /** The longest one pod lives, outside the guest (activeDeadlineSeconds): past it the container ends. */
 export const CONTAINER_POD_LIFE_S = 4 * 3600;
 /** A pod this close to its life takes no new call, and once free the sweep ends its container: past the longest

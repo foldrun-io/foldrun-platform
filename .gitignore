@@ -26,6 +26,7 @@ data/
 /src/credit-units.ts
 /src/credit-words.ts
 /src/pricing.ts
+/src/run-price.ts
 /src/model-settle.ts
 /src/stripe-api.ts
 /src/stripe-events.ts
@@ -53,6 +54,7 @@ data/
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
+/src/plan-shares.ts
 /src/subscription-draw.ts
 /src/plan-limits-hosted.ts
 /src/settings-login-pool.ts

@@ -1282,7 +1282,8 @@ test("one account holds at most MAX_HELD_PER_ACCOUNT connections across its proj
 });
 
 test("renamed SSE flow resumes from the file cursor issued under its previous name", async () => {
-  const { renameWorkspaceFile, workspaceDir, readFlow } = await import("../../foldrun-core/src/store.ts");
+  const { workspaceDir, readFlow } = await import("../../foldrun-core/src/store.ts");
+  const { renameWorkspaceFile } = await import("../../foldrun-core/src/source-rename.ts");
   const tenant = "socket-rename-" + crypto.randomUUID();
   const workspace = "desk";
   const root = workspaceDir(tenant,workspace);

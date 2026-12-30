@@ -27,7 +27,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { markCollecting, stepKey } from "./collect-mark.ts";
 import { stepWaitAllowanceSec } from "../../foldrun-core/src/operator.ts";
 import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
-import { noteSharedUse } from "./runtime-warm.ts";
+import { noteSharedUse } from "./runtime-used.ts";
 import { refusedLine, keptLine, type RefusedPath } from "../../foldrun-core/src/copy-back.ts";
 import fs from "node:fs";
 import os from "node:os";

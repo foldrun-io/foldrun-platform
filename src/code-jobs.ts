@@ -40,12 +40,15 @@ import { listen } from "./pg-listen.ts";
 import { cpuCores, memGiB, type PodLike } from "./pod-room.ts";
 import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
+import { micro } from "./meter.ts";
+import { DONE_CHANNEL, LIVE, codeAtOnce, codeCost, expireLateCodeJobs, isFinal, mem, memWaiters, memWake, type JobState } from "./code-job-rows.ts";
+
+export { DONE_CHANNEL, chargeTail, codeAtOnce, codeCost, expireLateCodeJobs, isFinal, liveOneCallJobs, memFinishedAt, memJob, memSentAt, resetCodeJobsForTests, withIdle, type JobState } from "./code-job-rows.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, closeTailBeforeNext, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, containerHoldsJobMem, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_POD_LIFE_S, closeTailBeforeNext, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, containerHoldsJobMem, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
-export const DONE_CHANNEL = "foldrun_code_done";
 export const CODE_MODEL = "tool:code_run";
 
 export type CodeSizeName = "small" | "large" | "heavy";
@@ -132,13 +135,6 @@ export const CODE_LIMITS = {
 export function codeTimeouts(): { defaultS: number; maxS: number } {
   const d = Number(setting("pods.code_timeout_s")) || 300;
   return { defaultS: Math.min(d, CODE_LIMITS.timeoutMaxS), maxS: CODE_LIMITS.timeoutMaxS };
-}
-/** Code sandboxes one team may hold at once (owner, 16 Dec 2026: the plan's "code_run at once"): live one-call
- *  code_run jobs and live code_execution containers together. */
-export const codeAtOnce = (): number => Number(setting("limits.code_run_at_once")) || 2;
-/** In-process only: a team's live one-call code_run jobs (the database counts them in SQL). */
-export function liveOneCallJobs(tenant: string): number {
-  return [...mem.values()].filter((j) => j.tenant === tenant && !j.containerId && LIVE.includes(j.state)).length;
 }
 /** Code jobs live at once, install-wide (the code share of the runner pool, D8). */
 export const codeJobsMax = (): number => Number(setting("pods.code_jobs_max")) || 20;
@@ -308,25 +304,13 @@ export function codeRates(): CodeRates | null | "unpriced" {
   return { usdPerCoreSec: core, usdPerGibSec: gib, usdPerDiskGibSec: disk > 0 ? disk : 0, version: snap?.version ?? 0 };
 }
 
-const micro = (n: number) => Math.round(n * 1e6) / 1e6;
 /** Whole seconds charged: started seconds, at least one. */
 export const chargedSeconds = (secs: number): number => Math.max(1, Math.ceil(Number.isFinite(secs) ? secs - 1e-6 : 1));
-/** What `secs` of a size cost at `rates`: the size given × time, never what was used (the locked compute prices) —
- *  cores, memory, and disk where the console prices it. */
-export function codeCost(secs: number, size: PodSize, rates: Pick<CodeRates, "usdPerCoreSec" | "usdPerGibSec" | "usdPerDiskGibSec">): number {
-  return micro(secs * (size.vcpu * rates.usdPerCoreSec + size.memGiB * rates.usdPerGibSec + size.diskGiB * (rates.usdPerDiskGibSec ?? 0)));
-}
 /** The hold: the most the call can be charged — its whole timeout, and in a container the idle seconds after it
  *  (at most CONTAINER_IDLE_S: pass `idleS`). */
 export const codeHoldUsd = (o: CodeOptions, size: PodSize, rates: CodeRates, idleS = 0): number => codeCost(o.timeout_s + Math.max(0, idleS), size, rates);
 
 // ---------------------------------------------------------------- the rows
-
-/** holding: the row is the call's claim (its Idempotency-Key and its place in the limits) while the gateway holds
- *  its price; only then is it queued for a worker. A holding row nobody moves on is failed by the sweep (free). */
-export type JobState = "holding" | "queued" | "running" | "sent" | "done" | "failed" | "unknown" | "cancelled";
-const LIVE: JobState[] = ["holding", "queued", "running", "sent"];
-export const isFinal = (s: JobState) => !LIVE.includes(s);
 
 export interface CodeJob {
   id: string;
@@ -367,16 +351,6 @@ export interface CodeJob {
 }
 export type CodeAnswer = { ok: true; id: string; result: CodeResult; replayed?: true } | { ok: false; id: string | null; error: CodeErrorCode; message: string; running?: true };
 
-const mem = new Map<string, CodeJob>();
-const memWaiters = new Set<() => void>();
-const memWake = () => {
-  for (const w of [...memWaiters]) w();
-};
-export function resetCodeJobsForTests(): void {
-  mem.clear();
-  memWaiters.clear();
-}
-
 export const newCodeJobId = () => `cj_${Date.now().toString(36)}${crypto.randomBytes(9).toString("hex")}`;
 
 /** Keys sorted, arrays in order: one input whatever order JSON gave it. */
@@ -395,20 +369,6 @@ const fromRow = (r: Row): CodeJob => ({
   holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
   chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, sentAt: r.sent_at ? ms(r.sent_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
-
-/** In-process only, synchronous: when a job's outcome was written. */
-export function memFinishedAt(id: string): number | null {
-  return mem.get(id)?.finishedAt ?? null;
-}
-/** In-process only, synchronous: when a job went out (null: not sent, or taken back). */
-/** In-process only: a job as it is this moment, read synchronously (no await between it and what the caller does). */
-export function memJob(id: string): CodeJob | null {
-  return mem.get(id) ?? null;
-}
-
-export function memSentAt(id: string): number | null {
-  return mem.get(id)?.sentAt ?? null;
-}
 
 export async function getCodeJob(id: string): Promise<CodeJob | null> {
   if (!databaseEnabled()) {
@@ -603,42 +563,6 @@ export function answerOf(j: CodeJob): CodeAnswer {
 /** Wait for a job's answer up to `waitMs` (then its state as it is: still
  *  running). Woken by the worker's notify, re-read every second. Leaving
  *  never stops a command that began. */
-/** Jobs not started by their start deadline (no worker serving, a worker lost before the call went out): failed,
- *  free. Run by the sweep, by each new claim (so a dead job never holds a live slot), and by a reader of a late job
- *  (so it is answered at its start deadline, not at the sweep's next pass). `id`: that job only. */
-export async function expireLateCodeJobs(given?: { execute: ReturnType<typeof ormRequired>["execute"] }, id: string | null = null): Promise<void> {
-  if (!databaseEnabled()) {
-    // In-process: the same rule, on the one reader's ask (the sweep does the rest).
-    const now = Date.now();
-    for (const j of id === null ? mem.values() : [mem.get(id)].filter((x): x is CodeJob => !!x)) {
-      const unsent = j.state === "sent" && !!j.containerId && !j.sentAt;
-      if ((j.state === "queued" || j.state === "running" || unsent) && j.startDeadline < now) {
-        Object.assign(j, { state: "failed", chargeUsd: 0, input: { command: "" }, error: "timeout: it did not start before its start deadline; nothing ran", finishedAt: now });
-        memWake();
-      }
-    }
-    return;
-  }
-  const q = given ?? ormRequired();
-  await q.execute(sql`
-    WITH up AS (
-      UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'timeout: it did not start before its start deadline; nothing ran', finished_at = now()
-      -- Rows a claim holds are skipped by admissions and the sweep (the claim fails a late one itself): an admission
-      -- here never waits on a claim that waits on the container rows the admission locked. A reader of one job (no
-      -- locks of its own) waits for it, so it always answers an overdue job as over.
-      -- A container call marked sent with no send time sent nothing (its time is set at the final check, which refuses
-      -- past this deadline anyway): its worker was lost before it, and it expires as unsent.
-      WHERE id IN (SELECT id FROM code_jobs WHERE (state IN ('queued', 'running') OR (state = 'sent' AND sent_at IS NULL AND container_id IS NOT NULL))
-        AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE ${sql.raw(id === null ? "SKIP LOCKED" : "")})
-      RETURNING id)
-    SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
-  // A claim whose price was never held, or whose gateway died at the meter: failed, free, after two minutes (when
-  // activation refuses it too) — it never keeps a key's slot or its Idempotency-Key past that.
-  await q.execute(sql`
-    UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'unavailable: its price was never held; nothing ran', finished_at = now()
-    WHERE state = 'holding' AND created_at < now() - interval '2 minutes' AND (${id}::text IS NULL OR id = ${id})`);
-}
-
 export async function waitCodeJob(id: string, waitMs: number, signal?: AbortSignal): Promise<CodeAnswer> {
   const first = await getCodeJob(id);
   if (!first) return { ok: false, id, error: "unavailable", message: "the code call was lost" };
@@ -1026,31 +950,6 @@ async function markSettled(id: string): Promise<void> {
     return;
   }
   await ormRequired().execute(sql`UPDATE code_jobs SET settled_at = now() WHERE id = ${id} AND settled_at IS NULL`);
-}
-
-/** A container call's idle after it is over (`idleS`, the seconds from its end to the next call's take or the
- *  container's end): added to its charge, never past its hold (the timeout plus CONTAINER_IDLE_S). `q`: the caller's
- *  transaction. Its hold is settled afterwards (settleContainerJobs, or the sweep). */
-export async function chargeTail(jobId: string, idleS: number, q?: { execute: ReturnType<typeof ormRequired>["execute"] }): Promise<void> {
-  const idle = Math.max(0, Math.min(CONTAINER_IDLE_S, Math.floor(Number.isFinite(idleS) ? idleS : 0)));
-  if (!databaseEnabled()) {
-    const j = mem.get(jobId);
-    if (!j || j.state !== "done" || !j.result) return;
-    j.result = withIdle(j.result, idle, j);
-    j.chargeUsd = j.result.cost_usd;
-    return;
-  }
-  const db = q ?? ormRequired();
-  const r = await db.execute(sql`SELECT charged_secs, options, size, rates FROM code_jobs WHERE id = ${jobId} AND state = 'done' AND settled_at IS NULL FOR UPDATE`);
-  const row = (r.rows as { charged_secs: number; options: CodeOptions; size: CodeSize; rates: CodeRates | null }[])[0];
-  if (!row) return;
-  const secs = Number(row.charged_secs) || 0;
-  const total = Math.min(secs + idle, row.options.timeout_s + CONTAINER_IDLE_S);
-  const usd = row.rates ? codeCost(total, row.size, row.rates) : 0;
-  await db.execute(sql`
-    UPDATE code_jobs SET charge_usd = ${usd}, charged_secs = ${secs + idle},
-      result = CASE WHEN result IS NULL THEN NULL ELSE jsonb_set(jsonb_set(result, '{idle_seconds}', to_jsonb(${idle}::int)), '{cost_usd}', to_jsonb(${usd}::float8)) END
-    WHERE id = ${jobId}`);
 }
 
 /** Container calls that are over and whose idle after them is over too: settled now (each tick), not at the
@@ -1457,14 +1356,6 @@ async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken
   if (how === "good") return containerCallEnded(job.containerId, job.id);
   if (how === "untouched") return containerCallReleased(job.containerId, job.id);
   await endContainer(job.containerId, stoppedAt);
-}
-
-/** A container call's result with the idle seconds after it: charged at the size given, with its command's seconds,
- *  never past what its hold covers (the timeout plus CONTAINER_IDLE_S). */
-export function withIdle(r: CodeResult, idleS: number, job: Pick<CodeJob, "size" | "rates" | "options">): CodeResult {
-  const idle = Math.max(0, Math.min(CONTAINER_IDLE_S, Math.floor(idleS)));
-  const total = Math.min(r.seconds + idle, job.options.timeout_s + CONTAINER_IDLE_S);
-  return { ...r, idle_seconds: idle, cost_usd: job.rates ? codeCost(total, job.size, job.rates) : 0 };
 }
 
 /** Rows past their deadline (a worker that died, a notify lost) end: a sent

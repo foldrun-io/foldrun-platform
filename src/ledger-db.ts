@@ -22,7 +22,8 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { and, asc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
-import { stampBucket, type LedgerEntry } from "./ledger.ts";
+import { stampBucket } from "./ledger-line.ts";
+import type { LedgerEntry } from "./ledger.ts";
 
 type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots" | "runTotalUsd" | "executions" | "receipt">;
 

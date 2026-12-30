@@ -20,8 +20,10 @@ import { listRunSummaries } from "../../foldrun-core/src/store.ts";
 import type { RunContext, RunInput } from "../../foldrun-core/src/conversation.ts";
 import type { RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { runOfA2aTask } from "./a2a-tasks.ts";
-import { databaseEnabled, withNamedLock } from "./db.ts";
 import { enqueueFlowRun, startFlowFromStep } from "./queue.ts";
+import { withAdmissionLock } from "./admission-lock.ts";
+
+export { withAdmissionLock } from "./admission-lock.ts";
 
 /** A start refused before any run existed: the status the API answers, and
  *  for an overlap the live run's id. Nothing was created or held. */
@@ -101,28 +103,6 @@ export function liveRunOf(tenant: string, workspace: string, flowName: string): 
   return listRunSummaries(tenant, workspace).find((r) => (r.flowIdentity ?? r.flow) === id && LIVE.has(r.status))?.id ?? null;
 }
 
-// This process's queue per flow: the advisory lock serialises pods, but two
-// requests in one pod would otherwise each open a connection to wait on it.
-const local = new Map<string, Promise<unknown>>();
-
-/** Run `fn` alone for `key`: a Postgres advisory lock across every pod when
- *  the install has a database, a queue in this process always. What A2A
- *  holds its claim and its open-task count under (server/a2a-service.ts). */
-export function withAdmissionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  return serialised(key, fn);
-}
-
-async function serialised<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = local.get(key) ?? Promise.resolve();
-  const turn = prev.catch(() => undefined).then(() => (databaseEnabled() ? withNamedLock(key, fn, 15_000) : fn()));
-  local.set(key, turn);
-  try {
-    return await turn;
-  } finally {
-    if (local.get(key) === turn) local.delete(key);
-  }
-}
-
 /**
  * Admit one start of a flow and line its run up, or refuse it — never both.
  * Throws AdmissionRefused for an overlap (409), a flow with no steps (400) or
@@ -188,5 +168,5 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
   // together; every other start goes straight through, as it did.
   if (flow.overlap !== "skip" && !start.a2a) return go();
   // JSON for the lock's name: a NUL cannot be held by Postgres text.
-  return serialised(JSON.stringify(["flow-admission", tenant, workspace, flow.name]), go);
+  return withAdmissionLock(JSON.stringify(["flow-admission", tenant, workspace, flow.name]), go);
 }
