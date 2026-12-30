@@ -4531,7 +4531,7 @@ test("FOL-784: a second model of another provider is paid from top-ups once plan
   const saved = { enabled: b.enabled, planClaudeOnly: b.planClaudeOnly, has: Object.prototype.hasOwnProperty.call(b, "planClaudeOnly") };
   await withDoor({}, {}, async ({ up }) => {
     const ask = () => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
-    const deps = { price: (p: string, m: string) => (p === "deepseek" && m === "deepseek-v4" ? PRICE : null), balance: async () => 10, toppedUp: async () => 0, key: () => "real-anthropic-key-0000", host: () => up.host, plainHttp: () => true };
+    const deps = { price: (p: string, m: string) => (p === "deepseek" && m === "deepseek-v4" ? PRICE : null), balance: async () => 10, toppedUp: async () => 0, walletOnlyRoom: async () => ({ status: 402, message: "none left", code: "wallet_only_unfunded" }), key: () => "real-anthropic-key-0000", host: () => up.host, plainHttp: () => true };
     try {
       for (const on of [true, false]) {
         // walletOnlyProviders reads the switch on an install that bills (wallet-only.ts).
