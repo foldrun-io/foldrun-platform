@@ -262,6 +262,8 @@ export async function usageBreakdowns(
   for (const c of calls) {
     // A scoped caller sees the calls of their own runs, never host jobs.
     if (!accountWide && !(c.runId && runIds.has(c.runId))) continue;
+    // A call still running holds an estimate, most of which comes back: counted when it ends, so spend never falls (FOL-587).
+    if (c.status === "open") continue;
     const charged = (normalCharge(c) + (extraById.get(c.id) ?? 0) - (backById.get(c.id) ?? 0)) / creditUsd;
     if (c.provider === "foldrun" && c.model === "tool:code_run") {
       codeCredits += charged;
@@ -277,7 +279,7 @@ export async function usageBreakdowns(
     r.cacheWriteTokens += c.tokens.cacheWrite;
     r.outputTokens += c.tokens.output;
     r.providerCostUsd = micro((r.providerCostUsd ?? 0) + c.costUsd);
-    if (c.status === "estimated" || c.status === "open") r.estimatedCalls = (r.estimatedCalls ?? 0) + 1;
+    if (c.status === "estimated") r.estimatedCalls = (r.estimatedCalls ?? 0) + 1;
     // A row keeps the margin it was held at (a tool's is 1); older rows, today's.
     r.billedCredits += charged;
   }

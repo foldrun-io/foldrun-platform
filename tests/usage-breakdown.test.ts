@@ -51,6 +51,8 @@ test("tokens by provider and model: the account's own key is listed at 0 billed;
   writeRun("acme", "lab", run("run-lab", { supply: "own", credential: "provider: openai (your key)", model: "gpt-test", tokens: { input: 10, output: 5 } }) as never);
   const open = await reserveCall({ tenant: "acme", kind: "run", runId: "run-fold", step: 0, provider: "anthropic", model: "claude-fold", estimateUsd: 0.2, priceVersion: 1 }, 0);
   assert.ok(open.ok);
+  // Still running: its hold is an estimate, never shown as spend, or the figure would fall when it ends (FOL-587).
+  assert.equal((await accountUsage("acme")).tokens.byModel.some((r) => r.model === "claude-fold"), false);
   await closeCall(open.id, { tokens: { input: 2000, output: 100, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.04 });
 
   const u = await accountUsage("acme");
