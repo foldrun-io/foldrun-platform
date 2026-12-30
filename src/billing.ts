@@ -774,9 +774,9 @@ export interface Billing {
   walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg" | "claude", opts?: { finish?: boolean }): Promise<{ status: number; code: string; message: string } | null>;
   /** Whether a run may start another step (FOL-445): refused once the
    *  organization's credits are spent, `owedUsd` being what this run has used
-   *  and not been charged. Null: it may. The step already running finishes
+   *  and not been charged, `startedAt` when it began. Null: it may. The step already running finishes
    *  (`walletOnlyRoom`'s `finish`). Absent: no such rule. */
-  stepRefusal?(tenant: string, owedUsd: number): Promise<string | null>;
+  stepRefusal?(tenant: string, owedUsd: number, startedAt?: string): Promise<string | null>;
   /** Whether the account may store `addBytes` more now (FOL-784): once plan
    *  credit pays Claude only, storage past the plan is the top-ups', and a
    *  new upload waits while they cannot pay another day of what is stored

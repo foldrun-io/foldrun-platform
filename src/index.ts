@@ -227,7 +227,7 @@ export function installPlatform(): void {
       const b = billing();
       if (!b.enabled() || !b.stepRefusal) return null;
       try {
-        return await b.stepRefusal(tenant, usedSoFarUsd(run, await b.waive(tenant, run.pricing ?? null)));
+        return await b.stepRefusal(tenant, usedSoFarUsd(run, await b.waive(tenant, run.pricing ?? null)), run.startedAt);
       } catch (err) {
         // Money that cannot be read just now ends nobody's run.
         opsError("run.step_credit_check_failed", err, { tenant, runId: run.id });
