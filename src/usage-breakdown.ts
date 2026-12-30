@@ -218,7 +218,7 @@ export async function usageBreakdowns(
   const keys = new Set(calls.flatMap(c => c.settledKey && callExtras.has(c.settledKey) ? [c.settledKey] : []));
   const groups = new Map<string, ModelUsageRow[]>();
   const returnedCalls = new Map<string, ModelUsageRow[]>();
-  for (const c of await callsByKeys(tenant, [...new Set([...keys, ...tries.keys()])])) {
+  for (const c of await callsByKeys(tenant, [...new Set([...keys, ...calls.flatMap((c) => (c.settledKey && tries.has(c.settledKey) ? [c.settledKey] : []))])])) {
     const back = c.settledKey ? tries.get(c.settledKey) : undefined;
     if (back) {
       const of = returnedCalls.get(c.settledKey!) ?? [];
