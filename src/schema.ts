@@ -478,6 +478,13 @@ export const users = pgTable(
      *  password reset, as passkeys are. */
     phone: text("phone"),
     phoneVerifiedAt: timestamp("phone_verified_at", { withTimezone: true }),
+    /** Their national ID number, asked at a sign-up on CloudAgent only (owner,
+     *  31 Dec 2026): sealed under the install key and bound to this row
+     *  (dashboard server/national-id.ts), with its last four digits to show.
+     *  Its check digit was right; nobody proved it is theirs. Never logged,
+     *  never returned whole. NULL for everyone else. */
+    nationalIdSealed: text("national_id_sealed"),
+    nationalIdLast4: text("national_id_last4"),
     /** Where the account was created from, and where it last signed in from
      *  (owner, 26 Dec 2026): the full client IP (Cloudflare's CF-Connecting-IP,
      *  trusted only behind our edge) and the two-letter country (CF-IPCountry).
