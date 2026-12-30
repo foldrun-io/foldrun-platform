@@ -29,7 +29,8 @@ test("runCallRows: a run's finished calls with their step meter, margin and sett
   await usage.closeCall(other.id, { tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.1 });
   assert.equal(await usage.markSettled([a.id], "model:k1"), 1);
   const rows = (await usage.runCallRows("acme", ["r1"])).sort((x, y) => x.costUsd - y.costUsd);
-  assert.deepEqual(rows, [
+  assert.ok(rows.every((r) => Math.abs(Date.now() - Date.parse(r.createdAt!)) < 600_000), "each says when its call began");
+  assert.deepEqual(rows.map(({ createdAt: _at, ...r }) => r), [
     { runId: "r1", meter: "m-a", settledKey: "model:k1", covered: false, costUsd: 0.5, margin: 1.2 },
     { runId: "r1", meter: "m-b", settledKey: null, covered: true, costUsd: 2, margin: 1 },
   ]);

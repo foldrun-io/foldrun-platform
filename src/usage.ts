@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listWorkspaces, listRuns, readRun, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
-import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro, renewalPaid, renewalPremiums, usagePremium, usageLegs, usageAgents } from "./ledger.ts";
+import { readLedger, micro, isRunStepLine, isRunModelLine, spentUsd, splitMicro, renewalPaid, renewalPremiums, usagePremium, usageLegs, usageAgents, triesReturned } from "./ledger.ts";
 import { callShares } from "./gateway-shares.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
@@ -237,6 +237,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const book = await readLedger(tenant);
   const returned = renewalPaid(book);
   const premiums = renewalPremiums(book, returned);
+  const tries = triesReturned(book);
   for (const e of book) {
     if (e.kind === "run" && e.runId && e.agents) charged.set(e.runId, e.agents);
     if (!isRunModelLine(e)) {
@@ -261,9 +262,10 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
     }
     // At the price they were charged; one the operator waived, at what it lists at,
     // as the compute beside it is (the page says it is measured, not billed).
-    const usd = e.waived?.length ? (billing().modelChargeOf?.(e.cost ?? 0) ?? e.cost ?? 0) : spentUsd(e) + (premiums.get(e) ?? 0);
+    const back = (e.key && tries.get(e.key)) || { usd: 0, premium: 0 };
+    const usd = e.waived?.length ? (billing().modelChargeOf?.(e.cost ?? 0) ?? e.cost ?? 0) : micro(spentUsd(e) + (premiums.get(e) ?? 0) - back.usd);
     const code = (e.split?.computeUsd ?? 0) + (e.split?.covered?.computeUsd ?? 0) > 0 || e.waived?.includes("compute") ? usd : 0; // a line is all code_run or none of it
-    if (!code && !e.waived?.length) modelPremiums.set(e.runId!, (modelPremiums.get(e.runId!) ?? 0) + usagePremium(e, premiums.get(e) ?? 0));
+    if (!code && !e.waived?.length) modelPremiums.set(e.runId!, (modelPremiums.get(e.runId!) ?? 0) + usagePremium(e, premiums.get(e) ?? 0) - back.premium);
     const was = calls.get(e.runId!) ?? NO_CALLS;
     calls.set(e.runId!, { models: was.models + usd - code, code: was.code + code });
   }
@@ -524,6 +526,7 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
   const book = await readLedger(tenant);
   const returned = renewalPaid(book);
   const premiums = renewalPremiums(book, returned);
+  const tries = triesReturned(book);
   const runLines = new Map(book.filter((e) => e.kind === "run" && e.runId).map((e) => [e.runId!, e]));
   const records = new Map<string, RunRecord | null>(); // each read once: a run may have many such lines
   const recordOf = (ws: string, id: string) => {
@@ -543,7 +546,8 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     // booked on lines of their own (`run:<id>:exec:…`): their money is the
     // run's too, and its final line counts the run once, a zero included.
     const premium = premiums.get(e) ?? 0;
-    const usd = spentUsd(e) + premium;
+    const back = (e.key && tries.get(e.key)) || { usd: 0, premium: 0 };
+    const usd = micro(spentUsd(e) + premium - back.usd);
     const stepLine = isRunStepLine(e) && usd > 0;
     const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
     // A run charged nothing itself still counts as one when its calls were.
@@ -558,8 +562,10 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     totalUsd += usd;
     if (e.split) {
       const legs = usageLegs(e.split, returned.get(e) ?? 0, premium);
-      modelUsd += legs.modelUsd;
-      platformUsd += legs.computeUsd + legs.networkUsd;
+      // A line of calls is all models or all code.
+      const code = legs.computeUsd > 0;
+      modelUsd += legs.modelUsd - (code ? 0 : back.usd);
+      platformUsd += legs.computeUsd + legs.networkUsd - (code ? back.usd : 0);
     } else {
       unsplitUsd += usd;
     }
@@ -570,7 +576,7 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     if (of.flow) add(byFlow, `${ws}/${of.flow}`, period, usd, runs);
     else unattributedUsd += usd;
     // Even a single agent on the compute line need not be the one using a premium model.
-    const modelPremium = calls && !e.split?.computeUsd && !e.split?.covered?.computeUsd ? usagePremium(e, premium) : 0;
+    const modelPremium = calls && !e.split?.computeUsd && !e.split?.covered?.computeUsd ? micro(usagePremium(e, premium) - back.premium) : 0;
     const ask = calls && of.workspace && (modelPremium > 0 || Object.keys(of.agents ?? {}).length !== 1);
     const agents = calls ? callShares(usd, ask ? recordOf(of.workspace!, e.runId!) : null, of.agents, modelPremium) : usageAgents(e, premium);
     for (const [agent, share] of Object.entries(agents)) {

@@ -1072,6 +1072,7 @@ test("a runner OOM during copy-out overrides success and keeps the done line's a
   });
   assert.equal(out.status, "failed");
   assert.equal(out.reason, "OOMKilled");
+  assert.equal(out.ours, undefined);
   assert.equal(out.result, null);
   assert.equal(out.conclusion, null);
   assert.equal(out.data, undefined);
@@ -1116,6 +1117,7 @@ test("FOL-717: a line rotated away for good fails a command step, naming the los
   const { out, errors, events, checkpoints } = await exitWatchRun({ log: "", doneFile: null, follow, reads: [rotated], command: true });
   assert.equal(out.status, "failed");
   assert.match(String(out.reason), /lost lines 3$/);
+  assert.equal(out.ours, undefined, "a command can flood its own log: charged");
   assert.ok(errors.some((e) => /1 of the step's log line \(3\) were no longer in its log .* the step is failed/.test(e)), errors.join(" | "));
   assert.equal(events.filter((e) => e.text === "tail of the output").length, 1, "what did arrive is kept, once");
   assert.deepEqual(checkpoints.map((c) => c.consumed), [1, 2], "never moved past the gap");
@@ -1922,13 +1924,16 @@ test("a pod no node has room for waits, saying why, and only a stop ends the wai
   const { outcome, events } = await unplacedRun("unschedulable", true);
   assert.ok(events.some((e) => /room: no node has room for this sandbox yet — 0\/1 nodes are available: 1 Insufficient ephemeral-storage\.; waiting, not charged/.test(e.text)), JSON.stringify(events.slice(-4)));
   assert.equal(outcome.status, "failed");
+  assert.equal(outcome.ours, undefined);
   assert.match(outcome.reason ?? "", /stopped while it waited for a node with room/);
   assert.ok(!events.some((e) => /pod never became ready/.test(e.text)), "never the 180-second failure");
 });
 
 test("a pod held back by anything else still fails the step", async () => {
-  // As before: the executor throws, and the runner records the step failed.
-  await assert.rejects(unplacedRun("crash", false), /pod never became ready/);
+  const { outcome } = await unplacedRun("crash", false);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.ours, "pod_start");
+  assert.match(outcome.reason!, /pod never became ready/);
 });
 
 test("a run pod carries its workspace's label when the name is one Kubernetes accepts", async () => {
@@ -1991,7 +1996,9 @@ test("a pod placed late in the wait gets its full start-up window", async () => 
 });
 
 test("unschedulable for anything but room — a claim that does not exist — still fails", async () => {
-  await assert.rejects(unplacedRun("no-claim", false), /pod never became ready/);
+  const { outcome } = await unplacedRun("no-claim", false);
+  assert.equal(outcome.status, "failed");
+  assert.match(outcome.reason!, /pod never became ready/);
 });
 
 // 27 Oct 2026: on a cold Karpenter pool no node matches the pod at all, so
@@ -2635,6 +2642,7 @@ exit 1
       ...webStep(stub.ws, stub.tmp), resume: { ref: "held", consumed: 1 }, emit: () => {},
     });
     assert.match(result.reason!, /sandbox gone/);
+    assert.equal(result.ours, "pod_gone");
     assert.equal(stub.calls().match(/^get pod held /gm)?.length, 1, stub.calls());
   } finally { stub.done(); }
 });
@@ -2690,4 +2698,14 @@ test("a live browser may be offered to a person under the default capture: full 
     assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { [k]: "1" } }), false, k);
   }
   assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { FOLDRUN_BROWSER_LIVE_VIEW: "0" } }), false, "live view off");
+});
+
+test("node disruption requires cluster evidence and excludes resource eviction", async () => {
+  const { disrupted } = await import("../src/run-k8s.ts");
+  const conditions = [{ type: "DisruptionTarget", status: "True", reason: "PreemptionByScheduler" }];
+  assert.ok(disrupted({ conditions }));
+  assert.ok(disrupted({ reason: "Shutdown" }));
+  for (const reason of ["OOMKilled", "Evicted", "DeadlineExceeded"]) assert.equal(disrupted({ reason, conditions }), false);
+  assert.equal(disrupted({ reason: "Error" }), false);
+  assert.equal(disrupted({ conditions: [{ ...conditions[0], status: "False" }] }), false);
 });

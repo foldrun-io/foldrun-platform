@@ -351,12 +351,23 @@ export function detachFromRunPods(): void {
 }
 const streams = new Set<ReturnType<typeof spawn>>();
 
+export function disrupted(st: { reason?: string; conditions?: { type?: string; status?: string; reason?: string }[] }): boolean {
+  if (["Evicted", "DeadlineExceeded", "OOMKilled"].includes(st.reason ?? "")) return false;
+  return ["Preempted", "Shutdown", "NodeShutdown", "NodeLost", "NodeReclaimed"].includes(st.reason ?? "") ||
+    !!st.conditions?.some(c => c.type === "DisruptionTarget" && c.status === "True" &&
+      ["PreemptionByScheduler", "DeletionByTaintManager", "TerminationByKubelet", "EvictionByEvictionAPI"].includes(c.reason ?? ""));
+}
+
 /** Why a pod that is no longer running ended, in the cluster's words —
  *  OOMKilled, Evicted, the deadline — or null when it is still running or
  *  cannot be asked. What the retry policy reads. */
-async function podEndReason(ns: string, name: string, onOom: (reason: string, limit?: string) => void): Promise<string | null> {
+async function podEndReason(ns: string, name: string, onOom: (reason: string, limit?: string) => void, observed: (code: string) => void): Promise<string | null> {
   const got = await kc(["get", "pod", name, "-n", ns, "-o", "json"], undefined, 10_000, { stdoutOnly: true });
-  if (got.status !== 0) return /NotFound/i.test(got.out) ? "pod gone" : null;
+  if (got.status !== 0) {
+    if (!/NotFound/i.test(got.out)) return null;
+    observed("pod_gone");
+    return "pod gone";
+  }
   try {
     const pod = JSON.parse(got.out) as {
       spec?: { containers?: { name: string; resources?: { limits?: { memory?: string } } }[] };
@@ -370,7 +381,9 @@ async function podEndReason(ns: string, name: string, onOom: (reason: string, li
       onOom(reason, pod.spec?.containers?.find(c => c.name === "runner")?.resources?.limits?.memory);
       return reason;
     }
+    if (st.phase === "Pending") observed("pod_start");
     if (st.phase === "Running" || st.phase === "Pending") return null;
+    if (disrupted(st)) observed("node_disrupted");
     if (st.reason) return `${st.reason}${st.message ? `: ${st.message.slice(0, 160)}` : ""}`; // Evicted, DeadlineExceeded
     const c = runner ?? st.containerStatuses?.find(c => !c.name);
     const term = c?.state?.terminated ?? c?.lastState?.terminated;
@@ -2016,18 +2029,20 @@ async function runStepInK8sOnce(
     args.emit("error", `sandbox ended: ${oom} — the sandbox ran out of memory`,
       browser ? { browser: { kind: "browser.oom", ...(gib > 0 ? { limitBytes: Math.round(gib * 2 ** 30) } : {}) } } : undefined);
   };
-  const endReason = () => podEndReason(ns, name, (reason, limit) => {
+  let observed: string | undefined;
+  const ours = (code?: string) => code && !abandoned() && !args.stopRequested?.() && !oom ? { ours: code } : {};
+  const endReason = (starting = false) => podEndReason(ns, name, (reason, limit) => {
     if (oom) return;
     oom = reason;
     oomLimit = limit;
-  });
+  }, code => { if (code !== "pod_start" || starting) observed = code; });
 
   try {
     if (resuming) {
       const reason = await endReason();
       if (reason === "pod gone" || reason === null && (await kc(["get", "pod", name, "-n", ns])).status !== 0) {
         args.emit("error", `sandbox ${name} is gone — the step cannot be resumed`);
-        return { status: "failed", result: null, costUsd: null, reason: "sandbox gone before the driver could re-attach" };
+        return { status: "failed", result: null, costUsd: null, ...ours(observed), reason: "sandbox gone before the driver could re-attach" };
       }
       // The pod waits for /opt/runner/job/go (SHIM), which only the driver that made it touches, after the stage-in and
       // the wait for its browser and search pods. A driver replaced before that (a deploy rolled the worker, FOL-743)
@@ -2369,7 +2384,11 @@ async function runStepInK8sOnce(
       // The pod is counted from here on: the next step's check sees it (a failed create drops its reservation).
       room.release(applied?.status === 0);
     }
-    if (applied.status !== 0) throw new Error(`pod create failed:\n${applied.out.slice(0, 800)}`);
+    if (applied.status !== 0) {
+      const reason = `pod create failed:\n${applied.out.slice(0, 800)}`;
+      if (applied.status !== null && !TRANSIENT.test(applied.out)) throw new Error(reason);
+      return { status: "failed", result: null, costUsd: null, reason, ...ours("pod_create") };
+    }
     created = true;
     markNow("applied");
     // And once more now the pod exists: the finally below deletes it.
@@ -2427,7 +2446,10 @@ async function runStepInK8sOnce(
     }
     stopTicker();
     placement?.stop(ready.status === 0);
-    if (ready.status !== 0) throw new Error(`pod never became ready:\n${ready.out.slice(0, 800)}`);
+    if (ready.status !== 0) {
+      const end = await endReason(true);
+      return { status: "failed", result: null, costUsd: null, reason: end ?? `pod never became ready:\n${ready.out.slice(0, 800)}`, ...ours(observed) };
+    }
     if (unplaced) {
       // Credited like a wait for our services: from apply to the moment
       // the scheduler placed it.
@@ -2748,6 +2770,7 @@ async function runStepInK8sOnce(
           const done = all.map((k) => held.get(k)!).find((r) => r.e === "done");
           args.emit("error", `${why}; the command's record is incomplete, so the step is failed`);
           const base: ContainerStepOutcome = done && done.e === "done" ? (stripSeq(done) as ContainerStepOutcome) : { status: "failed", result: null, costUsd: null };
+          // Charged: a command that floods its own log can cause this.
           finish({ ...base, status: "failed", reason: `the step's log lost lines ${ranges}` });
           return;
         }
@@ -2908,7 +2931,7 @@ async function runStepInK8sOnce(
         // A re-read in flight meanwhile may have found a numbered done line past a gap (Codex r2).
         while (filling) await filling;
         if (settled) return;
-        finish({ status: "failed", result: null, costUsd: null, reason });
+        finish({ status: "failed", result: null, costUsd: null, reason, ...ours(observed) });
       };
 
       attach(resuming ? resuming.consumed : 0);
@@ -3197,7 +3220,8 @@ async function runStepInK8sOnce(
     args.emit("info", timingLine(timing));
     // A snapshot step whose patch was lost did not do its job, whatever the agent said.
     if (outputsLost) args.emit("error", outputsLost);
-    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
+    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost, ...ours(observed) } : outcome;
+    if (settledOutcome.ours && (oom || abandoned() || args.stopRequested?.())) delete settledOutcome.ours;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     reportRunnerOom(); // also on an early return after Kubernetes confirmed the OOM
