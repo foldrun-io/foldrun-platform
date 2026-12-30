@@ -6,8 +6,8 @@
 //   CloudAgent → Melipayamak, the family's provider in Iran (owner, 25 Dec
 //     2026; it was Kavenegar), with an approved template on its shared service
 //     line, which also reaches numbers that refuse advertising: the template
-//     holds the words, {0} is the code and {1} the site. FOLDRUN_CLOUDAGENT_MELIPAYAMAK_KEY
-//     (env) is "username:API key"; the template's number is
+//     holds the words and the site's address, {0} is the code. FOLDRUN_CLOUDAGENT_MELIPAYAMAK_KEY
+//     (env) is "username:API key", the username without its leading 0; the template's number is
 //     sms.melipayamak_template_cloudagent (console).
 //   foldrun → Twilio Programmable Messaging: our own text, from a Messaging
 //     Service (MG…) or a number. FOLDRUN_TWILIO_ACCOUNT_SID and
@@ -37,16 +37,19 @@ import { sql, desc, asc } from "drizzle-orm";
 import { users, memberships, platformMarks } from "./schema.ts";
 import crypto from "node:crypto";
 
+// The approved words without their last line, the site's address: a site is
+// never a value (Melipayamak refuses it, 29 Dec 2026), and one value too many
+// is refused as well.
 export const TEXTS = {
-  code: {"text": "کد {0} برای ورود شما به {1} است.", "vars": ["code", "site"]},
-  changed: {"text": "{0} شما در {1} تغییر کرد. اگر کار شما نبوده، به پشتیبانی پیام دهید.", "vars": ["what", "site"]},
-  answered: {"text": "به درخواست شماره {0} شما در {1} پاسخ داده شد.", "vars": ["number", "site"]},
-  paid: {"text": "پرداخت {0} تومان در {1} با شماره پیگیری {2} انجام شد.", "vars": ["amount", "site", "reference"]},
-  ends: {"text": "مهلت «{0}» در {1} تاریخ {2} تمام می‌شود.", "vars": ["what", "site", "date"]},
-  low: {"text": "موجودی شما در {0} به {1} رسیده و رو به پایان است.", "vars": ["site", "left"]},
-  stopped: {"text": "«{0}» در {1} متوقف شد. برای ادامه وارد حساب خود شوید.", "vars": ["what", "site"]},
-  renewed: {"text": "«{0}» در {1} تمدید شد و تا {2} فعال است.", "vars": ["what", "site", "until"]},
-  renew_failed: {"text": "تمدید «{0}» در {1} انجام نشد. تا {2} اعتبار خود را افزایش دهید.", "vars": ["what", "site", "until"]},
+  code: {"text": "کد ورود شما {0} است.", "vars": ["code"]},
+  changed: {"text": "{0} شما تغییر کرد. اگر کار شما نبوده، به پشتیبانی پیام دهید.", "vars": ["what"]},
+  answered: {"text": "به درخواست شماره {0} شما پاسخ داده شد.", "vars": ["number"]},
+  paid: {"text": "پرداخت {0} تومان با شماره پیگیری {1} انجام شد.", "vars": ["amount", "reference"]},
+  ends: {"text": "مهلت «{0}» در تاریخ {1} تمام می‌شود.", "vars": ["what", "date"]},
+  low: {"text": "موجودی شما به {0} رسیده و رو به پایان است.", "vars": ["left"]},
+  stopped: {"text": "«{0}» متوقف شد. برای ادامه وارد حساب خود شوید.", "vars": ["what"]},
+  renewed: {"text": "«{0}» تمدید شد و تا {1} فعال است.", "vars": ["what", "until"]},
+  renew_failed: {"text": "تمدید «{0}» انجام نشد. تا {1} اعتبار خود را افزایش دهید.", "vars": ["what", "until"]},
 } as const;
 
 type Notice = Exclude<keyof typeof TEXTS, "code">;
@@ -72,7 +75,7 @@ async function deliverNotice(brand: Brand, phone: string, id: Notice, values: Va
   if (brand !== "cloudagent" || !mobile.test(phone)) return false;
   const provider = noticeProvider(id);
   if (!provider) return false;
-  const args = TEXTS[id].vars.map(v => v === "site" ? BRAND_NAMES[brand] : values[v]);
+  const args = TEXTS[id].vars.map(v => values[v]);
   if (args.some(v => v == null)) return false;
   return deliver(provider, phone, args.map(v => clean(faNum(v!))).join(";"));
 }
@@ -113,7 +116,7 @@ const melipayamakReceptor = (e164: string) => (e164.startsWith("+98") ? `0${e164
 export async function sendSmsCode(brand: Brand, phone: string, code: string, lifetime: string): Promise<boolean> {
   const p = smsProvider(brand);
   if (!p || (p.kind === "melipayamak" && !mobile.test(phone)) || !/^\+\d{8,15}$/.test(phone) || !/^\d{6}$/.test(code)) return false;
-  const body = p.kind === "melipayamak" ? `${code};${BRAND_NAMES[brand]}` : `Your ${BRAND_NAMES[brand]} code is ${code}. It works for ${lifetime}. Do not share it.`;
+  const body = p.kind === "melipayamak" ? code : `Your ${BRAND_NAMES[brand]} code is ${code}. It works for ${lifetime}. Do not share it.`;
   return (await deliver(p, phone, body)) === true;
 }
 
