@@ -43,7 +43,7 @@ import { claudeRouteOrder, paidClaudeRoutes, walletBedrockEnabled, setting, supp
 import { supplyKey } from "./model-keys.ts";
 import { batchMeterAttempt, callsOfRun, closeUntilLanded, reserveCall, touchCall, warmPromptTokens, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { cloudPayerMark, cloudTopUpRefusal, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { WALLET_ONLY_UNFUNDED, cloudPayerMark, cloudTopUpRefusal, isClaude, spendableUsd, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 import type { ServedRoute } from "../../foldrun-core/src/platform.ts";
 
@@ -1444,7 +1444,9 @@ export async function toolCreditRefusal(who: CallWho, tool: string): Promise<Ref
     const usd = await deps.spendable(tenant);
     if (usd !== null && usd > 0) return null;
     // The least a priced call may cost: whether a running step may go on at all.
-    return finishesStep({ ...who, topUpsOnly: true }) && !(await deps.walletOnlyRoom(tenant, 0.000001, "tool", { finish: true })) ? null : toolTopUpRefusal(tool);
+    if (!finishesStep({ ...who, topUpsOnly: true })) return toolTopUpRefusal(tool);
+    const over = await deps.walletOnlyRoom(tenant, 0.000001, "tool", { finish: true });
+    return over?.code === WALLET_ONLY_UNFUNDED ? toolTopUpRefusal(tool) : over;
   } catch {
     return { status: 503, message: `foldrun's tools: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
   }
@@ -1927,7 +1929,7 @@ async function admit(
   // A subscriber's extra usage: the wallet's rule, then the account's own
   // monthly limit with this call's charge in — read under the plan lock, so
   // calls at once at the last dollar cannot all fit (23 Nov 2026).
-  const onExtra = async (reason: string, limit?: string): Promise<Outcome> => {
+  const onExtra = async (reason: string, limit?: string, finishing = finish): Promise<Outcome> => {
     // No wallet route to this model: a plan's limit is why the call stops,
     // so that is said, never "no Bedrock target" (23 Dec 2026).
     if (missingWalletSupply) return { refuse: limit ? { status: 402, message: `${limit} Credits can't pay for this model yet.`, code: "plan_window_full" } : unavailable };
@@ -1942,8 +1944,8 @@ async function admit(
       try {
         if (reason === PAYG_TOPUP_REASON || paidFromCredits) {
           // This payer has its own allocation of outstanding holds (FOL-784).
-          if (paidFromCredits && !finish && !((await deps.toppedUp(who.tenant) ?? 0) > 0)) return { refuse: { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" } };
-          over = await deps.walletOnlyRoom(who.tenant, charge, "payg", { finish });
+          if (paidFromCredits && !finishing && !((await deps.toppedUp(who.tenant) ?? 0) > 0)) return { refuse: { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" } };
+          over = await deps.walletOnlyRoom(who.tenant, charge, "payg", { finish: finishing });
         } else {
           const finishingRun = walletOnly && !who.noWalletGrace && !!inRun && (await deps.runSpend(who.tenant, inRun, true)) > 0;
           // Read once under the plan lock. Every call on this account waits
@@ -1978,7 +1980,8 @@ async function admit(
         if (onCredits && who.loginsBusy) {
           paidFromCredits = true;
           paidNotice = busyNotice();
-          return onExtra(PAYG_TOPUP_REASON);
+          // Its credits are there, the logins are not: a wait, nothing to finish below zero.
+          return onExtra(PAYG_TOPUP_REASON, undefined, false);
         }
         const coverAt = (estimateUsd: number) => deps.planCover(who.tenant, provider, { model: subscription.read.model, estimateUsd, ...(pooledClaude ? { pooled: true } : {}) });
         let planHold = subscription.estimate;
@@ -2044,7 +2047,7 @@ async function admit(
               // A read that failed: a wait, nothing sent or held (Codex review).
               return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
             }
-            if (over && finish && !(toppedUp !== null && toppedUp > 0)) return { refuse: emptyRefusal() };
+            if (over?.code === WALLET_ONLY_UNFUNDED && finish && !(toppedUp !== null && toppedUp > 0)) return { refuse: emptyRefusal() };
             if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's ") ? over.message : `foldrun's models: ${over.message}` } };
             return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
           })
