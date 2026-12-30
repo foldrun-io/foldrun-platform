@@ -283,7 +283,7 @@ test("a project's, a flow's and an agent's models figure holds what the gateway 
 
 test("a call given back with its failed try is not shown as billed (FOL-662)", async () => {
   const usage = await import("../src/model-usage.ts");
-  const { appendLedger } = await import("../src/ledger.ts");
+  const { appendLedgerFile } = await import("../src/ledger.ts");
   const { usageBreakdowns } = await import("../src/usage-breakdown.ts");
   const read = async () => {
     const b = await usageBreakdowns("acme", {});
@@ -295,9 +295,9 @@ test("a call given back with its failed try is not shown as billed (FOL-662)", a
   await usage.closeCall(hold.id, { tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 1 });
   await usage.markSettled([hold.id], "model:k662");
   const t = new Date().toISOString(), base = { kind: "adjustment", reason: "usage", t, runId: "gone-662" };
-  await appendLedger("acme", { ...base, key: "model:k662", usd: -1.2, cost: 1, split: { modelUsd: 1.2, computeUsd: 0, networkUsd: 0 } } as never);
+  appendLedgerFile("acme", [{ ...base, key: "model:k662", usd: -1.2, cost: 1, split: { modelUsd: 1.2, computeUsd: 0, networkUsd: 0 } } as never]);
   assert.ok((await read())[1] > before[1]);
-  await appendLedger("acme", { ...base, key: "try:k662:0", usd: 1.2, cost: 0, split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, returned: { key: "model:k662", wallet: 1.2, plan: 0, premium: 0, awaiting: 0 } } } as never);
+  appendLedgerFile("acme", [{ ...base, key: "try:k662:0", usd: 1.2, cost: 0, split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, returned: { key: "model:k662", wallet: 1.2, plan: 0, premium: 0, awaiting: 0 } } } as never]);
   const after = await read();
   assert.ok(Math.abs(after[0] - before[0]) < 1e-6 && Math.abs(after[1] - before[1]) < 1e-6, JSON.stringify([before, after]));
 });
