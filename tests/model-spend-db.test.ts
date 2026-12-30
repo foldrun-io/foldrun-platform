@@ -40,6 +40,15 @@ async function setup() {
   return { usage, tenant, counter, sumDay, ormRequired, sql };
 }
 
+test("a customer's spend counts a call when it ends, so it never falls (FOL-587)", opts, async () => {
+  const { usage, tenant } = await setup();
+  const held = await usage.reserveCall({ tenant, kind: "coding", customer: "c1", provider: "anthropic", model: "claude-x", estimateUsd: 0.1, priceVersion: 1, margin: 1 }, 0);
+  assert.ok(held.ok);
+  assert.deepEqual(await usage.spendByCustomer(tenant, 1), []);
+  await usage.closeCall(held.id, { tokens: TOK, costUsd: 0.04 });
+  assert.deepEqual(await usage.spendByCustomer(tenant, 1), [{ customer: "c1", chargedUsd: 0.04, todayUsd: 0.04, calls: 1 }]);
+});
+
 test("concurrent calls cannot pass the account's daily cap together, and the counter equals the day's sum", opts, async () => {
   const { usage, tenant, counter, sumDay } = await setup();
   const day = usage.dayOf(new Date());

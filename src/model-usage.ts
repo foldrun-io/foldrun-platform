@@ -656,8 +656,8 @@ function counterSum(tenant: string, scope: string, day: string, job: string | nu
       : sql`SELECT coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) FROM model_usage WHERE tenant = ${tenant} AND job = ${job}`;
 }
 
-/** FOL-168: what each end customer's calls were CHARGED (open estimates
- *  included) over the last `days` UTC days, today's apart — newest-spending
+/** FOL-168: what each end customer's calls were CHARGED (a call still
+ *  running is not counted until it ends, FOL-587) over the last `days` UTC days, today's apart — newest-spending
  *  first. Each row at the margin it was held at, else `margin`. */
 export async function spendByCustomer(tenant: string, days: number, margin = 1, now = new Date()): Promise<{ customer: string; chargedUsd: number; todayUsd: number; calls: number }[]> {
   const today = dayOf(now);
@@ -665,14 +665,14 @@ export async function spendByCustomer(tenant: string, days: number, margin = 1, 
   if (databaseEnabled()) {
     const rows = (
       await ormRequired().execute(
-        sql`SELECT customer, coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0)::text AS charged, coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)) FILTER (WHERE day = ${today}), 0)::text AS today, count(*)::int AS calls FROM model_usage WHERE tenant = ${tenant} AND customer IS NOT NULL AND day >= ${since} GROUP BY customer ORDER BY coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) DESC, customer LIMIT 500`,
+        sql`SELECT customer, coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0)::text AS charged, coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)) FILTER (WHERE day = ${today}), 0)::text AS today, count(*)::int AS calls FROM model_usage WHERE tenant = ${tenant} AND customer IS NOT NULL AND status <> 'open' AND day >= ${since} GROUP BY customer ORDER BY coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) DESC, customer LIMIT 500`,
       )
     ).rows as { customer: string; charged: string; today: string; calls: number }[];
     return rows.map((r) => ({ customer: r.customer, chargedUsd: round6(Number(r.charged)), todayUsd: round6(Number(r.today)), calls: Number(r.calls) }));
   }
   const by = new Map<string, { customer: string; chargedUsd: number; todayUsd: number; calls: number }>();
   for (const x of readFile()) {
-    if (x.tenant !== tenant || !x.customer || x.day < since) continue;
+    if (x.tenant !== tenant || !x.customer || x.status === "open" || x.day < since) continue;
     const c = x.costUsd * (x.margin ?? margin);
     const cur = by.get(x.customer) ?? { customer: x.customer, chargedUsd: 0, todayUsd: 0, calls: 0 };
     cur.chargedUsd += c;

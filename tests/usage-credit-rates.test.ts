@@ -78,7 +78,7 @@ test("a settlement spanning days shares extra credits by normal cost, excluding 
   assert.deepEqual(Object.fromEntries(u.tokens.byModel.map(r => [r.model, r.billedCredits])), { a: 200, "tool:web_search": 400, "claude-x": 100 });
 });
 
-test("code_run reports the credits drawn at settlement and leaves an open call at its estimate", async () => {
+test("code_run reports the credits drawn at settlement; an open call is not counted until it ends (FOL-587)", async () => {
   const tenant = "code", key = "model:code";
   const call = { tenant, kind: "coding" as const, provider: "foldrun", model: "tool:code_run", estimateUsd: 1, margin: 1, priceVersion: 1 };
   const held = await reserveCall(call, 0, new Date(t));
@@ -88,8 +88,8 @@ test("code_run reports the credits drawn at settlement and leaves an open call a
   appendLedgerFile(tenant, [{ t, key, kind: "adjustment", reason: "usage", usd: 0, split: { ...plain, coveredUsd: 3, coveredNormalUsd: 1, covered: { ...plain, computeUsd: 3 } } }]);
   assert.ok((await reserveCall(call, 0, new Date(t))).ok);
   const u = await usageBreakdowns(tenant, { from: day, to: day, storageBytes: 0 });
-  assert.equal(u.compute.meters.find(m => m.meter === "code")?.credits, 400);
-  assert.equal(u.billed?.totalCredits, 300);
+  assert.equal(u.compute.meters.find(m => m.meter === "code")?.credits, 300);
+  assert.equal(u.billed?.totalCredits, 300, "the same as the ledger");
 });
 
 test("an execution settlement leaves the next step's compute, traffic and operator estimate intact", async () => {
