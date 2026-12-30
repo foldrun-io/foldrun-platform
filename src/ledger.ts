@@ -179,13 +179,13 @@ export const periodPaidUsd = (e: Pick<LedgerEntry, "split">): number => {
 export const spentUsd = (e: Pick<LedgerEntry, "usd" | "split">): number => micro(Math.max(0, -e.usd) + periodPaidUsd(e));
 
 /** What failed tries gave back of each charge (FOL-662), by its key. */
-export function triesReturned(book: LedgerEntry[]): Map<string, { usd: number; premium: number }> {
-  const out = new Map<string, { usd: number; premium: number }>();
+export function triesReturned(book: LedgerEntry[]): Map<string, { usd: number; wallet: number; premium: number }> {
+  const out = new Map<string, { usd: number; wallet: number; premium: number }>();
   for (const { split } of book) {
     const r = split?.returned;
     if (!r) continue;
-    const had = out.get(r.key) ?? { usd: 0, premium: 0 };
-    out.set(r.key, { usd: micro(had.usd + r.wallet + r.plan), premium: micro(had.premium + r.premium) });
+    const had = out.get(r.key) ?? { usd: 0, wallet: 0, premium: 0 };
+    out.set(r.key, { usd: micro(had.usd + r.wallet + r.plan), wallet: micro(had.wallet + r.wallet), premium: micro(had.premium + r.premium) });
   }
   return out;
 }

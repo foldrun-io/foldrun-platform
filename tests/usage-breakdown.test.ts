@@ -295,9 +295,12 @@ test("a call given back with its failed try is not shown as billed (FOL-662)", a
   await usage.closeCall(hold.id, { tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 1 });
   await usage.markSettled([hold.id], "model:k662");
   const t = new Date().toISOString(), base = { kind: "adjustment", reason: "usage", t, runId: "gone-662" };
-  appendLedgerFile("acme", [{ ...base, key: "model:k662", usd: -1.2, cost: 1, split: { modelUsd: 1.2, computeUsd: 0, networkUsd: 0 } } as never]);
+  appendLedgerFile("acme", [{ ...base, key: "model:k662", usd: -1.2, cost: 1, payer: "p662", split: { modelUsd: 1.2, computeUsd: 0, networkUsd: 0 } } as never]);
   assert.ok((await read())[1] > before[1]);
   appendLedgerFile("acme", [{ ...base, key: "try:k662:0", usd: 1.2, cost: 0, split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, returned: { key: "model:k662", wallet: 1.2, plan: 0, premium: 0, awaiting: 0 } } } as never]);
   const after = await read();
+  const { membersUsage } = await import("../src/usage-members.ts");
+  const none = (await membersUsage("acme")).members.find((m) => m.member === "p662")!;
+  assert.deepEqual([none.usd, none.walletUsd, none.coveredUsd], [0, 0, 0]);
   assert.ok(Math.abs(after[0] - before[0]) < 1e-6 && Math.abs(after[1] - before[1]) < 1e-6, JSON.stringify([before, after]));
 });

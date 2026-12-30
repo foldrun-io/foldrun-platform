@@ -19,7 +19,7 @@
 
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { historicalMoveUsage } from "./project-move-usage.ts";
-import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, unchargedTry, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { listRuns, listWorkspaces, billedTokenCost, meteredSteps, sumAttempts, unchargedTry, readRun, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro, periodPaidUsd, spentUsd, renewalPaid, renewalPremiums, usagePremium, usageLegs, splitMicro, isRunStepLine, triesReturned } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { isClaude } from "./wallet-only.ts";
@@ -218,7 +218,7 @@ export async function usageBreakdowns(
   const keys = new Set(calls.flatMap(c => c.settledKey && callExtras.has(c.settledKey) ? [c.settledKey] : []));
   const groups = new Map<string, ModelUsageRow[]>();
   const returnedCalls = new Map<string, ModelUsageRow[]>();
-  for (const c of await callsByKeys(tenant, [...keys, ...tries.keys()])) {
+  for (const c of await callsByKeys(tenant, [...new Set([...keys, ...tries.keys()])])) {
     const back = c.settledKey ? tries.get(c.settledKey) : undefined;
     if (back) {
       const of = returnedCalls.get(c.settledKey!) ?? [];
@@ -236,13 +236,28 @@ export async function usageBreakdowns(
     const shares = splitMicro(callExtras.get(key)!, group.map(normalCharge));
     group.forEach((c, i) => extraById.set(c.id, shares[i]!));
   }
-  // Only the calls of the tries themselves: the run says which those are.
-  const byRun = new Map(runs.map((r) => [r.id, r]));
+  // Off the calls of the tries themselves: the run says which, whenever it
+  // started. Their premium comes off as it was given back, the paid calls
+  // keep the rest of it.
+  const byRun = new Map<string, RunRecord | null>(runs.map((r) => [r.id, r]));
+  const workspaceOf = new Map(book.flatMap((e) => (e.kind === "run" && e.runId && e.workspace ? [[e.runId, e.workspace] as const] : [])));
   for (const [key, of] of returnedCalls) {
     of.sort((a, b) => a.id.localeCompare(b.id));
-    const mine = of.filter((c) => { const run = c.runId && byRun.get(c.runId); return run && unchargedTry(run, c); });
-    const back = splitMicro(tries.get(key)!.usd, (mine.length ? mine : of).map((c) => normalCharge(c) + (extraById.get(c.id) ?? 0)));
-    (mine.length ? mine : of).forEach((c, i) => backById.set(c.id, back[i]!));
+    const mine = of.filter((c) => {
+      if (!c.runId) return false;
+      if (!byRun.has(c.runId)) byRun.set(c.runId, workspaceOf.has(c.runId) ? readRun(tenant, workspaceOf.get(c.runId)!, c.runId) : null);
+      const run = byRun.get(c.runId);
+      return run && unchargedTry(run, c);
+    });
+    const { usd, premium } = tries.get(key)!;
+    if (!mine.length) {
+      splitMicro(usd, of.map((c) => normalCharge(c) + (extraById.get(c.id) ?? 0))).forEach((n, i) => backById.set(of[i]!.id, n));
+      continue;
+    }
+    splitMicro(micro(usd - premium), mine.map(normalCharge)).forEach((n, i) => backById.set(mine[i]!.id, n));
+    const paid = (groups.get(key) ?? []).filter((c) => !mine.includes(c));
+    for (const c of mine) extraById.delete(c.id);
+    splitMicro(micro(Math.max(0, (callExtras.get(key) ?? 0) - premium)), paid.map(normalCharge)).forEach((n, i) => extraById.set(paid[i]!.id, n));
   }
   for (const c of calls) {
     // A scoped caller sees the calls of their own runs, never host jobs.
