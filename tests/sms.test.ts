@@ -16,7 +16,7 @@ test("the approved CloudAgent words, argument order and owner-only settings", ()
   }
 });
 
-test("codes include the site, notices use only their own template and clean each argument", async t => {
+test("a code goes alone (the site is fixed words in the template), notices use only their own template and clean each argument", async t => {
   process.env.FOLDRUN_CLOUDAGENT_MELIPAYAMAK_KEY = "example:test-api-key";
   process.env.FOLDRUN_CLOUDAGENT_MELIPAYAMAK_TEMPLATE = "4321";
   delete process.env.FOLDRUN_CLOUDAGENT_MELIPAYAMAK_TEXT_PAID;
@@ -27,7 +27,7 @@ test("codes include the site, notices use only their own template and clean each
   });
   const phone = "+989121234567";
   assert.ok(await sendSmsCode("cloudagent", phone, "123456", "5 minutes"));
-  assert.equal(sent[0]!.get("text"), "123456;CloudAgent");
+  assert.equal(sent[0]!.get("text"), "123456");
   assert.equal(sent[0]!.get("to"), "09121234567");
   const values = { reference: "ح".repeat(61), amount: "۱;۲\n\r\u0085\u202e\u200e\u2066\u2028\u0000۳" };
   await sendText("cloudagent", phone, "paid", values);
@@ -38,7 +38,7 @@ test("codes include the site, notices use only their own template and clean each
   assert.ok(await sendText("cloudagent", phone, "paid", values));
   assert.equal(sent.length, 2);
   assert.equal(sent[1]!.get("bodyId"), "987");
-  assert.equal(sent[1]!.get("text"), "۱۲۳;CloudAgent;" + "ح".repeat(60));
+  assert.equal(sent[1]!.get("text"), "۱۲۳;" + "ح".repeat(60));
   await tellByText({ tenant: "acme", email: "a@example.test", brand: "foldrun", id: "paid", values, category: "billing", key: "no" });
   assert.equal(sent.length, 2);
 });
