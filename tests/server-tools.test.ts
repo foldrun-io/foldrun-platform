@@ -958,6 +958,55 @@ test("SearXNG: only the loaded door engines answer; a refused query, a domain li
   assert.equal(aborted, true, "the request is aborted at the deadline, not left running");
 });
 
+test("the platform's own engine takes what Google's rung would: lists as site: words and held on the answer, a place as words, the door's rules kept", async () => {
+  runnersMod.resetSearxngForTests();
+  const asked: string[] = [];
+  const get = (search: unknown) => async (u: string) => (asked.push(u), { status: 200, body: JSON.stringify(u.endsWith("/config") ? { engines: [{ name: "yandex" }] } : search) });
+  const query = () => new URL(asked.at(-1)!).searchParams.get("q");
+  const page = (url: string, engine = "yandex") => ({ url, title: "t", content: "c", engine, engines: [engine] });
+  const ok = await runnersMod.backupSearch("http://backup:8080", { query: "index", allowed_domains: ["postgresql.org", "*.stackoverflow.com"] }, { get: get({ results: [page("https://www.postgresql.org/docs"), page("https://evil.example/x")] }) });
+  assert.deepEqual(ok, { results: [{ url: "https://www.postgresql.org/docs", title: "t", snippet: "c", page_age: null }], via: "searxng-backup" });
+  assert.equal(query(), "index site:postgresql.org | site:stackoverflow.com");
+  await runnersMod.backupSearch("http://backup:8080", { query: "plumber", user_location: { type: "approximate", city: "Sydney", region: "NSW", country: "AU" } }, { get: get({ results: [] }) });
+  assert.equal(query(), "plumber Sydney NSW");
+  const long = "word ".repeat(80).trim();
+  await runnersMod.backupSearch("http://backup:8080", { query: long, allowed_domains: Array.from({ length: 8 }, (_, i) => `a-long-domain-name-${i}.example.com`) }, { get: get({ results: [] }) });
+  assert.ok(query()!.startsWith(`${long} site:a-long-domain-name-0.example.com | site:`) && query()!.length <= 512, "a long query keeps what hints fit");
+  assert.equal(await runnersMod.backupSearch("http://backup:8080", { query: "x", blocked_domains: ["a.com"] }, { get: get({ results: [page("https://a.com/1")] }) }), null, "a blocked site is not an answer");
+  assert.equal(await runnersMod.backupSearch("http://backup:8080", { query: "x" }, { get: get({ results: [page("https://a.com/1", "google")] }) }), null, "an engine outside the door's list");
+  asked.length = 0;
+  assert.equal(await runnersMod.backupSearch("http://backup:8080", { query: "see https://x.com/a" }, { get: get({ results: [page("https://a.com")] }) }), null);
+  assert.ok(!asked.some((u) => u.includes("/search?")), "a refused query is not sent");
+});
+
+test("SerpApi used up: the platform's own engine answers, and with none set the refusal stands", async () => {
+  const http = await import("node:http");
+  const engine = http.createServer((req, res) => res.end(JSON.stringify(req.url === "/config" ? { engines: [{ name: "yandex" }] } : { results: [{ url: "https://nodejs.org/en", title: "Node", content: "26", engine: "yandex" }] })));
+  await new Promise<void>((ok) => engine.listen(0, "127.0.0.1", ok));
+  const real = globalThis.fetch;
+  const kept = { url: process.env.FOLDRUN_SEARCH_BACKUP_URL, key: process.env.SERPAPI_API_KEY };
+  let google = 0;
+  globalThis.fetch = (async () => (google++, new Response(JSON.stringify({ error: "Your account has run out of searches." }), { status: 429 }))) as typeof fetch;
+  try {
+    process.env.SERPAPI_API_KEY = "k";
+    process.env.FOLDRUN_SEARCH_BACKUP_URL = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
+    runnersMod.resetSearxngForTests();
+    const got = await runnersMod.platformRunners("backup-a").search({ query: "node release" }, {} as never);
+    assert.ok("results" in got && got.results[0]!.url === "https://nodejs.org/en", JSON.stringify(got));
+    assert.equal(google, 1, "SerpApi is asked first");
+    globalThis.fetch = (async () => new Response("null")) as typeof fetch;
+    assert.ok("results" in (await runnersMod.platformRunners("backup-c").search({ query: "node release" }, {} as never)), "an answer that is no object is SerpApi failing too");
+    delete process.env.FOLDRUN_SEARCH_BACKUP_URL;
+    assert.deepEqual(await runnersMod.platformRunners("backup-b").search({ query: "node release" }, {} as never), { error: "unavailable" });
+    assert.equal(runnersMod.backupSearchUrl({ FOLDRUN_SEARCH_BACKUP_URL: "http://foldrun-search-backup:8080/" }), "http://foldrun-search-backup:8080");
+    assert.equal(runnersMod.backupSearchUrl({ FOLDRUN_SEARCH_BACKUP_URL: "http://a/b?c" }), null);
+  } finally {
+    globalThis.fetch = real;
+    for (const [name, value] of [["FOLDRUN_SEARCH_BACKUP_URL", kept.url], ["SERPAPI_API_KEY", kept.key]] as const) value === undefined ? delete process.env[name] : (process.env[name] = value);
+    await new Promise((ok) => engine.close(ok));
+  }
+});
+
 test("the account's search pod admits the gateway; a browser pod does not", async () => {
   const sk = await import("../src/search-k8s.ts");
   const bk = await import("../src/browser-k8s.ts");
@@ -966,13 +1015,16 @@ test("the account's search pod admits the gateway; a browser pod does not", asyn
 });
 
 test("the runners: SerpApi when the own engine is off; the own engine needs the audited image", async () => {
-  const r = runnersMod.platformRunners("acme");
   const saved = process.env.SERPAPI_API_KEY;
+  const backup = process.env.FOLDRUN_SEARCH_BACKUP_URL;
   delete process.env.SERPAPI_API_KEY;
+  delete process.env.FOLDRUN_SEARCH_BACKUP_URL;
+  const r = runnersMod.platformRunners("acme");
   try {
     assert.deepEqual(await r.search({ query: "q" }, {}), { error: "unavailable" });
   } finally {
     if (saved !== undefined) process.env.SERPAPI_API_KEY = saved;
+    if (backup !== undefined) process.env.FOLDRUN_SEARCH_BACKUP_URL = backup;
   }
   assert.equal(runnersMod.searxngEnabled({ FOLDRUN_SEARCH_PER_ACCOUNT: "1" } as NodeJS.ProcessEnv), true);
   assert.equal(runnersMod.searxngEnabled({ FOLDRUN_SEARCH_PER_ACCOUNT: "1", FOLDRUN_SEARCH_IMAGE: "docker.io/searxng/searxng:latest" } as NodeJS.ProcessEnv), false, "an image the door's engines were not checked in");
