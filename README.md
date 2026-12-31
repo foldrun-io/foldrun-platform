@@ -4,9 +4,10 @@ The engine that runs foldrun workspaces on a server: the run queue and its
 worker, the scheduler, a sandbox per step (a pod on a cluster, or a container
 on one machine), the egress proxy, accounts and roles, the vault, OAuth,
 issues, graders and share links. The dashboard and HTTP API that drive it
-are [foldrun-web](https://github.com/foldrun-io/foldrun-web); the format, the
+are a separate application, shipped in the platform image; the format, the
 runner and the checks are [`@foldrun/core`](https://www.npmjs.com/package/@foldrun/core).
-To run all of it on one machine, see `foldrun-web/self-hosting`.
+To run all of it on one machine, see
+[Running it yourself](https://docs.foldrun.io/self-hosting).
 
 Source-available under the [Functional Source License 1.1, Apache 2.0 future
 licence](LICENSE) — free for your own and your organisation's use, not for

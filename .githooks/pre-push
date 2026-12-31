@@ -24,7 +24,18 @@ scan_tree() {
   rm -rf "$d"; return $rc
 }
 
-while read -r _lref lsha _rref rsha; do
+while read -r _lref lsha rref rsha; do
+  # main is never deleted or rewritten. GitHub's own rule for it does not
+  # cover private repositories on the free plan (31 Dec 2026, foldrun-web).
+  if [ "$rref" = refs/heads/main ] && [ "$rsha" != "$zero" ]; then
+    if [ "$lsha" = "$zero" ]; then
+      FAILED=1; say "refusing: this push deletes main"; continue
+    elif ! git cat-file -e "$rsha^{commit}" 2>/dev/null; then
+      FAILED=1; say "refusing: main on GitHub has commits this checkout does not. git fetch first"; continue
+    elif ! git merge-base --is-ancestor "$rsha" "$lsha"; then
+      FAILED=1; say "refusing: this push rewrites main (its commits on GitHub would be lost)"; continue
+    fi
+  fi
   [ "$lsha" = "$zero" ] && continue                # a branch delete: nothing to scan
   if [ "$rsha" = "$zero" ] || ! git cat-file -e "$rsha^{commit}" 2>/dev/null; then
     range="$lsha --not --remotes"                     # new branch: what no remote has yet
