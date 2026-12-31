@@ -62,6 +62,38 @@ function siteTerms(allowed?: string[], blocked?: string[]): string {
   return "";
 }
 
+/** The start of a refusal's body: 2,000 bytes and a second at most, then the body closed. Never read to an end that may
+ *  not come. */
+async function startOf(res: Response): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), 1000)));
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (text.length < 2000) {
+      const piece = await Promise.race([reader.read(), late]);
+      if (!piece?.value) break;
+      text += decoder.decode(piece.value.subarray(0, 2000), { stream: true });
+    }
+  } catch {
+    // what arrived is what there is
+  } finally {
+    clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+  }
+  return text;
+}
+
+let quotaSaidAt = 0;
+/** Once an hour from each process, not once a search. */
+function sayQuotaUsedUp(now = Date.now()): void {
+  if (now - quotaSaidAt < 3_600_000) return;
+  quotaSaidAt = now;
+  opsError("search.quota_used_up", new Error("SerpApi: this account has run out of searches, so web search fails until the plan renews or is raised"));
+}
+
 export async function serpApiSearch(
   q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json },
   deps: { key?: string; fetch?: typeof fetch; signal?: AbortSignal } = {},
@@ -90,8 +122,15 @@ export async function serpApiSearch(
   if (!res.ok) {
     // Closed, not left to stream: the slot (tool-limits.ts) is given back
     // when this returns, and an open body would still be a connection.
-    await res.body?.cancel().catch(() => {});
-    return { error: res.status === 429 ? "too_many_requests" : "unavailable" };
+    if (res.status !== 429) {
+      await res.body?.cancel().catch(() => {});
+      return { error: "unavailable" };
+    }
+    // SerpApi's 429 is two things: too fast (wait), or the month's searches used up (nobody's wait helps). The second
+    // stopped every search for two days unseen (30 Dec 2026): it is an error line, which raises the alarm.
+    if (!/run out of searches/i.test(await startOf(res))) return { error: "too_many_requests" };
+    sayQuotaUsedUp();
+    return { error: "unavailable" };
   }
   let data: Json;
   try {

@@ -334,6 +334,16 @@ test("SerpApi: results mapped, no key is unavailable, a 429 is too_many_requests
   assert.deepEqual(busy, { error: "too_many_requests" });
 });
 
+test("SerpApi: the month's searches used up is 'unavailable' and one error line for the alarm, not a rate limit", async (t) => {
+  const lines: string[] = [];
+  for (const m of ["log", "error"] as const) t.mock.method(console, m, (l: unknown) => void lines.push(String(l)));
+  // In two pieces, and never ended: a body need not arrive whole.
+  const body = () => new ReadableStream({ start(c) { for (const s of ['{"error": "Your account has run ou', 't of searches."}']) c.enqueue(new TextEncoder().encode(s)); } });
+  const out = (async () => new Response(body(), { status: 429 })) as unknown as typeof fetch;
+  for (let i = 0; i < 2; i++) assert.deepEqual(await runnersMod.serpApiSearch({ query: "x" }, { key: "k", fetch: out }), { error: "unavailable" });
+  assert.equal(lines.filter((l) => l.includes("search.quota_used_up")).length, 1);
+});
+
 const safeTextCheck = (x: string) => x.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 
 test("SerpApi: Google's answer box, knowledge panel and People also ask are kept as results, each naming its page", async () => {

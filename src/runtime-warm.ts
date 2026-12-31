@@ -403,11 +403,16 @@ export function keptOutcome(spec: RuntimeSpec, log: string[], kept: string[]): {
 /** How one warm ended, for the ops log. A warm the organization's balance
  *  or billing refused ("not warmed: …") is not a fault: it was logged as an
  *  error on every deploy for test organizations with no credits (dev,
- *  22 Dec 2026). The runtime page still shows the refusal in its words. */
-export function warmOutcome(error: string | null): "ready" | "refused" | "failed" {
+ *  22 Dec 2026). Nor is a package or version its registry says it does not
+ *  have: that is the project's own line, told to them on the deploy, and it
+ *  rang the operator's alarm (31 Dec 2026). The page shows either in its words. */
+export function warmOutcome(error: string | null): "ready" | "refused" | "no_such_package" | "failed" {
   if (!error) return "ready";
-  return error.startsWith("not warmed:") ? "refused" : "failed";
+  if (error.startsWith("not warmed:")) return "refused";
+  return NO_SUCH_PACKAGE.test(error) ? "no_such_package" : "failed";
 }
+// uv, npm and apt, each in its own words.
+const NO_SUCH_PACKAGE = /was not found in the package registry|there (?:is|are) no versions? of |npm (?:error|ERR!) code (?:E404|ETARGET)\b|Unable to locate package /;
 
 async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap?: number): Promise<{ log: string[]; error: string | null }> {
   // Warming is best effort. Retry later when billing cannot be read.
@@ -634,7 +639,7 @@ export function warmWorkspace(tenant: string, workspace: string): void {
         // An install that failed says so in its own words to the account
         // (the workspace's runtime page); here, which and whether.
         const outcome = warmOutcome(r.error);
-        opsLog(outcome === "failed" ? "error" : "info", "runtime_warm.layer", { tenant, workspace, fingerprint: entry.fingerprint, outcome });
+        opsLog(outcome === "failed" ? "error" : outcome === "no_such_package" ? "warn" : "info", "runtime_warm.layer", { tenant, workspace, fingerprint: entry.fingerprint, outcome });
       } catch (err) {
         writeWarmStatus(tenant, entry.fingerprint, {
           ...base,
