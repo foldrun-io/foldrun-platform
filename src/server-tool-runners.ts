@@ -7,7 +7,10 @@
 //           door's engines and query rules) → SerpApi (Google), the
 //           platform's key (SERPAPI_API_KEY), when there is no pod, the
 //           query is one the door refuses, a domain list or a city/region is
-//           set, or the engines found nothing. No key: `unavailable`.
+//           set, or the engines found nothing → the platform's own SearXNG
+//           (FOLDRUN_SEARCH_BACKUP_URL), only when SerpApi has no answer: its
+//           month of searches used up stopped every search for two days
+//           (30 Dec 2026). None of them: `unavailable`.
 //   fetch:  plain HTTP from our own address, through fetchPublic (internal
 //           names and addresses refused, every redirect hop checked, the
 //           body capped) → the residential proxy rung (next slice).
@@ -35,7 +38,7 @@ import { MediaReadFailed, MediaReadRefused, MediaReadTooLarge, MEDIA_READ_RAW_MA
 import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
 import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
-import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
+import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, QUERY_MAX, upstreamGet } from "./search-door.ts";
 import { domainAllowed } from "./server-tools.ts";
 import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
 import { createCodeContainer, getCodeContainer } from "./code-containers.ts";
@@ -91,7 +94,7 @@ let quotaSaidAt = 0;
 function sayQuotaUsedUp(now = Date.now()): void {
   if (now - quotaSaidAt < 3_600_000) return;
   quotaSaidAt = now;
-  opsError("search.quota_used_up", new Error("SerpApi: this account has run out of searches, so web search fails until the plan renews or is raised"));
+  opsError("search.quota_used_up", new Error("SerpApi: this account has run out of searches until the plan renews or is raised; web search runs on the platform's own engine where one is set, else it fails"));
 }
 
 export async function serpApiSearch(
@@ -132,12 +135,13 @@ export async function serpApiSearch(
     sayQuotaUsedUp();
     return { error: "unavailable" };
   }
-  let data: Json;
+  let data: Json | null;
   try {
-    data = (await res.json()) as Json;
+    data = objectOr(await res.json());
   } catch {
     return { error: "unavailable" };
   }
+  if (!data) return { error: "unavailable" };
   // "Google hasn't returned any results for this query." is an answer, not a failure.
   if (typeof data.error === "string" && !/hasn't returned any results/i.test(data.error)) return { error: "unavailable" };
   const pages = entries(data.organic_results)
@@ -304,9 +308,11 @@ export function waitSetting(raw: string | undefined): number {
   const n = Number(raw);
   return Number.isInteger(n) && n >= 100 && n <= 30_000 ? n : 4_000;
 }
+/** The last rung has nothing after it to hurry for. */
+const BACKUP_WAIT_MS = 8_000;
 /** How long an account's loaded engines are trusted before /config is read again. */
 const CONFIG_TTL_MS = 10 * 60_000;
-const loadedBySeg = new Map<string, { at: number; engines: Set<string> }>();
+const loadedByBase = new Map<string, { at: number; engines: Set<string> }>();
 
 /** The account's own engine may be asked here: per-account search, and the
  *  image the door's engines were checked in (search-door.ts). */
@@ -342,21 +348,59 @@ export async function searxngSearch(
   deps: { get?: typeof upstreamGet; url?: (seg: string) => string; waitMs?: number; signal?: AbortSignal; now?: () => number } = {},
 ): Promise<{ results: SearchResult[]; via: string } | null> {
   if (q.allowed_domains?.length || q.blocked_domains?.length) return null;
+  const loc = q.user_location;
+  if (loc && (loc.city || loc.region || loc.type !== "approximate")) return null;
+  const seg = accountSegment(tenant);
+  if (!seg) return null;
+  return askSearxng((deps.url ?? searchUrl)(seg), q.query, loc, "searxng", deps);
+}
+
+/** The platform's own engine, for when SerpApi has no answer; null where the
+ *  install runs none (foldrun-infra components/search-backup). */
+export function backupSearchUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const url = (env.FOLDRUN_SEARCH_BACKUP_URL ?? "").trim().replace(/\/+$/, "");
+  return /^http:\/\/[a-z0-9.-]+(:\d+)?$/.test(url) ? url : null;
+}
+
+/**
+ * The last rung: one search on the platform's own SearXNG, on the search
+ * door's engines and query rules. It answers what the account's pod leaves to
+ * Google too, as near as those engines come: allowed domains as `site:` words
+ * joined with `|` (they find nothing for Google's OR; measured 31 Dec 2026)
+ * and every list held on the answer; without them, a city or region as words.
+ */
+export async function backupSearch(
+  base: string,
+  q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json },
+  deps: AskDeps = {},
+): Promise<{ results: SearchResult[]; via: string } | null> {
+  const host = (d: string) => d.toLowerCase().replace(/^https?:\/\//, "").replace(/^\*\./, "").split("/")[0]!;
+  // The hints are added while the door's limit has room: a hint left out makes
+  // the answer broader, a query over the limit gets none. The lists are held
+  // on the answer below whatever was asked.
+  let query = q.query;
+  const add = (hint: string, by = " ") => query.length + by.length + hint.length <= QUERY_MAX && ((query += by + hint), true);
+  let sites = 0;
+  for (const d of (q.allowed_domains ?? []).slice(0, 8)) if (add(`site:${host(d)}`, sites ? " | " : " ")) sites++;
+  for (const p of [q.user_location?.city, q.user_location?.region]) if (typeof p === "string" && p && !sites) add(p);
+  const lists = { ...(q.allowed_domains ? { allowed_domains: q.allowed_domains } : {}), ...(q.blocked_domains ? { blocked_domains: q.blocked_domains } : {}) };
+  return askSearxng(base, query, q.user_location, "searxng-backup", deps, (url) => domainAllowed(url, lists));
+}
+
+interface AskDeps { get?: typeof upstreamGet; waitMs?: number; signal?: AbortSignal; now?: () => number }
+
+/** One search on one SearXNG, under the search door's rules. */
+async function askSearxng(base: string, query: string, loc: Json | undefined, via: string, deps: AskDeps, keep: (url: string) => boolean = () => true): Promise<{ results: SearchResult[]; via: string } | null> {
   // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
   // SearXNG has a language-region hint only. Use the region's default
   // language from CLDR. Leave finer-grained locations to Google's location.
-  const loc = q.user_location;
-  if (loc && (loc.city || loc.region || loc.type !== "approximate")) return null;
-  const params = new URLSearchParams({ q: q.query, categories: "general" });
+  const params = new URLSearchParams({ q: query, categories: "general" });
   if (typeof loc?.country === "string" && /^[a-z]{2}$/i.test(loc.country)) {
     const country = loc.country.toUpperCase();
     const language = new Intl.Locale("und-" + country).maximize().language;
     if (language) params.set("language", language + "-" + country);
   }
-  const seg = accountSegment(tenant);
-  if (!seg) return null;
   const get = deps.get ?? upstreamGet;
-  const base = (deps.url ?? searchUrl)(seg);
   const now = deps.now ?? Date.now;
   const timeoutMs = deps.waitMs ?? SEARXNG_WAIT_MS;
   // A plain timer, not AbortSignal.timeout: that one does not hold the
@@ -366,7 +410,7 @@ export async function searxngSearch(
   const timer = setTimeout(() => deadline.abort(new Error("timeout")), timeoutMs);
   try {
     const signal = deps.signal ? AbortSignal.any([deps.signal, deadline.signal]) : deadline.signal;
-    let loaded = loadedBySeg.get(seg);
+    let loaded = loadedByBase.get(base);
     if (!loaded || now() - loaded.at > CONFIG_TTL_MS) {
       const cfg = await get(`${base}/config`, { signal, timeoutMs });
       if (cfg.status !== 200) return null;
@@ -375,7 +419,7 @@ export async function searxngSearch(
         if (typeof e?.name === "string" && e.enabled !== false) engines.add(e.name.toLowerCase());
       }
       loaded = { at: now(), engines };
-      loadedBySeg.set(seg, loaded);
+      loadedByBase.set(base, loaded);
     }
     const asked = doorSearchParams(params, loaded.engines);
     if ("refuse" in asked) return null;
@@ -386,11 +430,11 @@ export async function searxngSearch(
     if (answerEngines(data).some((e) => !DOOR_ENGINES.has(e))) return null;
     const seen = new Set<string>();
     const results = (Array.isArray(data.results) ? (data.results as Json[]) : [])
-      .filter((r) => typeof r.url === "string" && /^https?:\/\//i.test(r.url as string))
+      .filter((r) => typeof r.url === "string" && /^https?:\/\//i.test(r.url as string) && keep(r.url as string))
       .filter((r) => (seen.has(r.url as string) ? false : (seen.add(r.url as string), true)))
       .slice(0, 10)
       .map((r) => ({ url: r.url as string, title: String(r.title ?? "").slice(0, 500), snippet: String(r.content ?? "").slice(0, 2000), page_age: typeof r.publishedDate === "string" && r.publishedDate ? r.publishedDate.slice(0, 64) : null }));
-    return results.length ? { results, via: "searxng" } : null;
+    return results.length ? { results, via } : null;
   } catch {
     // Refused (no pod), timed out, aborted, not JSON: the next rung.
     return null;
@@ -401,7 +445,7 @@ export async function searxngSearch(
 
 /** Test seam: forget the engines each account's pod said it has. */
 export function resetSearxngForTests(): void {
-  loadedBySeg.clear();
+  loadedByBase.clear();
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
@@ -742,13 +786,14 @@ async function reserved(
 export function platformRunners(tenant: string, keyId: string | null = null, runExec = runExecTool, lookup = getCodeContainer): ToolRunners {
   // The cache key names which engines this ladder may use, so turning the
   // account's own engine off (or changing its image) never serves its answers.
-  const rungs = `${searxngEnabled() ? `searxng:${process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE}` : "-"}|${process.env.SERPAPI_API_KEY ? "serpapi" : "-"}`;
+  const rungs = `${searxngEnabled() ? `searxng:${process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE}` : "-"}|${process.env.SERPAPI_API_KEY ? "serpapi" : "-"}${backupSearchUrl() ? `|${backupSearchUrl()}` : ""}`;
   // The caps (tool-limits.ts) sit under the cache: a hit takes no slot.
   return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId, runExec, lookup)), { rungs });
 }
 
 function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool, lookup: typeof getCodeContainer): ToolRunners {
   const own = searxngEnabled();
+  const backup = backupSearchUrl();
   const liveContainer = async (id: string) => {
     const box = await lookup(tenant, id);
     return box?.state === "live" ? { id, expires_at: new Date(box.expiresAt).toISOString() } : null;
@@ -770,7 +815,9 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
         const mine = await searxngSearch(tenant, q, { ...(ctx.signal ? { signal: ctx.signal } : {}) });
         if (mine) return mine;
       }
-      return serpApiSearch(q, { ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      const google = await serpApiSearch(q, { ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      if (!("error" in google) || !backup || ctx.signal?.aborted) return google;
+      return (await backupSearch(backup, q, { waitMs: BACKUP_WAIT_MS, ...(ctx.signal ? { signal: ctx.signal } : {}) })) ?? google;
     },
     async fetchPage(url, opts) {
       return directFetch(url, opts);
