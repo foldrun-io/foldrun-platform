@@ -383,6 +383,15 @@ export function edition(): "self-hosted" | "hosted" {
   return billing().enabled() || !!process.env.STRIPE_SECRET_KEY ? "hosted" : "self-hosted";
 }
 
+/** The balance after each line, in the order the lines were written: a
+ *  balance is the sum of the lines (the head of this file), so the last one is
+ *  the balance now, but for credit past its end that the hourly sweep has not
+ *  taken off yet. Give it the whole book: a month alone starts from nothing. */
+export function balancesAfter(book: readonly LedgerEntry[]): Map<LedgerEntry, number> {
+  let sum = 0;
+  return new Map(book.map((e) => [e, (sum = micro(sum + e.usd))]));
+}
+
 /**
  * Every entry for an account.
  *
