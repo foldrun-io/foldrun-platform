@@ -421,20 +421,28 @@ async function askSearxng(base: string, query: string, loc: Json | undefined, vi
       loaded = { at: now(), engines };
       loadedByBase.set(base, loaded);
     }
-    const asked = doorSearchParams(params, loaded.engines);
-    if ("refuse" in asked) return null;
-    const res = await get(`${base}/search?${asked.params}`, { signal, timeoutMs });
-    if (res.status !== 200) return null;
-    const data = JSON.parse(res.body) as Json;
-    // An engine outside the door's list answered: not used (search-door.ts).
-    if (answerEngines(data).some((e) => !DOOR_ENGINES.has(e))) return null;
-    const seen = new Set<string>();
-    const results = (Array.isArray(data.results) ? (data.results as Json[]) : [])
-      .filter((r) => typeof r.url === "string" && /^https?:\/\//i.test(r.url as string) && keep(r.url as string))
-      .filter((r) => (seen.has(r.url as string) ? false : (seen.add(r.url as string), true)))
-      .slice(0, 10)
-      .map((r) => ({ url: r.url as string, title: String(r.title ?? "").slice(0, 500), snippet: String(r.content ?? "").slice(0, 2000), page_age: typeof r.publishedDate === "string" && r.publishedDate ? r.publishedDate.slice(0, 64) : null }));
-    return results.length ? { results, via } : null;
+    // Naver answers in Korean whatever it is asked (weather in Sydney: Seoul's;
+    // measured 1 Jan 2027), so other words go to it only when nobody else has
+    // an answer.
+    const others = new Set([...loaded.engines].filter((e) => e !== "naver"));
+    const tries = /\p{Script=Hangul}/u.test(query) || others.size === loaded.engines.size ? [loaded.engines] : [others, new Set(["naver"])];
+    for (const engines of tries) {
+      const asked = doorSearchParams(params, engines);
+      if ("refuse" in asked) continue;
+      const res = await get(`${base}/search?${asked.params}`, { signal, timeoutMs });
+      if (res.status !== 200) return null;
+      const data = JSON.parse(res.body) as Json;
+      // An engine outside the door's list answered: not used (search-door.ts).
+      if (answerEngines(data).some((e) => !DOOR_ENGINES.has(e))) return null;
+      const seen = new Set<string>();
+      const results = (Array.isArray(data.results) ? (data.results as Json[]) : [])
+        .filter((r) => typeof r.url === "string" && /^https?:\/\//i.test(r.url as string) && keep(r.url as string))
+        .filter((r) => (seen.has(r.url as string) ? false : (seen.add(r.url as string), true)))
+        .slice(0, 10)
+        .map((r) => ({ url: r.url as string, title: String(r.title ?? "").slice(0, 500), snippet: String(r.content ?? "").slice(0, 2000), page_age: typeof r.publishedDate === "string" && r.publishedDate ? r.publishedDate.slice(0, 64) : null }));
+      if (results.length) return { results, via };
+    }
+    return null;
   } catch {
     // Refused (no pod), timed out, aborted, not JSON: the next rung.
     return null;

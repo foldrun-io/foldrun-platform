@@ -979,6 +979,23 @@ test("the platform's own engine takes what Google's rung would: lists as site: w
   assert.ok(!asked.some((u) => u.includes("/search?")), "a refused query is not sent");
 });
 
+test("Naver is asked first for Korean words only, and for others when nobody else has an answer", async () => {
+  runnersMod.resetSearxngForTests();
+  const engines: string[] = [];
+  const get = (yandexHas: boolean) => async (u: string) => {
+    if (u.endsWith("/config")) return { status: 200, body: JSON.stringify({ engines: [{ name: "yandex" }, { name: "naver" }] }) };
+    const asked = new URL(u).searchParams.get("engines")!;
+    engines.push(asked);
+    return { status: 200, body: JSON.stringify({ results: asked === "yandex" && !yandexHas ? [] : [{ url: "https://a.com", engine: asked.split(",")[0] }] }) };
+  };
+  await runnersMod.backupSearch("http://b:8080", { query: "weather Sydney" }, { get: get(true) });
+  assert.deepEqual(engines.splice(0), ["yandex"]);
+  assert.ok(await runnersMod.backupSearch("http://b:8080", { query: "weather Sydney" }, { get: get(false) }));
+  assert.deepEqual(engines.splice(0), ["yandex", "naver"]);
+  await runnersMod.backupSearch("http://b:8080", { query: "서울 날씨" }, { get: get(true) });
+  assert.deepEqual(engines, ["yandex,naver"]);
+});
+
 test("SerpApi used up: the platform's own engine answers, and with none set the refusal stands", async () => {
   const http = await import("node:http");
   const engine = http.createServer((req, res) => res.end(JSON.stringify(req.url === "/config" ? { engines: [{ name: "yandex" }] } : { results: [{ url: "https://nodejs.org/en", title: "Node", content: "26", engine: "yandex" }] })));
