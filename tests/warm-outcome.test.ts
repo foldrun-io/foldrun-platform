@@ -23,3 +23,10 @@ test("a build that broke is still a failure, and a built one is ready", () => {
   assert.equal(warmOutcome("the built environment could not be stored"), "failed");
   assert.equal(warmOutcome(null), "ready");
 });
+
+test("a package its registry does not have is the project's line to fix, not an operator's error", () => {
+  assert.equal(warmOutcome("  × No solution found when resolving dependencies:\n  ╰─▶ Because better-sqlite3 was not found in the package registry and you require better-sqlite3, …"), "no_such_package");
+  assert.equal(warmOutcome("npm error code ETARGET\nnpm error notarget No matching version found for lodash@^99."), "no_such_package");
+  assert.equal(warmOutcome("E: Unable to locate package ffmpegg"), "no_such_package");
+  assert.equal(warmOutcome("npm error code ECONNRESET"), "failed");
+});
