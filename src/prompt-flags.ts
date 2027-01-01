@@ -26,6 +26,10 @@ export interface PromptFlag {
   model?: string | null;
   requestId?: string | null;
   upstreamId?: string | null;
+  /** How the check decided (prompt-guard.ts): the rule's version, the scores, the
+   *  checker's model version, whether the text was shortened or machine-converted.
+   *  Never the text, never an explanation. */
+  detail?: Record<string, unknown> | null;
 }
 
 /** A category as it may be stored: a short plain word, whatever was sent. */
@@ -42,9 +46,10 @@ export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
 
 async function write(f: PromptFlag, at: Date): Promise<void> {
   const db = ormRequired();
-  // The person is the one who made the key. A run has no key of its own.
+  // The person is the one who MADE the key, not provably who typed this: a key a team
+  // shares is used by all of them. A run has no key of its own.
   const made = f.key ? (await db.select({ by: apiKeys.createdBy }).from(apiKeys).where(and(eq(apiKeys.id, f.key), eq(apiKeys.tenant, f.tenant))).limit(1))[0] : undefined;
-  await db.insert(promptFlags).values({ id: crypto.randomUUID(), at, tenant: f.tenant, key: f.key ?? null, person: made?.by ?? null, source: f.source, action: f.action, category: flagCategory(f.category), client: f.client, model: f.model ?? null, requestId: f.requestId ?? null, upstreamId: f.upstreamId ?? null });
+  await db.insert(promptFlags).values({ id: crypto.randomUUID(), at, tenant: f.tenant, key: f.key ?? null, person: made?.by ?? null, source: f.source, action: f.action, category: flagCategory(f.category), client: f.client, model: f.model ?? null, requestId: f.requestId ?? null, upstreamId: f.upstreamId ?? null, detail: f.detail ?? null });
 }
 
 /** Every write begun so far, ended (tests, and before a read). */

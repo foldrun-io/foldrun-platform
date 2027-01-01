@@ -2654,7 +2654,7 @@ export const promptFlags = pgTable(
     at: timestamp("at", { withTimezone: true }).notNull().default(now()),
     tenant: text("tenant").notNull(),
     key: text("key"),
-    /** Who made the key. */
+    /** Who MADE the key. On a key a team shares, not necessarily who typed the prompt. */
     person: text("person"),
     source: text("source").notNull(),
     action: text("action").notNull(),
@@ -2664,6 +2664,9 @@ export const promptFlags = pgTable(
     requestId: text("request_id"),
     /** The provider's own request id: what its support asks for. */
     upstreamId: text("upstream_id"),
+    /** How the check decided: the rule's version, the two scores, the checker's model
+     *  version, and whether the text was shortened or machine-converted. Never the text. */
+    detail: jsonb("detail").$type<Record<string, unknown>>(),
   },
   (t) => [index("prompt_flags_tenant_at_idx").on(t.tenant, t.at), index("prompt_flags_at_idx").on(t.at)],
 );

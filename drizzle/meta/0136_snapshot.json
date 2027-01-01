@@ -6290,6 +6290,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "detail": {
+          "name": "detail",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

@@ -10,7 +10,8 @@ CREATE TABLE "prompt_flags" (
 	"client" text NOT NULL,
 	"model" text,
 	"request_id" text,
-	"upstream_id" text
+	"upstream_id" text,
+	"detail" jsonb
 );
 --> statement-breakpoint
 CREATE INDEX "prompt_flags_tenant_at_idx" ON "prompt_flags" USING btree ("tenant","at");--> statement-breakpoint

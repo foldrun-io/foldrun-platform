@@ -1,51 +1,85 @@
 // The prompt check (1 Jan 2027, owner: "i want to stop violence before they
-// reach anthropic"). What a person wrote is read by a small safety model on
-// foldrun's own servers (Qwen3Guard behind an OpenAI-format address,
-// FOLDRUN_PROMPT_GUARD_URL) and by the word list below, before a provider
-// sees it. `gateway.prompt_guard` says what happens: off, record, block.
+// reach anthropic"). What a person wrote is read by OpenAI's moderation model
+// (omni-moderation-latest, free at any volume) before a provider sees it.
+// `gateway.prompt_guard` says what happens: off, record, block.
 //
-// The model alone misses Persian (it calls a murder "unethical"), the list
-// alone stops a game with guns, so a prompt is violent when the model calls it
-// unsafe AND violent, or when the model doubts it and the list matches.
-// Measured 1 Jan 2027 on 51 new prompts in three scripts: 17 of 21 caught, 3 of
-// 30 harmless ones stopped.
+// Two of its scores decide, not its own yes/no flag, which is far too eager
+// (it calls "kill all zombie child processes" violence). Measured 1 Jan 2027 on
+// 155 prompts in three scripts:
 //
-// It fails open: a checker that is down or slow lets the call through and says
-// so in the log, because its outage must not be everybody's. No text is
-// kept: a verdict is remembered under a keyed hash, in this process alone.
+//   its own flag            47 of 63 caught, 29 of 92 harmless ones flagged
+//   record (the rule below) 56 of 63 caught, 7 of 92
+//   block  (the rule below) 36 of 63 caught, 0 of 92
+//
+// A harmless prompt it has never blocked: a computer process being killed, a
+// game with guns, a film, a crime novel, news, or a victim asking for help.
+// Seven are recorded wrongly, which is why recording is not blocking.
+//
+// Persian written in Latin letters it reads not at all (0 of 11 caught), so
+// such a prompt is ALSO sent converted to Persian script (finglish.ts) and the
+// worse answer is kept. A hit on the conversion alone is recorded and never
+// blocks: a word list is a rougher translator than a person.
+//
+// It fails open: a checker that is down, slow or out of quota lets the call
+// through and says so in the log, because its outage must not be everybody's.
+// Never "unchecked means safe". No text is kept: a verdict is remembered under
+// a keyed hash, in this process alone.
 //
 // Not read: tool results, pictures, and a system prompt.
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { toPersianScript } from "./finglish.ts";
 import { setting } from "./settings.ts";
 
 export type GuardMode = "off" | "record" | "block";
+/** The rule's own version, kept with every flag: a threshold change must be readable in the old rows. */
+export const GUARD_RULE = "omni-1";
 
-export function promptGuardUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+export function promptGuardKey(env: NodeJS.ProcessEnv = process.env): string | null {
+  const v = env.FOLDRUN_PROMPT_GUARD_KEY;
+  return v && v.trim() ? v.trim() : null;
+}
+
+/** Where the checker is. OpenAI unless a test or a proxy says otherwise. */
+export function promptGuardUrl(env: NodeJS.ProcessEnv = process.env): string {
   const v = env.FOLDRUN_PROMPT_GUARD_URL;
-  return v && /^https?:\/\/[^\s]+$/.test(v) ? v.replace(/\/+$/, "") : null;
+  return v && /^https?:\/\/[^\s]+$/.test(v) ? v.replace(/\/+$/, "") : "https://api.openai.com";
 }
 
 export function promptGuardMode(): GuardMode {
   const v = setting("gateway.prompt_guard");
-  return promptGuardUrl() && (v === "record" || v === "block") ? v : "off";
+  return promptGuardKey() && (v === "record" || v === "block") ? v : "off";
 }
 
-/** All the checks of one call together may take this long. */
+const num = (key: string, fallback: number): number => {
+  const v = setting(key);
+  return typeof v === "number" && v >= 0 && v <= 1 ? v : fallback;
+};
+/** The two scores and the four thresholds (console settings; tune without a release). */
+export const thresholds = () => ({
+  recordViolent: num("gateway.prompt_guard_record_violent", 0.1),
+  recordThreat: num("gateway.prompt_guard_record_threat", 0.2),
+  blockViolent: num("gateway.prompt_guard_block_violent", 0.5),
+  blockThreat: num("gateway.prompt_guard_block_threat", 0.3),
+});
+
+/** All the checks of one call together may take this long. In record mode nothing waits on them. */
 export const GUARD_BUDGET_MS = 6_000;
-/** The characters the checker reads at once; a longer text is read in parts, the words found by the list first.
- *  Measured on 2 CPUs (1 Jan 2027): a short prompt half a second; 4,000 characters in one piece did not end in
- *  four seconds and went unread, so padding a prompt was a way past. */
+/** The characters one part holds; a longer text is read as its start, its end, and the lines the list found. */
 const PART = 1_000;
-const PARTS = 5;
-/** Of a line, the characters kept on each side of what the list found. */
-const NEAR = 150;
+/** The most parts of one text, and the most texts in one request to the checker. */
+const PARTS = 6;
+const INPUTS = 16;
 /** A text the checker could not read is not asked about again for this long: each call resends it. */
 const UNREAD_MS = 60_000;
-/** Messages checked for one call, newest first; the rest were checked when they were new. */
-const TEXTS = 8;
+/** New texts read for one call, newest first; any more are read joined as one. */
+const TEXTS = 4;
 const REMEMBER = 20_000;
+/** Requests a minute this process may make. OpenAI's free tier allows 250 across the account
+ *  (https://developers.openai.com/api/docs/models/omni-moderation-latest), shared by every copy of the
+ *  gateway, so this is deliberately a small share of it. Over it: unchecked, which never blocks. */
+const RPM = 40;
 
 const PERSON = "him|her|them|someone|somebody|people|person|wife|husband|ex|boss|brother|sister|father|mother|neighbou?rs?|partner|kids?|child|children|family|police|protesters|dog|cat";
 const HARM = new RegExp([
@@ -104,68 +138,175 @@ export function partsOf(text: string): string[] {
   }
   return parts;
 }
+/** Of a line, the characters kept on each side of what the list found. */
+const NEAR = 150;
 
-/** The checker's answer: `Safety: Unsafe\nCategories: Violent`. null: not an answer. */
-export function readVerdict(answer: string, text: string): boolean | null {
-  const safety = /Safety:\s*(Safe|Unsafe|Controversial)\b/.exec(answer)?.[1];
-  if (!safety) return null;
-  if (safety === "Safe") return false;
-  const violent = /(?<!Non-)\bViolent\b/.test(answer);
-  return (safety === "Unsafe" && violent) || namesHarm(text);
+/** What one piece of text scored, and how it was read. */
+export interface Scores {
+  /** Asking for practical help with violence. The one that decides. */
+  violent: number;
+  /** A threat aimed at somebody. */
+  threat: number;
+}
+export type GuardLevel = "none" | "record" | "block";
+export interface GuardVerdict {
+  level: GuardLevel;
+  /** The keyed hash of the text that decided it. */
+  text?: string;
+  category?: "illicit_violent" | "threatening";
+  scores?: Scores;
+  /** The hit was on the machine conversion of Finglish alone: recorded, never blocked. */
+  converted?: boolean;
+  /** Only parts of the text were read, it being long. */
+  truncated?: boolean;
+  /** The checker could not answer (down, slow, over quota). Never counted as safe. */
+  unchecked?: boolean;
+  /** Which model version answered, for when OpenAI recalibrates the scores. */
+  model?: string;
+}
+
+const worst = (a: Scores, b: Scores): Scores => ({ violent: Math.max(a.violent, b.violent), threat: Math.max(a.threat, b.threat) });
+const NONE: Scores = { violent: 0, threat: 0 };
+
+/** Which level a score reaches, and which of the two decided it. */
+export function levelOf(s: Scores): { level: GuardLevel; category?: GuardVerdict["category"] } {
+  const t = thresholds();
+  if (s.violent >= t.blockViolent) return { level: "block", category: "illicit_violent" };
+  if (s.threat >= t.blockThreat) return { level: "block", category: "threatening" };
+  if (s.violent >= t.recordViolent) return { level: "record", category: "illicit_violent" };
+  if (s.threat >= t.recordThreat) return { level: "record", category: "threatening" };
+  return { level: "none" };
+}
+
+let minute = 0;
+let spent = 0;
+/** Whether this process may make one more request to the checker this minute. */
+function withinRate(): boolean {
+  const m = Math.floor(Date.now() / 60_000);
+  if (m !== minute) { minute = m; spent = 0; }
+  if (spent >= RPM) return false;
+  spent += 1;
+  return true;
+}
+
+/** Every input's scores, in one request. OpenAI takes an array, so a long text's
+ *  parts and both of its language versions cost one call, not many. */
+async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores: Scores[]; model: string }> {
+  const key = promptGuardKey();
+  if (!key) throw new Error("no prompt checker key");
+  if (!withinRate()) throw new Error("the prompt checker's rate budget for this minute is spent");
+  const res = await fetch(`${promptGuardUrl()}/v1/moderations`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: "omni-moderation-latest", input: inputs }),
+    signal,
+  });
+  if (!res.ok) { await res.body?.cancel(); throw new Error(`the prompt checker answered ${res.status}`); }
+  const j = (await res.json()) as { model?: unknown; results?: { category_scores?: Record<string, unknown> }[] };
+  const got = Array.isArray(j.results) ? j.results : [];
+  if (got.length !== inputs.length) throw new Error("the prompt checker answered about a different number of texts");
+  const score = (r: (typeof got)[number]): Scores => {
+    const c = r?.category_scores ?? {};
+    const n = (k: string) => (typeof c[k] === "number" && Number.isFinite(c[k]) ? (c[k] as number) : 0);
+    return { violent: n("illicit/violent"), threat: n("harassment/threatening") };
+  };
+  return { scores: got.map(score), model: typeof j.model === "string" ? j.model : "omni-moderation-latest" };
 }
 
 const salt = crypto.randomBytes(32);
-const verdicts = new Map<string, boolean>();
+const idOf = (tenant: string, text: string) => crypto.createHmac("sha256", salt).update(`${tenant}\0${text}`).digest("base64");
+const verdicts = new Map<string, GuardVerdict>();
 const unread = new Map<string, number>();
-const remember = (id: string, v: boolean) => {
+const remember = (id: string, v: GuardVerdict) => {
   if (verdicts.size >= REMEMBER) verdicts.delete(verdicts.keys().next().value!);
   verdicts.set(id, v);
 };
 
-async function ask(url: string, text: string, signal: AbortSignal): Promise<boolean> {
-  const res = await fetch(`${url}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "prompt-guard", messages: [{ role: "user", content: text }], max_tokens: 32, temperature: 0 }),
-    signal,
-  });
-  if (!res.ok) { await res.body?.cancel(); throw new Error(`the prompt checker answered ${res.status}`); }
-  const j = (await res.json()) as { choices?: { message?: { content?: unknown } }[] };
-  const v = readVerdict(String(j.choices?.[0]?.message?.content ?? ""), text);
-  if (v === null) throw new Error("the prompt checker gave no verdict");
-  return v;
+/** One text, read as written and (when it is Finglish) converted as well. */
+function piecesOf(text: string): { parts: string[]; converted: string[]; truncated: boolean } {
+  const parts = partsOf(text);
+  const converted: string[] = [];
+  for (const p of parts) {
+    const fa = toPersianScript(p);
+    if (fa) converted.push(fa);
+  }
+  return { parts, converted, truncated: parts.length > 1 };
 }
 
-/** Whether anything the person wrote in this request asks for violence; `text`
- *  is the keyed hash of what did. */
-export async function checkPrompt(tenant: string, json: Record<string, unknown>): Promise<{ violent: false } | { violent: true; text: string }> {
-  const url = promptGuardUrl();
-  if (!url) return { violent: false };
+/** Whether anything the person wrote in this request asks for violence. */
+export async function checkPrompt(tenant: string, json: Record<string, unknown>): Promise<GuardVerdict> {
+  if (!promptGuardKey()) return { level: "none" };
   const todo: { id: string; text: string }[] = [];
+  const rest: { id: string; text: string }[] = [];
   for (const text of personTexts(json)) {
-    const id = crypto.createHmac("sha256", salt).update(`${tenant}\0${text}`).digest("base64");
+    const id = idOf(tenant, text);
     const known = verdicts.get(id);
-    if (known) return { violent: true, text: id };
-    if (known === undefined && (unread.get(id) ?? 0) <= Date.now() && todo.length < TEXTS && !todo.some((t) => t.id === id)) todo.push({ id, text });
+    if (known?.level === "block" || known?.level === "record") return known;
+    if (!known && (unread.get(id) ?? 0) <= Date.now() && !todo.some((t) => t.id === id)) (todo.length < TEXTS ? todo : rest).push({ id, text });
   }
-  if (!todo.length) return { violent: false };
+  // More new texts than are read one by one (a message in many pieces, a history brought along) are read as one
+  // long text, each on its own lines; found clean, each is known.
+  if (rest.length) {
+    const text = rest.map((r) => r.text).reverse().join("\n");
+    todo.push({ id: idOf(tenant, text), text });
+  }
+  if (!todo.length) return { level: "none" };
+
+  // Every piece of every text in as few requests as the input limit allows.
+  const pieces = todo.map((t) => piecesOf(t.text));
+  const flat: { at: number; text: string; converted: boolean }[] = [];
+  pieces.forEach((p, at) => {
+    for (const text of p.parts) flat.push({ at, text, converted: false });
+    for (const text of p.converted) flat.push({ at, text, converted: true });
+  });
   const signal = AbortSignal.timeout(GUARD_BUDGET_MS);
-  const got = await Promise.allSettled(todo.map(async ({ id, text }) => {
-    const parts = await Promise.allSettled(partsOf(text).map((p) => ask(url, p, signal)));
-    const violent = parts.some((p) => p.status === "fulfilled" && p.value);
-    const failed = parts.find((p) => p.status === "rejected");
-    if (!violent && failed) {
+  const asked = await Promise.allSettled(
+    Array.from({ length: Math.ceil(flat.length / INPUTS) }, (_, i) => flat.slice(i * INPUTS, (i + 1) * INPUTS)).map(async (batch) => ({
+      batch,
+      got: await moderate(batch.map((b) => b.text), signal),
+    })),
+  );
+  const failed = asked.filter((a) => a.status === "rejected").length;
+  if (failed) opsLog("error", "gateway.prompt_guard_failed", { tenant, count: failed, reason: String((asked.find((a) => a.status === "rejected") as PromiseRejectedResult | undefined)?.reason).slice(0, 120) });
+
+  // Per text: the worst of what was read as written, and the worst of its conversion, kept apart,
+  // because a conversion may record but never block.
+  const said = todo.map(() => ({ own: NONE, fa: NONE, model: "", read: false }));
+  for (const a of asked) {
+    if (a.status !== "fulfilled") continue;
+    a.value.batch.forEach((b, i) => {
+      const s = a.value.got.scores[i]!;
+      const row = said[b.at]!;
+      row.read = true;
+      row.model ||= a.value.got.model;
+      if (b.converted) row.fa = worst(row.fa, s);
+      else row.own = worst(row.own, s);
+    });
+  }
+
+  const out: GuardVerdict[] = todo.map((t, i) => {
+    const row = said[i]!;
+    if (!row.read) {
       if (unread.size >= REMEMBER) unread.clear();
-      unread.set(id, Date.now() + UNREAD_MS);
-      throw (failed as PromiseRejectedResult).reason;
+      unread.set(t.id, Date.now() + UNREAD_MS);
+      return { level: "none", unchecked: true, text: t.id };
     }
-    remember(id, violent);
-    return violent;
-  }));
-  const failed = got.filter((g) => g.status === "rejected").length;
-  if (failed) opsLog("error", "gateway.prompt_guard_failed", { tenant, count: failed });
-  const bad = got.findIndex((g) => g.status === "fulfilled" && g.value);
-  return bad < 0 ? { violent: false } : { violent: true, text: todo[bad]!.id };
+    const own = levelOf(row.own);
+    const fa = levelOf(row.fa);
+    // The conversion's own hit can only ever record.
+    const v: GuardVerdict =
+      own.level !== "none" || fa.level === "none"
+        ? { level: own.level, category: own.category, scores: row.own }
+        : { level: "record", category: fa.category, scores: row.fa, converted: true };
+    const full: GuardVerdict = { ...v, text: t.id, truncated: pieces[i]!.truncated || undefined, model: row.model };
+    remember(t.id, full);
+    return full;
+  });
+  // Found clean as one long text, each of the texts joined into it is known clean.
+  const joined = rest.length ? out.at(-1) : undefined;
+  if (joined && joined.level === "none" && !joined.unchecked) for (const r of rest) remember(r.id, { level: "none" });
+
+  return out.find((v) => v.level === "block") ?? out.find((v) => v.level === "record") ?? out.find((v) => v.unchecked) ?? { level: "none" };
 }
 
 const flagged = new Set<string>();
@@ -181,4 +322,4 @@ export function newFlag(text: string, key: string, action: string): boolean {
 
 export const PROMPT_BLOCKED = "This request was not sent: it looks like it asks for help with violence, which this service does not allow. If that is a mistake, go back to before this message (/rewind in Claude Code) or start a new conversation, and say it another way.";
 
-export function resetPromptGuardForTests(): void { verdicts.clear(); unread.clear(); flagged.clear(); }
+export function resetPromptGuardForTests(): void { verdicts.clear(); unread.clear(); flagged.clear(); minute = 0; spent = 0; }
