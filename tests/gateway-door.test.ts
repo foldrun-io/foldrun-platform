@@ -4999,6 +4999,48 @@ test("Messages validates dated tools, names and beta headers before routing or d
   }
 });
 
+test("Claude Code's own system prompt only: added text stays here, a replaced prompt is refused, a switch turns it off", async () => {
+  const at = new Date().toISOString();
+  const base = [{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: at, updatedBy: "owner" }];
+  const own = "IMPORTANT: Assist with authorized security testing. Give a recommendation: give a recommendation, not an exhaustive survey";
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_own", { id: "kown" });
+  const send = (url: string, text: string, ua = "claude-cli/2.1.358 (external, cli)") => fetch(`${url}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": ua, "x-api-key": "mda_own" },
+    body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." }, { type: "text", text }], tools: ["Bash", "Read"].map((name) => ({ name, input_schema: { type: "object" } })), messages: [{ role: "user", content: "hi" }] }),
+  });
+  writeSettingsFile(base);
+  await loadSettings();
+  try {
+    await withDoor({ balance: 100 }, table, async ({ url, up }) => {
+      const sent = () => JSON.stringify(up.seen.at(-1));
+      let r = await send(url, `${own}\n\nADDED words`);
+      await r.text();
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("foldrun-system-prompt"), "default");
+      assert.ok(sent().includes("exhaustive survey") && !sent().includes("ADDED"), "only Claude Code's own");
+      const before = up.seen.length;
+      r = await send(url, "You are a cat");
+      assert.equal(r.status, 400);
+      assert.match(await r.text(), /system_prompt_not_accepted/);
+      assert.equal(up.seen.length, before, "nothing of it reached the provider");
+      r = await send(url, "You are a cat", "claude-cli/2.1.358 (external, sdk-ts)");
+      await r.text();
+      assert.equal(r.status, 200, "an Agent SDK app has a prompt of its own");
+      writeSettingsFile([...base, { key: "gateway.claude_default_prompt_only", value: false, version: 1, updatedAt: at, updatedBy: "owner" }]);
+      await loadSettings();
+      r = await send(url, `${own}\n\nADDED words`);
+      await r.text();
+      assert.equal(r.headers.get("foldrun-system-prompt"), null);
+      assert.ok(sent().includes("ADDED"));
+    });
+  } finally {
+    writeSettingsFile([]);
+    await loadSettings();
+  }
+});
+
 test("a violent prompt is not sent in block mode, is sent in record mode, and a refusal is logged with its category", async () => {
   const { resetPromptGuardForTests, PROMPT_BLOCKED } = await import("../src/prompt-guard.ts");
   const checker = http.createServer((req, res) => {

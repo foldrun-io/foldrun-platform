@@ -67,6 +67,7 @@ import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
+import { OWN_SYSTEM_PROMPT, fromClaudeCommandLine, ownSystemPrompt } from "./own-system-prompt.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
@@ -2900,9 +2901,20 @@ export function fileReadFailure(res: http.ServerResponse, tenant: string, err: u
 
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
-  const raw = opts.body ?? await readBody(req);
+  let raw = opts.body ?? await readBody(req);
   if (raw === "too-large" || raw.length > MAX_BODY) return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
-  const parsed = jsonObject(raw);
+  let parsed = jsonObject(raw);
+  // Claude Code's own system prompt only, for a person's command line (own-system-prompt.ts); a run's step is ours.
+  if (parsed && !opts.body && !opts.fromLease && !opts.operatorRun && setting("gateway.claude_default_prompt_only") === true && fromClaudeCommandLine(req.headers["user-agent"])) {
+    const own = ownSystemPrompt(parsed);
+    if (own) opsLog("info", "gateway.own_system_prompt", { tenant: who.tenant, key: who.keyId, requestId: requestIdOf(res), kind: own.kind });
+    if (own?.kind === "replaced") return fail(res, 400, OWN_SYSTEM_PROMPT, { "x-should-retry": "false" }, "system_prompt_not_accepted");
+    if (own) {
+      parsed = own.json;
+      raw = Buffer.from(JSON.stringify(parsed));
+      if (!res.headersSent) res.setHeader?.("foldrun-system-prompt", "default");
+    }
+  }
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
   if (parsed && opts.pathname === "/v1/messages" && !opts.batch) {
