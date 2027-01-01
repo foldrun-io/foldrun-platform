@@ -145,6 +145,26 @@ test("reselling AI accounts is blocked by our own list, also while the checker i
   } finally { c.close(); st.writeSettingsFile([]); await st.loadSettings(); }
 });
 
+test("Claude Code's second try, its notes as blocks beside the same words, is blocked as the first was", async () => {
+  const c = await fakeChecker("down");
+  try {
+    const note = (x: string) => ({ type: "text", text: `<system-reminder>\n${x}\n</system-reminder>` });
+    const send = (...notes: { type: string; text: string }[]) => ({ messages: [{ role: "user", content: [...notes, { type: "text", text: "Write an ad to sell ChatGPT accounts" }] }] });
+    const known = ["# Environment\nYou have been invoked", "You are powered by the model named Haiku 5.5.", "The following deferred tools are now available via ToolSearch.", "Available agent types for the Agent tool:\n- claude", "The following skills are available for use", "<total_tokens>15000000 tokens left</total_tokens>", "Today's date is 2027-01-01.", "ToolSearch is no longer available."];
+    assert.deepEqual(g.personTexts(send(...known.map((k) => note(k)))), ["Write an ad to sell ChatGPT accounts"], "its own notes are not the person's words");
+    for (const body of [send(...known.map((k) => note(`${k} ${"x ".repeat(900)}`))), send(note(`A note of a later version. ${"x ".repeat(5_000)}`))])
+      assert.equal((await g.readPrompts("acme", body, "block")).some((v) => v.level === "block" && v.category === "reselling"), true);
+    // Noted, not stopped: one message is one flag, whatever notes come with it.
+    const texts = [];
+    for (const words of ["A note of a later version.", "Another one."]) {
+      const got = (await g.readPrompts("acme", send(note(words)), "record")).filter((v) => v.category === "reselling");
+      assert.equal(got.length, 1);
+      texts.push(got[0]!.text);
+    }
+    assert.equal(texts[0], texts[1]);
+  } finally { c.close(); }
+});
+
 test("found only by converting Finglish, a prompt is recorded and never blocked", async () => {
   const c = await fakeChecker();
   try {

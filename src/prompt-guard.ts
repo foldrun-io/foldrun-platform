@@ -118,25 +118,39 @@ export const namesHarm = (text: string): boolean => HARM.test(plain(text));
 /** What the person wrote, newest first: the text of each user message, without the
  *  notes Claude Code adds. One message is one text: split over its blocks, each
  *  half of a request can read as harmless (Codex). */
-export function personTexts(json: Record<string, unknown>): string[] {
-  const out: string[] = [];
+export const personTexts = (json: Record<string, unknown>): string[] => personMessages(json).map((m) => m.text);
+
+/** The same, each with its words alone: without any note, known or not. Refused once, Claude Code sends the same
+ *  words again with ten thousand characters of its notes as text blocks beside them, and a note of a later version
+ *  must not make a short ask look like a long text (dev, 1 Jan 2027: the second try went through). */
+function personMessages(json: Record<string, unknown>): { text: string; words: string }[] {
+  const out: { text: string; words: string }[] = [];
   for (const m of Array.isArray(json.messages) ? (json.messages as Record<string, unknown>[]) : []) {
     if (m?.role !== "user") continue;
     const blocks = typeof m.content === "string" ? [{ type: "text", text: m.content }] : Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : [];
-    const said: string[] = [];
+    const said: string[] = [], words: string[] = [];
     for (const b of blocks) {
       if (b?.type !== "text" || typeof b.text !== "string") continue;
       // Only a block that is a note from end to end is left out: a person can type the tag too.
       const t = b.text.trim();
-      if (!t || /^<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>$/.test(t) && CLIENT_NOTE.test(t)) continue;
+      const note = /^<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>$/.test(t);
+      if (!t || (note && CLIENT_NOTE.test(t))) continue;
       said.push(t);
+      if (!note) words.push(t);
     }
-    if (said.length) out.push(said.join("\n"));
+    if (said.length) out.push({ text: said.join("\n"), words: (words.length ? words : said).join("\n") });
   }
   return out.reverse();
 }
 /** How Claude Code's own notes open (2.1.358). Any other is read as the person's. */
-const CLIENT_NOTE = /^<system-reminder>\s*(?:Codebase and user instructions are shown below|Attribution for git commits|As you answer the user's questions|The following skills are available|Auto-memory is shown below)/;
+const CLIENT_NOTE = new RegExp(`^<system-reminder>\\s*(?:${[
+  "Codebase and user instructions are shown below", "Attribution for git commits", "As you answer the user's questions",
+  "The following skills are available", "Auto-memory is shown below",
+  // The older form, where what is otherwise a system message comes as blocks beside the person's words.
+  "# Environment\\n", "You are powered by the model named", "The following deferred tools are now available",
+  "Available agent types for the Agent tool", "<total_tokens>\\d+ tokens left</total_tokens>", "Today's date is \\d",
+  "ToolSearch is no longer available", "# MCP Server Instructions",
+].join("|")})`);
 
 /** The parts of a text the checker reads: its start, its end, and the line round what the list found, at the
  *  ends too: one bad line among a page of code reads as code (measured, Persian above all). */
@@ -321,13 +335,15 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
   const todo: { id: string; text: string }[] = [];
   const rest: { id: string; text: string }[] = [];
   const found: GuardVerdict[] = [];
-  const texts = personTexts(json);
+  const messages = personMessages(json);
+  const texts = messages.map((m) => m.text);
   // Reselling AI accounts: our own list, read here, so it also works while the checker is down.
   const resell = resellMode();
-  if (resell !== "off") for (const text of texts) {
-    const asks = resellAsk(text);
+  if (resell !== "off") for (const { text, words } of messages) {
+    const alone = resellAsk(words);
+    const asks = alone === "ask" || words === text ? alone : resellAsk(text) ?? alone;
     if (!asks) continue;
-    const v: GuardVerdict = { level: asks === "ask" && resell === "block" ? "block" : "record", category: "reselling", text: idOf(tenant, `resell\0${text}`) };
+    const v: GuardVerdict = { level: asks === "ask" && resell === "block" ? "block" : "record", category: "reselling", text: idOf(tenant, `resell\0${alone ? words : text}`) };
     if (v.level === "block" && mode === "block") return [v];
     found.push(v);
   }
