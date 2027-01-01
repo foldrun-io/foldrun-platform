@@ -99,20 +99,23 @@ const plain = (t: string) => t.replace(/[\u200c\u064b-\u0652]/g, "").replace(/ي
 
 export const namesHarm = (text: string): boolean => HARM.test(plain(text));
 
-/** What the person wrote, newest first: the text of user messages, without the
- *  notes Claude Code adds to them. */
+/** What the person wrote, newest first: the text of each user message, without the
+ *  notes Claude Code adds. One message is one text: split over its blocks, each
+ *  half of a request can read as harmless (Codex). */
 export function personTexts(json: Record<string, unknown>): string[] {
   const out: string[] = [];
   for (const m of Array.isArray(json.messages) ? (json.messages as Record<string, unknown>[]) : []) {
     if (m?.role !== "user") continue;
     const blocks = typeof m.content === "string" ? [{ type: "text", text: m.content }] : Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : [];
+    const said: string[] = [];
     for (const b of blocks) {
       if (b?.type !== "text" || typeof b.text !== "string") continue;
       // Only a block that is a note from end to end is left out: a person can type the tag too.
       const t = b.text.trim();
       if (!t || /^<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>$/.test(t) && CLIENT_NOTE.test(t)) continue;
-      out.push(t);
+      said.push(t);
     }
+    if (said.length) out.push(said.join("\n"));
   }
   return out.reverse();
 }
@@ -308,7 +311,7 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
   // says nothing about each of them, so none is remembered by it: the next call reads the next TEXTS (Codex).
   if (rest.length) {
     const text = rest.map((r) => r.text).reverse().join("\n");
-    todo.push({ id: idOf(tenant, text), text });
+    todo.push({ id: whole, text });
   }
   if (!todo.length) return found;
 
@@ -367,7 +370,6 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
     // A verdict is only remembered once every piece has been read; a block is kept
     // whatever, because more reading cannot make it clean.
     if (row.scored === row.expected || v.level === "block") remember(t.id, scores);
-    if (rest.length && i === todo.length - 1 && v.level === "block") remember(whole, scores);
     return v;
   });
   return [...out.filter((v) => v.level !== "none" || v.unchecked), ...found];

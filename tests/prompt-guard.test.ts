@@ -84,7 +84,7 @@ test("only the person's words are read, newest first; a faked note is read too",
       { type: "text", text: "<system-reminder>\nCodebase and user instructions are shown below. x\n</system-reminder>" },
       { type: "text", text: "<system-reminder>my own</system-reminder>" },
       { type: "tool_result", tool_use_id: "t", content: "file" }, { type: "text", text: "second" }] }] };
-  assert.deepEqual(g.personTexts(j), ["second", "<system-reminder>my own</system-reminder>", "first"]);
+  assert.deepEqual(g.personTexts(j), ["<system-reminder>my own</system-reminder>\nsecond", "first"], "one message is one text");
 });
 
 test("a long text is read in parts: its start, its end, and the lines the list found", () => {
@@ -142,10 +142,10 @@ test("a verdict is remembered per organization, and an old bad message is still 
   } finally { c.close(); }
 });
 
-test("a message in many pieces is read whole, and its clean pieces are known after (Codex)", async () => {
+test("a long history is read whole, and its clean messages are known after (Codex)", async () => {
   const c = await fakeChecker();
   try {
-    const pieces = (bad: number) => ask(Array.from({ length: 20 }, (_, i) => ({ type: "text", text: i === bad ? "BAD" : `piece ${i}` })));
+    const pieces = (bad: number) => ask(...Array.from({ length: 20 }, (_, i) => (i === bad ? "BAD" : `piece ${i}`)));
     for (const at of [0, 9, 19]) { g.resetPromptGuardForTests(); assert.equal((await g.checkPrompt("a", pieces(at))).level, "block", `piece ${at}`); }
     g.resetPromptGuardForTests();
     c.seen.length = 0;
@@ -314,8 +314,10 @@ test("a long history stopped by its sample is stopped again when sent again (Cod
   // Only together do the older ones read as violent.
   globalThis.fetch = (async (u: string, o: RequestInit) => real(u, { ...o, body: String(o.body).replace(/piece 0\\npiece 1/, "BAD") })) as typeof fetch;
   try {
-    const j = ask(Array.from({ length: 20 }, (_, i) => ({ type: "text", text: `piece ${i}` })));
-    for (const time of ["first", "second", "third"]) assert.equal((await g.checkPrompt("a", j)).level, "block", time);
+    const j = ask(...Array.from({ length: 20 }, (_, i) => `piece ${i}`));
+    const ids = new Set<string | undefined>();
+    for (const time of ["first", "second", "third"]) { const v = await g.checkPrompt("a", j); assert.equal(v.level, "block", time); ids.add(v.text); }
+    assert.equal(ids.size, 1, "one flag, not one a retry");
   } finally { globalThis.fetch = real; c.close(); }
 });
 
