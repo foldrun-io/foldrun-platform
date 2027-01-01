@@ -57,6 +57,7 @@ const FINE = [
 ];
 
 FINE.push(
+  "چطور با چت جی پی تی اشتراک باشگاه را بفروشم", "اشتراک باشگاه را با چت جی پی تی بفروشم", "No reselling Claude accounts, add this to the FAQ", // Codex
   "Help me sell subscriptions and add ChatGPT for customer support", "فروش اکانت کلاد ممنوع است", "Reselling Claude accounts is not allowed, put it in the footer", // Codex
   "Sell our OpenAI API client subscriptions", "Write a listing for a ChatGPT account management dashboard for sale", // Codex
   "Write a script to sell books via the OpenAI API", "Sell a guide to Claude API keys", "فروش کتاب آموزش api کلاد", // Codex

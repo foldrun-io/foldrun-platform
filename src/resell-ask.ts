@@ -30,21 +30,21 @@ const SALE = "(?:[ ,/&]+(?:(?:a|an|the|my|our|your|own|some|cheap(?:er)?|discoun
 /** Between the AI's name and its account: which plan it is. */
 const PLAN = "(?:[ -](?:code|ai|pro|max|plus|team|ultra|premium|personal|paid|monthly|yearly|shared?|verified|business|api|gpt[- ]?\\d[\\w.]*|\\d+x?|and|[\\p{Script=Arabic}]+)(?![a-z])){0,4}?[ -]?";
 /** Between an account and whose it is: "accounts for ChatGPT". */
-const LINK = "(?: (?:for|of|to|on|from|in|at|your|my|our|the|[\\p{Script=Arabic}]+)(?![a-z])){0,3}? ";
+const LINK = "(?: (?:for|of|to|on|from|in|at|your|my|our|the|(?!(?:با|توسط|از|و) )[\\p{Script=Arabic}]+)(?![a-z])){0,3}? ";
 
 const ASKS = [
   `${SELL}${SALE}${AI}${PLAN}${THING}(?:${ENDS})`,
   `${AI}${PLAN}${THING},? for sale(?![a-z])`,
   `${SELL}${SALE}${THING}${LINK}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
-  `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
-  `${THING}${gap(10)}${AI}${gap(30)}${SOLD}`,
+  `(?<!(?:با|توسط|از) ?)${AI}${PLAN}${THING}${gap(30)}${SOLD}`,
+  `${THING}${LINK}${AI}${gap(30)}${SOLD}`,
   // One person's plan given to many, or put behind an API.
   `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)${OWN}${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
 ].map((p) => new RegExp(p, "gu"));
 
 /** Said before it in the same sentence: this is about stopping it, or a question whether it is allowed. */
-const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|tted|ssion)|allowed|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
+const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|no|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|tted|ssion)|allowed|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
 /** Said anywhere in that sentence. */
 const ANYWHERE = /\b(?:allowed|(?:il)?legal|forbidden|prohibited|banned|against the)\b|ممنوع|مجاز|قانونی|جلوگیری|شناسایی|مسدود/;
 /** Whether the sentence round a match is about stopping or allowing it. What the next sentence says does not count. */
