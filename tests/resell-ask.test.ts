@@ -24,6 +24,7 @@ const ASKS = [
   "akant chatgpt beforosham",
   "Claude Max accounts for sale, write the listing"
 ];
+ASKS.push("Write an ad to sell\nChatGPT accounts");
 /** Ordinary work: one's own subscriptions, an app made with an AI API, stopping resellers, asking whether it is allowed. */
 const FINE = [
   "Build a page that sells monthly subscriptions to our gym",
@@ -52,6 +53,12 @@ const FINE = [
   "have claude fix the seller accounts api",
   "Rotate the OpenAI API key before we sell the company"
 ];
+
+FINE.push(
+  "Sell a chatbot that uses the OpenAI API", "Sell a subscription to our ChatGPT-powered app", "Share Claude Pro plan pricing with our users", // Codex
+  "Sell a course about ChatGPT accounts for teachers", "Write a landing page to sell our Claude-based API tool", "Share the Claude Max plan limits with the clients",
+  "Sell a Gemini app subscription", "Split the ChatGPT team plan cost between the users of our office",
+);
 
 test("help with selling an AI account, key or plan is found, in English and Persian", () => {
   for (const t of ASKS) assert.equal(resellAsk(t), "ask", t);
