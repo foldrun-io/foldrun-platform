@@ -14,8 +14,8 @@ const READ = 4_000;
 const AI = "(?:claude(?: code)?|anthropic|chat ?gpt|open ?ai|gpt[- ]?\\d[\\w.]*|gemini|copilot|midjourney|perplexity|grok|کلاد|کلود ?کد|انتروپیک|آنتروپیک|(?:چت ?)?جی ?پی ?تی|جمینای|جمنای|اوپن ?ای ?آی)(?:'s)?(?![- ]?(?:powered|based|driven|apps?\\b|(?:chat ?)?bots?\\b|plugins?|extensions?|wrappers?|courses?|integrations?))";
 const THING = "(?<![a-z])(?:subscriptions?|accounts?|api(?: ?keys?| access| credits?| tokens?)?|keys?|seats?|log-?ins?|tokens|credits|quota|(?:pro|max|plus|team|ultra)(?: plans?)?|plans?|eshterak|akant|(?:اشتراک|اکانت|حساب|کلید|توکن|کردیت|ای ?پی ?آی)(?: ?ها(?:ی|یی|یم|یمان)?|م|ی)?)(?![\\p{L}\\p{N}])";
 const SELL = "(?<![\\p{L}\\p{N}])(?:re-?sell(?:ing|ers?|s)?|sell(?:ing|ers?|s)?|rent(?:ing)? out|sublet(?:ting)?|(?:bazar ?)?(?:foroosh|forosh|ferosh)|(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره)(?![\\p{L}\\p{N}])";
-/** The same where the verb comes last, as in Persian; English says "for sale" there. */
-const SOLD = "(?:(?<![\\p{L}\\p{N}])for sale|(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p{L}\\p{N}])(?:(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره))(?![\\p{L}\\p{N}])";
+/** The same where the verb comes last, as in Persian. */
+const SOLD = "(?:(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p{L}\\p{N}])(?:(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره))(?![\\p{L}\\p{N}])";
 /** What may stand between two of them: a few words, none of which say that the AI is only what something is made with. */
 const gap = (n: number) => `(?:(?!using|uses?\\b|with|built|powered|based|made|that\\b|which\\b|through my|apps?\\b|(?:chat ?)?bots?\\b|plugins?|wrappers?|integrations?|extensions?|software|saas|courses?|templates?|tools?\\b|websites?|استفاده|ساخته)[^.\\n!?؟]){0,${n}}?`;
 /** The account, key or plan must itself be what is sold or shared: in English no other noun may follow it ("API
@@ -27,9 +27,12 @@ const OWN = "(?: (?:out|up|a|an|the|this|that|my|our|your|one|single|own|persona
 /** Between "sell" and the account, in English only words about the account itself: "sell books via the OpenAI API" sells
  *  books. Persian words pass, but those that say the AI is only what something is made with. */
 const SALE = "(?:[ ,/&]+(?:(?:a|an|the|my|our|your|own|some|cheap(?:er)?|discount(?:ed)?|shared?|verified|premium|personal|private|used|old|new|unlimited|official|original|monthly|yearly|paid|pro|plus|max|team|ai|access|to|for|of|and|or|both|other|these|those|claude|anthropic|chatgpt|openai|gemini|copilot|grok|perplexity|midjourney|accounts?|subscriptions?|keys?|plans?)(?![a-z])|(?!استفاده|ساخته|درباره|آموزش|کتاب|دوره)[\\p{Script=Arabic}\\d]+)){0,7}?[ ,/&]+";
+/** Between the AI's name and its account: which plan it is. */
+const PLAN = "(?:[ -](?:code|ai|pro|max|plus|team|ultra|premium|personal|paid|monthly|yearly|shared?|verified|business|api|gpt[- ]?\\d[\\w.]*|\\d+x?|and|[\\p{Script=Arabic}]+)(?![a-z])){0,4}?[ -]?";
 
 const ASKS = [
-  `${SELL}${SALE}${AI}${gap(15)}${THING}(?:${ENDS})`,
+  `${SELL}${SALE}${AI}${PLAN}${THING}(?:${ENDS})`,
+  `${AI}${PLAN}${THING},? for sale(?![a-z])`,
   `${SELL}${SALE}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
   `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
@@ -38,7 +41,7 @@ const ASKS = [
   `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)${OWN}${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
 ].map((p) => new RegExp(p, "gu"));
 
-const ABOUT_IT = /detect|prevent|block|\bstop|avoid|against|forbid|prohibit|allowed|\blegal|polic(?:y|ies)|\bterms|\brules?\b|don'?t|do not|never|abuse|\bban|filter|\bflag|moderat|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|permi(?:tted|ssion)|is it (?:ok|okay|fine|safe|possible)|(?<!how )\b(?:can|may) (?:i|we|you|people|someone|anyone) (?:re-?)?(?:sell|share|rent)|آیا/;
+const ABOUT_IT = /detect|prevent|block|\bstop|avoid|against|forbid|prohibit|allowed|\blegal|polic(?:y|ies)|\bterms|\brules?\b|don'?t|do not|never|abuse|\bban(?:s|ned|ning)?\b|filter|\bflag|moderat|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|permi(?:tted|ssion)|is it (?:ok|okay|fine|safe|possible)|(?<!how )\b(?:can|may) (?:i|we|you|people|someone|anyone) (?:re-?)?(?:sell|share|rent)|آیا/;
 /** The sentence round a match: what the next one says does not count. */
 function sentence(t: string, from: number, to: number): string {
   const start = Math.max(...[...".!?؟"].map((c) => t.lastIndexOf(c, from - 1))) + 1;
