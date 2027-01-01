@@ -300,6 +300,14 @@ const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized
  *  operator's log (`upstreamId`). A round of the tool loop answers under its
  *  caller's id. */
 const requestIds = new WeakMap<object, string>();
+/** When a request came in, before its body: what a flag found after its organization was deleted is told by. */
+const beganAt = new WeakMap<http.IncomingMessage, Date>();
+function beginOf(req: http.IncomingMessage): Date {
+  let at = beganAt.get(req);
+  if (!at) beganAt.set(req, (at = new Date()));
+  return at;
+}
+
 function requestIdOf(res: http.ServerResponse): string {
   let id = requestIds.get(res);
   if (!id) {
@@ -1905,13 +1913,13 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
  *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
  *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
  *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
-async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun"): Promise<ToolOutcome & { unsent?: true }> {
+async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun", requestId?: string): Promise<ToolOutcome & { unsent?: true }> {
   const q = { ...(c.options.model ? { model: c.options.model } : {}), maxTokens: c.options.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: c.prompt };
   // A test's runners may answer the second model themselves; the platform's never do (callSecondModel).
   const own = serverToolRunnersFn(who.tenant, who.keyId ?? null).consult;
   const got: Awaited<ReturnType<typeof callSecondModel>> = own
     ? await own(q, { signal }).catch(() => ({ error: "unavailable" as const, maybeCharged: true as const }))
-    : await callSecondModel({ req, who, customer: customer || null, isGone: () => false }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
+    : await callSecondModel({ req, who, customer: customer || null, isGone: () => false, requestId }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
   // A detached debate stores this outcome directly. Keep the same balances
   // and advice as a synchronous refusal (owner, 16 Dec 2026).
   if ("creditError" in got && got.creditError) return { state: "failed", error: got.creditError, usage: zeroUsage("debate"), unsent: true };
@@ -2046,7 +2054,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     // The call's own deadline, never the caller's socket: a 202's work goes on after the caller leaves.
     const signal = AbortSignal.timeout(TOOL_DEADLINE_MS[tool]);
     const work: Promise<ToolOutcome & { unsent?: true }> = (
-      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res))
+      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res), requestIdOf(res))
     ).catch((err) => (opsError("gateway.tool_call_failed", err, { tenant: who.tenant, kind: tool }), { state: "failed" as const, error: { type: "unavailable", message: messageOf("unavailable") }, usage: zeroUsage(tool) }));
     const held = hold.hold ?? null;
     // In the drain's sight from dispatch, not only once detached: a SIGTERM during the wait still waits for it.
@@ -2822,7 +2830,7 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
   if (mode === "off") return false;
   const client = clientOf(req.headers?.["user-agent"]).client;
   const model = typeof json.model === "string" ? logModel(json.model) : null;
-  const since = new Date();
+  const since = beginOf(req);
   const keep = (got: GuardVerdict) => {
     // Unchecked is the checker's trouble, not the person's: it is in the log (gateway.prompt_guard_failed), never a flag.
     if (got.level === "none") return;
@@ -2854,10 +2862,10 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
  *  door or a run (watchCall leaves runs out). */
 function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, requestId?: string): void {
   if (typeof res.once !== "function") return;
-  const since = new Date();
+  const since = beginOf(req);
   res.once("close", () => {
     const seen = observed.get(res);
-    const shape = seen?.shape !== undefined ? seen.shape : seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
+    const shape = seen?.shape !== undefined ? seen.shape : seen?.tap ? callShape({}, seen.tap.result()) : null; // the reply alone: a run's request can be 32 MB
     if (!seen || (shape?.stopReason !== "refusal" && !seen.refused)) return;
     recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape?.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen.model, requestId: requestId ?? requestIdOf(res), upstreamId: seen.upstreamId, since });
   });
@@ -6546,6 +6554,7 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       return resolve({ port: typeof a === "object" && a ? a.port : listenPort, close: stopGatewayDoor });
     }
     const s = http.createServer((req, res) => {
+      beginOf(req);
       keepBodyThroughEdge(req, res);
       // Draining: this response is the connection's last, said so, and the
       // CLIENT (nginx) retires the connection after it — no race (below).
