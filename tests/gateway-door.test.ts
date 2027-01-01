@@ -23,6 +23,7 @@ delete process.env.FOLDRUN_DATABASE_URL;
 const { converseFrame } = await import("./bedrock.test.ts");
 const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
 const door = await import("../src/gateway-door.ts");
+const { publicError } = await import("../src/gateway-boundary.ts");
 const { resetTokenBucketsForTests, takeToken } = await import("../src/cache.ts");
 beforeEach(() => { resetTokenBucketsForTests(); });
 // These tests are about foldrun's models: every account is served on them
@@ -3032,6 +3033,9 @@ test("upstreamReason: Anthropic's wording becomes one of our words; anything unk
   assert.equal(r("thinking: Extra inputs are not permitted"), "thinking");
   assert.equal(door.upstreamReason(400, null, null), "other", "an unreadable body: the status alone");
   assert.equal(door.upstreamReason(429, null, null), "rate_limit");
+  const empty = "[1113][Insufficient balance or no resource package. Please recharge.][20270101115339f7]";
+  assert.equal(door.upstreamReason(429, "rate_limit_error", empty), "billing", "Z.ai's empty account is not a busy model");
+  assert.deepEqual(((e) => [e.status, e.noRetry, /balance|recharge/i.test(e.message)])(publicError({ status: 429, type: "rate_limit_error", message: empty, reason: "billing", claude: false })), [503, true, false]);
   for (const w of door.UPSTREAM_REASONS) assert.match(w, /^[a-z][a-z0-9_-]{0,31}$/, `${w} fits the reason field`);
   assert.deepEqual(door.upstreamError('{"type":"error","error":{"type":"invalid_request_error","message":"x"}}'), { type: "invalid_request_error", message: "x" });
   assert.deepEqual(door.upstreamError("<html>502</html>"), { type: null, message: null });

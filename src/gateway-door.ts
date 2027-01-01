@@ -83,7 +83,7 @@ import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { assertFundedRoute, type FundedRoute } from "./funded-route.ts";
 import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
-import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting, type ClaudeRoute } from "./settings.ts";
+import { claudeRouteOrder, usesBedrockSupply, walletKeySupply, walletBedrockEnabled, platformKeyAllowedFor, setting, type ClaudeRoute } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, teamBrand, type Brand } from "./team-brand.ts";
@@ -2424,7 +2424,7 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
     if ("error" in route) continue;
     // Preflight only. Each queued item re-enters admission with the current grant.
     const asked = namedModel(route.body);
-    if (bedrockEnabled && !usesBedrockSupply(route.provider)) return { status: 503, code: "model_unavailable", message: "that model is not available right now", name: asked ?? undefined };
+    if (bedrockEnabled && !usesBedrockSupply(route.provider) && !walletKeySupply(route.provider)) return { status: 503, code: "model_unavailable", message: "that model is not available right now", name: asked ?? undefined };
     const funded = bedrockEnabled;
     const metered = funded ? !!customer || !!who.requireCustomer : route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
       && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
@@ -3578,7 +3578,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Other families on Bedrock are named by their approved bedrock/ IDs.
   const walletRouting = walletBedrockEnabled();
   const managedWallet = walletRouting && managedBedrock();
-  if (walletRouting && pathname === "/v1/messages" && !usesBedrockSupply(provider) && !(opts.operatorRun && !opts.operatorMetered)) {
+  if (walletRouting && pathname === "/v1/messages" && !usesBedrockSupply(provider) && !walletKeySupply(provider) && !(opts.operatorRun && !opts.operatorMetered)) {
     return fail(res, 503, "that model is not available right now", { [UNSENT]: "1", "x-should-retry": "false" }, "model_unavailable");
   }
   // One wallet's rules hold with wallet inference on Bedrock off as well, and
@@ -5169,6 +5169,9 @@ export function upstreamReason(status: number, type: string | null | undefined, 
   // A subscription credential used outside Claude Code: its own words, whatever
   // status it came with.
   if (/only authori[sz]ed for use with Claude Code/i.test(m)) return "not_claude_code";
+  // Z.ai's empty account is a 429 rate_limit_error, "[1113][Insufficient
+  // balance or no resource package. Please recharge.]": foldrun's bill, which no retry pays.
+  if (/insufficient balance or no resource package/i.test(m)) return "billing";
   // The provider's own type and status come before any word in the message
   // (Codex review, 19 Nov 2026): a rate limit that names "image" is a rate
   // limit.

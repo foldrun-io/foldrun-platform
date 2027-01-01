@@ -19,7 +19,7 @@ import { processState } from "../../foldrun-core/src/process-state.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { claudeRouteOrder, paidClaudeRoutes, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { claudeRouteOrder, paidClaudeRoutes, usesBedrockSupply, walletKeySupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, listedPrice, offeredProviders, priceProblem } from "./model-gateway.ts";
@@ -375,7 +375,7 @@ function nonPoolCredentialSet(provider: SupplyProviderName): boolean {
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
   // inventory names approved models. The door checks its own invoke
   // capability and pod identity before listing or calling them.
-  if (walletBedrockEnabled() && managedBedrock() && !usesBedrockSupply(provider)) return false;
+  if (walletBedrockEnabled() && managedBedrock() && !usesBedrockSupply(provider) && !walletKeySupply(provider)) return false;
   if (provider === "bedrock") return bedrockInvokeEnabled() && (managedBedrock() ? offers().some(o => o.provider === provider) : Object.keys(supplyTiers("bedrock")).length > 0);
   if (provider === "anthropic" && walletBedrockEnabled() && bedrockInvokeEnabled() && offers().some(o => o.provider === provider)) return true;
   if (supplyKeySet(provider)) return true;
@@ -893,7 +893,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     // A step the subscription's credits may pay goes on a login, whatever
     // top-up could reach.
     const onCredits = claudeTerms === "credits" && p.provider === "anthropic" && apiCovers[i] === true;
-    const walletReady = (!managed && !p.provisional) || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
+    const walletReady = ((!managed || walletKeySupply(p.provider)) && !p.provisional) || supply === "login-pool" || supply === "api" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
     // A pool-first organization outside the managed rule (the lever's) pays

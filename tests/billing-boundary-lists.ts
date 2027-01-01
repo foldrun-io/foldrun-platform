@@ -121,6 +121,7 @@ export const BILLING_TESTS = new Set([
   "plan-caps.test.ts",
   "plan-claude-only.test.ts",
   "wallet-only-models.test.ts",
+  "zai-wallet.test.ts",
   "cloud-pays-from-wallet.test.ts",
   "finish-the-step.test.ts",
   "tools-pay-from-credits.test.ts",
