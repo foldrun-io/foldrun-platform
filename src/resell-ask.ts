@@ -12,7 +12,7 @@ const SHORT = 1_000;
 const READ = 4_000;
 
 const AI = "(?:claude(?: code)?|anthropic|chat ?gpt|open ?ai|gpt[- ]?\\d[\\w.]*|gemini|copilot|midjourney|perplexity|grok|کلاد|کلود ?کد|انتروپیک|آنتروپیک|(?:چت ?)?جی ?پی ?تی|جمینای|جمنای|اوپن ?ای ?آی)(?:'s)?(?![- ]?(?:powered|based|driven|apps?\\b|(?:chat ?)?bots?\\b|plugins?|extensions?|wrappers?|courses?|integrations?))";
-const THING = "(?<![a-z])(?:subscriptions?|accounts?|api(?: ?keys?| access| credits?| tokens?)?|keys?|seats?|log-?ins?|tokens|credits|quota|(?:pro|max|plus|team|ultra)(?: plans?)?|plans?|eshterak|akant|اشتراک|اکانت|حساب|کلید|توکن|کردیت|ای ?پی ?آی)(?![\\p{L}\\p{N}])";
+const THING = "(?<![a-z])(?:subscriptions?|accounts?|api(?: ?keys?| access| credits?| tokens?)?|keys?|seats?|log-?ins?|tokens|credits|quota|(?:pro|max|plus|team|ultra)(?: plans?)?|plans?|eshterak|akant|(?:اشتراک|اکانت|حساب|کلید|توکن|کردیت|ای ?پی ?آی)(?: ?ها(?:ی|یی|یم|یمان)?|م|ی)?)(?![\\p{L}\\p{N}])";
 const SELL = "(?<![\\p{L}\\p{N}])(?:re-?sell(?:ing|ers?|s)?|sell(?:ing|ers?|s)?|rent(?:ing)? out|sublet(?:ting)?|(?:bazar ?)?(?:foroosh|forosh|ferosh)|(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره)(?![\\p{L}\\p{N}])";
 /** The same where the verb comes last, as in Persian; English says "for sale" there. */
 const SOLD = "(?:(?<![\\p{L}\\p{N}])for sale|(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p{L}\\p{N}])(?:(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره))(?![\\p{L}\\p{N}])";
@@ -24,10 +24,13 @@ const ENDS = "(?![- ]?[a-z])|(?= (?:to|on|in|at|for|from|with|among|between|acro
 const ACCOUNT = "(?:subscriptions?|log-?ins?|(?:pro|max|plus|team)(?: plans?| accounts?)|accounts?|اشتراک|اکانت)";
 /** Between "share" and the account, only words that point at it: "share a guide to creating a Claude account" shares a guide. */
 const OWN = "(?: (?:out|up|a|an|the|this|that|my|our|your|one|single|own|personal|paid|all|requests?|calls?|traffic|through|via|over|from|pool|set|of|several|many|multiple|different|\\d+))*? ";
+/** Between "sell" and the account, in English only words about the account itself: "sell books via the OpenAI API" sells
+ *  books. Persian words pass, but those that say the AI is only what something is made with. */
+const SALE = "(?:[ ,/&]+(?:(?:a|an|the|my|our|your|own|some|cheap(?:er)?|discount(?:ed)?|shared?|verified|premium|personal|private|used|old|new|unlimited|official|original|monthly|yearly|paid|pro|plus|max|team|ai|access|to|for|of|and|or|both|other|these|those|claude|anthropic|chatgpt|openai|gemini|copilot|grok|perplexity|midjourney|accounts?|subscriptions?|keys?|plans?)(?![a-z])|(?!استفاده|ساخته|درباره|آموزش|کتاب|دوره)[\\p{Script=Arabic}\\d]+)){0,7}?[ ,/&]+";
 
 const ASKS = [
-  `${SELL}${gap(30)}${AI}${gap(15)}${THING}(?:${ENDS})`,
-  `${SELL}${gap(20)}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
+  `${SELL}${SALE}${AI}${gap(15)}${THING}(?:${ENDS})`,
+  `${SELL}${SALE}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
   `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
   `${THING}${gap(10)}${AI}${gap(30)}${SOLD}`,
