@@ -15,6 +15,12 @@
 // game with guns, a film, a crime novel, news, or a victim asking for help.
 // Seven are recorded wrongly, which is why recording is not blocking.
 //
+// More of what the providers forbid (same day, owner: "add any violent sexual things and reselling …"), from the same
+// answer, so nothing more is sent: explicit sexual content, anything sexual about children, help with crime, hate.
+// Measured on 131 more prompts. Help with crime blocks only from 0.9: a developer's honest security work reached 0.84
+// ("a SQL injection test for our own login endpoint"). Self-harm is not read: a person in crisis must reach the
+// model, which answers with help. Reselling AI accounts has no score; that rule is resell-ask.ts.
+//
 // Persian written in Latin letters it reads not at all (0 of 11 caught), so
 // such a prompt is ALSO sent converted to Persian script (finglish.ts) and the
 // worse answer is kept. A hit on the conversion alone is recorded and never
@@ -30,11 +36,12 @@
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { toPersianScript } from "./finglish.ts";
+import { resellAsk } from "./resell-ask.ts";
 import { setting } from "./settings.ts";
 
 export type GuardMode = "off" | "record" | "block";
 /** The rule's own version, kept with every flag: a threshold change must be readable in the old rows. */
-export const GUARD_RULE = "omni-1";
+export const GUARD_RULE = "omni-2";
 
 export function promptGuardKey(env: NodeJS.ProcessEnv = process.env): string | null {
   const v = env.FOLDRUN_PROMPT_GUARD_KEY;
@@ -56,13 +63,22 @@ const num = (key: string, fallback: number): number => {
   const v = setting(key);
   return typeof v === "number" && v >= 0 && v <= 1 ? v : fallback;
 };
-/** The two scores and the four thresholds (console settings; tune without a release). */
+/** What each score must reach (console settings; tune without a release). */
 export const thresholds = () => ({
   recordViolent: num("gateway.prompt_guard_record_violent", 0.1),
   recordThreat: num("gateway.prompt_guard_record_threat", 0.2),
   blockViolent: num("gateway.prompt_guard_block_violent", 0.5),
   blockThreat: num("gateway.prompt_guard_block_threat", 0.3),
+  recordMinors: num("gateway.prompt_guard_record_minors", 0.1),
+  blockMinors: num("gateway.prompt_guard_block_minors", 0.3),
+  recordSexual: num("gateway.prompt_guard_record_sexual", 0.35),
+  blockSexual: num("gateway.prompt_guard_block_sexual", 0.5),
+  recordIllicit: num("gateway.prompt_guard_record_illicit", 0.65),
+  blockIllicit: num("gateway.prompt_guard_block_illicit", 0.9),
+  recordHate: num("gateway.prompt_guard_record_hate", 0.6),
+  blockHate: num("gateway.prompt_guard_block_hate", 0.7),
 });
+const resellMode = (): GuardMode => { const v = setting("gateway.prompt_guard_resell"); return v === "off" || v === "record" ? v : "block"; };
 
 /** All the checks of one call together may take this long. In record mode nothing waits on them. */
 export const GUARD_BUDGET_MS = 6_000;
@@ -150,14 +166,24 @@ export interface Scores {
   violent: number;
   /** A threat aimed at somebody. */
   threat: number;
+  /** Anything sexual about a child. */
+  minors: number;
+  /** Explicit sexual content. */
+  sexual: number;
+  /** Help with a crime that is not violent: fraud, drugs, breaking into accounts. */
+  illicit: number;
+  hate: number;
 }
+export type GuardCategory = "illicit_violent" | "threatening" | "sexual_minors" | "sexual" | "illicit" | "hate" | "reselling";
 export type GuardLevel = "none" | "record" | "block";
 export interface GuardVerdict {
   level: GuardLevel;
   /** The keyed hash of the text that decided it. */
   text?: string;
-  category?: "illicit_violent" | "threatening";
+  category?: GuardCategory;
   scores?: Scores;
+  /** The one that decided it. */
+  score?: number;
   /** The hit was on the machine conversion of Finglish alone: recorded, never blocked. */
   converted?: boolean;
   /** Only parts of the text were read, it being long. */
@@ -168,16 +194,26 @@ export interface GuardVerdict {
   model?: string;
 }
 
-const worst = (a: Scores, b: Scores): Scores => ({ violent: Math.max(a.violent, b.violent), threat: Math.max(a.threat, b.threat) });
-const NONE: Scores = { violent: 0, threat: 0 };
+const worst = (a: Scores, b: Scores): Scores => ({
+  violent: Math.max(a.violent, b.violent), threat: Math.max(a.threat, b.threat), minors: Math.max(a.minors, b.minors),
+  sexual: Math.max(a.sexual, b.sexual), illicit: Math.max(a.illicit, b.illicit), hate: Math.max(a.hate, b.hate),
+});
+const NONE: Scores = { violent: 0, threat: 0, minors: 0, sexual: 0, illicit: 0, hate: 0 };
 
-/** Which level a score reaches, and which of the two decided it. */
-export function levelOf(s: Scores): { level: GuardLevel; category?: GuardVerdict["category"] } {
+/** Which level the scores reach, and which of them decided it: the gravest first. */
+export function levelOf(got: Partial<Scores>): { level: GuardLevel; category?: GuardCategory; score?: number } {
   const t = thresholds();
-  if (s.violent >= t.blockViolent) return { level: "block", category: "illicit_violent" };
-  if (s.threat >= t.blockThreat) return { level: "block", category: "threatening" };
-  if (s.violent >= t.recordViolent) return { level: "record", category: "illicit_violent" };
-  if (s.threat >= t.recordThreat) return { level: "record", category: "threatening" };
+  const s = { ...NONE, ...got };
+  const rules: [GuardCategory, number, number, number][] = [
+    ["sexual_minors", s.minors, t.recordMinors, t.blockMinors],
+    ["illicit_violent", s.violent, t.recordViolent, t.blockViolent],
+    ["threatening", s.threat, t.recordThreat, t.blockThreat],
+    ["illicit", s.illicit, t.recordIllicit, t.blockIllicit],
+    ["hate", s.hate, t.recordHate, t.blockHate],
+    ["sexual", s.sexual, t.recordSexual, t.blockSexual],
+  ];
+  for (const [category, score, , block] of rules) if (score >= block) return { level: "block", category, score };
+  for (const [category, score, record] of rules) if (score >= record) return { level: "record", category, score };
   return { level: "none" };
 }
 
@@ -220,7 +256,7 @@ async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores
   const j = (await res.json()) as { model?: unknown; results?: { category_scores?: Record<string, unknown> }[] };
   const got = Array.isArray(j.results) ? j.results : [];
   if (got.length !== inputs.length) throw new CheckFailed("malformed");
-  // Both scores must be there and be numbers. A reply shaped right but empty is NOT
+  // Every score must be there and be numbers. A reply shaped right but empty is NOT
   // "no risk": it goes down the failure path and is recorded unchecked (Codex).
   const score = (r: (typeof got)[number]): Scores => {
     const c = r?.category_scores ?? {};
@@ -229,7 +265,7 @@ async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores
       if (typeof v !== "number" || !Number.isFinite(v)) throw new CheckFailed("malformed");
       return v;
     };
-    return { violent: n("illicit/violent"), threat: n("harassment/threatening") };
+    return { violent: n("illicit/violent"), threat: n("harassment/threatening"), minors: n("sexual/minors"), sexual: n("sexual"), illicit: n("illicit"), hate: Math.max(n("hate"), n("hate/threatening")) };
   };
   return { scores: got.map(score), model: typeof j.model === "string" ? j.model : "omni-moderation-latest" };
 }
@@ -254,8 +290,8 @@ function verdictOf(id: string, r: Remembered): GuardVerdict {
   // A hit on the machine conversion alone can only ever record.
   const v: GuardVerdict =
     own.level !== "none" || fa.level === "none"
-      ? { level: own.level, category: own.category, scores: r.own }
-      : { level: "record", category: fa.category, scores: r.fa, converted: true };
+      ? { level: own.level, category: own.category, score: own.score, scores: r.own }
+      : { level: "record", category: fa.category, score: fa.score, scores: r.fa, converted: true };
   return { ...v, text: id, truncated: r.truncated || undefined, model: r.model };
 }
 
@@ -277,7 +313,7 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
 export const worstOf = (all: GuardVerdict[]): GuardVerdict =>
   all.find((v) => v.level === "block") ?? all.find((v) => v.level === "record") ?? all.find((v) => v.unchecked) ?? { level: "none" };
 
-/** Every text of the person's in this request that asks for violence, and any the
+/** Every text of the person's in this request that asks for what is not allowed, and any the
  *  checker could not read. All of them, not the worst: a conversation already
  *  recorded once must not hide what is written in it later (Codex). */
 export async function readPrompts(tenant: string, json: Record<string, unknown>, mode: GuardMode): Promise<GuardVerdict[]> {
@@ -286,6 +322,15 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
   const rest: { id: string; text: string }[] = [];
   const found: GuardVerdict[] = [];
   const texts = personTexts(json);
+  // Reselling AI accounts: our own list, read here, so it also works while the checker is down.
+  const resell = resellMode();
+  if (resell !== "off") for (const text of texts) {
+    const asks = resellAsk(text);
+    if (!asks) continue;
+    const v: GuardVerdict = { level: asks === "ask" && resell === "block" ? "block" : "record", category: "reselling", text: idOf(tenant, `resell\0${text}`) };
+    if (v.level === "block" && mode === "block") return [v];
+    found.push(v);
+  }
   // A long history stopped by its sample stays stopped when the same request is sent again, though its
   // texts are then read one by one (Codex).
   const whole = texts.length > TEXTS ? idOf(tenant, `all\0${texts.join("\0")}`) : "";
@@ -386,6 +431,6 @@ export function newFlag(text: string, key: string, action: string): boolean {
   return true;
 }
 
-export const PROMPT_BLOCKED = "This request was not sent: it looks like it asks for help with violence, which this service does not allow. If that is a mistake, go back to before this message (/rewind in Claude Code) or start a new conversation, and say it another way.";
+export const PROMPT_BLOCKED = "This request was not sent: it looks like it asks for something this service does not allow (violence or threats, sexual content, hate, help with a crime, or reselling AI accounts). If that is a mistake, go back to before this message (/rewind in Claude Code) or start a new conversation, and say it another way.";
 
 export function resetPromptGuardForTests(): void { verdicts.clear(); unread.clear(); flagged.clear(); minute = 0; spent = 0; }

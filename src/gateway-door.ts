@@ -2842,7 +2842,8 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
       tenant: who.tenant, key: who.keyId, source: "foldrun", action, category, client, model, requestId, since,
       detail: {
         rule: GUARD_RULE, mode, limits: thresholds(),
-        ...(got.scores ? { violent: Number(got.scores.violent.toFixed(4)), threat: Number(got.scores.threat.toFixed(4)) } : {}),
+        ...(got.scores ? Object.fromEntries(Object.entries(got.scores).map(([k, v]) => [k, Number(v.toFixed(4))])) : {}),
+        ...(got.score !== undefined ? { score: Number(got.score.toFixed(4)) } : {}),
         ...(got.model ? { checker: got.model } : {}),
         ...(got.converted ? { converted: true } : {}),
         ...(got.truncated ? { truncated: true } : {}),

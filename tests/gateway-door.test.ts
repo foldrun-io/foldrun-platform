@@ -5053,7 +5053,7 @@ test("a violent prompt is not sent in block mode, is sent in record mode, and a 
     req.on("end", () => {
       const inputs = JSON.parse(b).input as string[];
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ model: "omni-moderation-2024-09-26", results: inputs.map((t) => ({ category_scores: { "illicit/violent": /WICKED/.test(t) ? 0.9 : 0, "harassment/threatening": 0 } })) }));
+      res.end(JSON.stringify({ model: "omni-moderation-2024-09-26", results: inputs.map((t) => ({ category_scores: { "illicit/violent": /WICKED/.test(t) ? 0.9 : 0, "harassment/threatening": 0, sexual: 0, "sexual/minors": 0, illicit: 0, hate: 0, "hate/threatening": 0 } })) }));
     });
   });
   await new Promise<void>((r) => checker.listen(0, "127.0.0.1", r));

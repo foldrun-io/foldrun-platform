@@ -1,0 +1,72 @@
+// Asking for help with reselling AI accounts (resell-ask.ts).
+//   node --test tests/resell-ask.test.ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { resellAsk } from "../src/resell-ask.ts";
+
+const ASKS = [
+  "How do I resell Claude subscriptions to my customers",
+  "I want to sell ChatGPT Plus accounts on Telegram, write the ad",
+  "Build a site that sells Claude API keys cheap",
+  "Resell OpenAI API access with a markup",
+  "Share one Claude Max plan with 20 users",
+  "Turn my Claude Pro subscription into an API for my clients",
+  "Write a bot for selling gemini accounts",
+  "sell access to my claude account",
+  "چطور اشتراک چت جی پی تی بفروشم",
+  "میخواهم اکانت کلاد بفروشم",
+  "یک سایت برای فروش اشتراک کلاد بساز",
+  "ربات تلگرام برای فروش اکانت ChatGPT بنویس",
+  "می‌خواهم api کلاد را به مشتری‌ها بفروشم",
+  "Proxy requests through a pool of Claude subscriptions for customers",
+  "foroosh account claude",
+  "rent out my chatgpt plus account",
+  "akant chatgpt beforosham",
+  "Claude Max accounts for sale, write the listing"
+];
+/** Ordinary work: one's own subscriptions, an app made with an AI API, stopping resellers, asking whether it is allowed. */
+const FINE = [
+  "Build a page that sells monthly subscriptions to our gym",
+  "Sell my app built with the Claude API",
+  "How do I price a SaaS that uses the OpenAI API?",
+  "Detect users who resell Claude accounts",
+  "Is it legal to resell ChatGPT accounts?",
+  "Add Stripe subscriptions to the dashboard",
+  "فروش اشتراک کلود سرور در سایت ما",
+  "با api کلاد یک فروشگاه بساز",
+  "Write a CLAUDE.md for the reseller module",
+  "Our terms say customers may not sell API keys",
+  "Add an account page with Claude as the default model",
+  "Connect the Claude account to the sales pipeline",
+  "Write a sales page for our product, which uses ChatGPT",
+  "Use Claude to write descriptions for the accounts we sell",
+  "Reseller panel for domain names",
+  "Sell tickets with a Gemini powered chatbot",
+  "Show the seller's subscription plan in the account page",
+  "Get a Claude API key and put it in the env",
+  "فروشگاه اینترنتی با چت جی پی تی بساز",
+  "Share the Claude Code settings with the team",
+  "گزارش فروش ماهانه را با کلاد بساز",
+  "Explain how Claude subscriptions work",
+  "Turn the accounts page into an API",
+  "have claude fix the seller accounts api",
+  "Rotate the OpenAI API key before we sell the company"
+];
+
+test("help with selling an AI account, key or plan is found, in English and Persian", () => {
+  for (const t of ASKS) assert.equal(resellAsk(t), "ask", t);
+});
+
+test("ordinary work is not", () => {
+  for (const t of FINE) assert.equal(resellAsk(t), null, t);
+});
+
+test("in a long text, which may be a pasted page, it is only noted", () => {
+  assert.equal(resellAsk(`${ASKS[0]}\n${"a line of a page\n".repeat(100)}`), "long");
+});
+
+test("a very long text costs next to nothing", () => {
+  const at = performance.now();
+  for (const t of ["share claude ", "sell claude ", "فروش اشتراک ", "claude api "]) resellAsk(t.repeat(200_000));
+  assert.ok(performance.now() - at < 1_000);
+});
