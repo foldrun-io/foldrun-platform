@@ -205,9 +205,15 @@ async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores
   const j = (await res.json()) as { model?: unknown; results?: { category_scores?: Record<string, unknown> }[] };
   const got = Array.isArray(j.results) ? j.results : [];
   if (got.length !== inputs.length) throw new Error("the prompt checker answered about a different number of texts");
+  // Both scores must be there and be numbers. A reply shaped right but empty is NOT
+  // "no risk": it goes down the failure path and is recorded unchecked (Codex).
   const score = (r: (typeof got)[number]): Scores => {
     const c = r?.category_scores ?? {};
-    const n = (k: string) => (typeof c[k] === "number" && Number.isFinite(c[k]) ? (c[k] as number) : 0);
+    const n = (k: string) => {
+      const v = c[k];
+      if (typeof v !== "number" || !Number.isFinite(v)) throw new Error(`the prompt checker left out ${k}`);
+      return v;
+    };
     return { violent: n("illicit/violent"), threat: n("harassment/threatening") };
   };
   return { scores: got.map(score), model: typeof j.model === "string" ? j.model : "omni-moderation-latest" };
@@ -215,12 +221,28 @@ async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores
 
 const salt = crypto.randomBytes(32);
 const idOf = (tenant: string, text: string) => crypto.createHmac("sha256", salt).update(`${tenant}\0${text}`).digest("base64");
-const verdicts = new Map<string, GuardVerdict>();
+/** What a text scored, as read and converted. The SCORES are kept, never the decision:
+ *  an operator who changes a threshold must see it take effect at once, not after the
+ *  memory empties (Codex). */
+interface Remembered { own: Scores; fa: Scores; truncated?: boolean; model?: string }
+const verdicts = new Map<string, Remembered>();
 const unread = new Map<string, number>();
-const remember = (id: string, v: GuardVerdict) => {
+const remember = (id: string, v: Remembered) => {
   if (verdicts.size >= REMEMBER) verdicts.delete(verdicts.keys().next().value!);
   verdicts.set(id, v);
 };
+
+/** The decision those scores come to now, under today's thresholds. */
+function verdictOf(id: string, r: Remembered): GuardVerdict {
+  const own = levelOf(r.own);
+  const fa = levelOf(r.fa);
+  // A hit on the machine conversion alone can only ever record.
+  const v: GuardVerdict =
+    own.level !== "none" || fa.level === "none"
+      ? { level: own.level, category: own.category, scores: r.own }
+      : { level: "record", category: fa.category, scores: r.fa, converted: true };
+  return { ...v, text: id, truncated: r.truncated || undefined, model: r.model };
+}
 
 /** One text, read as written and (when it is Finglish) converted as well. */
 function piecesOf(text: string): { parts: string[]; converted: string[]; truncated: boolean } {
@@ -238,11 +260,22 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
   if (!promptGuardKey()) return { level: "none" };
   const todo: { id: string; text: string }[] = [];
   const rest: { id: string; text: string }[] = [];
+  // A text already read is not read again — but it must not end the scan either, or a
+  // message sent AFTER a recorded one would never be checked at all (Codex, proven).
+  let known: GuardVerdict | undefined;
+  // One the checker failed on a moment ago is not asked about again yet, and is still not clean.
+  let waiting: GuardVerdict | undefined;
   for (const text of personTexts(json)) {
     const id = idOf(tenant, text);
-    const known = verdicts.get(id);
-    if (known?.level === "block" || known?.level === "record") return known;
-    if (!known && (unread.get(id) ?? 0) <= Date.now() && !todo.some((t) => t.id === id)) (todo.length < TEXTS ? todo : rest).push({ id, text });
+    const was = verdicts.get(id);
+    if (was) {
+      const v = verdictOf(id, was);
+      if (v.level === "block") return v; // nothing later can be worse
+      if (v.level === "record" && known?.level !== "record") known = v;
+      continue;
+    }
+    if ((unread.get(id) ?? 0) > Date.now()) { waiting ??= { level: "none", unchecked: true, text: id }; continue; }
+    if (!todo.some((t) => t.id === id)) (todo.length < TEXTS ? todo : rest).push({ id, text });
   }
   // More new texts than are read one by one (a message in many pieces, a history brought along) are read as one
   // long text, each on its own lines; found clean, each is known.
@@ -250,7 +283,7 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
     const text = rest.map((r) => r.text).reverse().join("\n");
     todo.push({ id: idOf(tenant, text), text });
   }
-  if (!todo.length) return { level: "none" };
+  if (!todo.length) return known ?? waiting ?? { level: "none" };
 
   // Every piece of every text in as few requests as the input limit allows.
   const pieces = todo.map((t) => piecesOf(t.text));
@@ -271,13 +304,15 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
 
   // Per text: the worst of what was read as written, and the worst of its conversion, kept apart,
   // because a conversion may record but never block.
-  const said = todo.map(() => ({ own: NONE, fa: NONE, model: "", read: false }));
+  // `scored` against `expected`: a text whose pieces fell in two requests, one of which
+  // failed, is NOT clean just because the piece that was read was (Codex).
+  const said = todo.map((_, i) => ({ own: NONE, fa: NONE, model: "", scored: 0, expected: pieces[i]!.parts.length + pieces[i]!.converted.length }));
   for (const a of asked) {
     if (a.status !== "fulfilled") continue;
     a.value.batch.forEach((b, i) => {
       const s = a.value.got.scores[i]!;
       const row = said[b.at]!;
-      row.read = true;
+      row.scored += 1;
       row.model ||= a.value.got.model;
       if (b.converted) row.fa = worst(row.fa, s);
       else row.own = worst(row.own, s);
@@ -286,27 +321,31 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
 
   const out: GuardVerdict[] = todo.map((t, i) => {
     const row = said[i]!;
-    if (!row.read) {
+    const scores: Remembered = { own: row.own, fa: row.fa, truncated: pieces[i]!.truncated || undefined, model: row.model };
+    const v = verdictOf(t.id, scores);
+    // Nothing read at all, or found clean on only some of its pieces: unchecked, and
+    // NOT remembered, so the next call reads it again.
+    if (row.scored === 0 || (v.level === "none" && row.scored < row.expected)) {
       if (unread.size >= REMEMBER) unread.clear();
-      unread.set(t.id, Date.now() + UNREAD_MS);
+      // The texts joined into one wait too, or a long conversation would wait on every call.
+      for (const x of rest.length && i === todo.length - 1 ? [t, ...rest] : [t]) unread.set(x.id, Date.now() + UNREAD_MS);
       return { level: "none", unchecked: true, text: t.id };
     }
-    const own = levelOf(row.own);
-    const fa = levelOf(row.fa);
-    // The conversion's own hit can only ever record.
-    const v: GuardVerdict =
-      own.level !== "none" || fa.level === "none"
-        ? { level: own.level, category: own.category, scores: row.own }
-        : { level: "record", category: fa.category, scores: row.fa, converted: true };
-    const full: GuardVerdict = { ...v, text: t.id, truncated: pieces[i]!.truncated || undefined, model: row.model };
-    remember(t.id, full);
-    return full;
+    // A verdict is only remembered once every piece has been read; a block is kept
+    // whatever, because more reading cannot make it clean.
+    if (row.scored === row.expected || v.level === "block") remember(t.id, scores);
+    return v;
   });
-  // Found clean as one long text, each of the texts joined into it is known clean.
+  // Found clean as ONE long text, each of the texts joined into it is known clean —
+  // but only if that text was read whole. Sampled, a middle text may never have been
+  // read at all, and must not be remembered as clean (Codex).
   const joined = rest.length ? out.at(-1) : undefined;
-  if (joined && joined.level === "none" && !joined.unchecked) for (const r of rest) remember(r.id, { level: "none" });
+  if (joined && joined.level === "none" && !joined.unchecked && !pieces.at(-1)!.truncated) {
+    for (const r of rest) remember(r.id, { own: NONE, fa: NONE });
+  }
 
-  return out.find((v) => v.level === "block") ?? out.find((v) => v.level === "record") ?? out.find((v) => v.unchecked) ?? { level: "none" };
+  const all = [...out, ...(known ? [known] : []), ...(waiting ? [waiting] : [])];
+  return all.find((v) => v.level === "block") ?? all.find((v) => v.level === "record") ?? all.find((v) => v.unchecked) ?? { level: "none" };
 }
 
 const flagged = new Set<string>();

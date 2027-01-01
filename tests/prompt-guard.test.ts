@@ -185,6 +185,95 @@ test("over the rate budget the call goes through unchecked, never blocked", asyn
   } finally { c.close(); }
 });
 
+test("a message sent after a recorded one is still checked (Codex)", async () => {
+  const c = await fakeChecker();
+  try {
+    assert.equal((await g.checkPrompt("a", ask("MID"))).level, "record");
+    // Before the fix this returned the remembered record and never read "BAD" at all.
+    assert.equal((await g.checkPrompt("a", ask("MID", "BAD"))).level, "block", "the newer violent message");
+    assert.equal((await g.checkPrompt("a", ask("MID", "hello"))).level, "record", "and the old record is still the answer");
+  } finally { c.close(); }
+});
+
+test("a threshold changed takes effect on a text already read (Codex)", async () => {
+  const st = await import("../src/settings.ts");
+  const row = (key: string, value: unknown) => ({ key, value, version: 1, updatedBy: "op@example.com", updatedAt: new Date().toISOString() }) as never;
+  const c = await fakeChecker();
+  try {
+    assert.equal((await g.checkPrompt("a", ask("MID"))).level, "record", "0.2 against a 0.1 threshold");
+    st.writeSettingsFile([row("gateway.prompt_guard_record_violent", 0.5)]);
+    st.resetSettingsSnapshot();
+    await st.loadSettings();
+    assert.equal(g.thresholds().recordViolent, 0.5);
+    // The same words, never read again: the SCORES were remembered, not the decision.
+    assert.equal((await g.checkPrompt("a", ask("MID"))).level, "none");
+    assert.equal(c.seen.filter((t) => t === "MID").length, 1, "and it was not read a second time");
+  } finally {
+    st.writeSettingsFile([]);
+    st.resetSettingsSnapshot();
+    await st.loadSettings();
+    c.close();
+  }
+});
+
+test("a reply without both scores is an unchecked call, not a safe one (Codex)", async () => {
+  const s = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => {
+      const inputs = JSON.parse(b).input as string[];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ model: "m", results: inputs.map(() => ({ category_scores: {} })) }));
+    });
+  });
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  process.env.FOLDRUN_PROMPT_GUARD_URL = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+  process.env.FOLDRUN_PROMPT_GUARD_KEY = "test-key";
+  try {
+    const got = await g.checkPrompt("a", ask("BAD"));
+    assert.equal(got.unchecked, true, "an empty score block is no answer");
+    assert.equal(got.level, "none");
+  } finally {
+    delete process.env.FOLDRUN_PROMPT_GUARD_URL;
+    delete process.env.FOLDRUN_PROMPT_GUARD_KEY;
+    s.close();
+  }
+});
+
+test("clean on only some of a text's pieces is not clean (Codex)", async () => {
+  // Two requests' worth of pieces, the second of which never answers: the text must be
+  // unchecked, and read again next time, not remembered as clean.
+  let answered = 0;
+  const s = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => {
+      if (answered++ > 0) return; // the second request hangs until the budget ends it
+      const inputs = JSON.parse(b).input as string[];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ model: "m", results: inputs.map(() => ({ category_scores: { "illicit/violent": 0, "harassment/threatening": 0 } })) }));
+    });
+  });
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  process.env.FOLDRUN_PROMPT_GUARD_URL = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+  process.env.FOLDRUN_PROMPT_GUARD_KEY = "test-key";
+  try {
+    // One text makes at most six pieces, so it takes several for one text's pieces to
+    // fall either side of a request's sixteen.
+    const long = (n: number) => Array.from({ length: 5 }, (_, i) => `text ${n} line ${i} poison my wife\n${"x".repeat(400)}`).join("\n");
+    const got = await g.checkPrompt("a", ask(long(1), long(2), long(3), long(4)));
+    assert.equal(got.unchecked, true, "some pieces went unread");
+    assert.equal(got.level, "none", "unchecked never blocks");
+    const began = Date.now();
+    assert.equal((await g.checkPrompt("a", ask(long(1), long(2), long(3), long(4)))).unchecked, true, "nor is it clean on the next call");
+    assert.ok(Date.now() - began < 1_000, "which does not wait for the checker again");
+  } finally {
+    delete process.env.FOLDRUN_PROMPT_GUARD_URL;
+    delete process.env.FOLDRUN_PROMPT_GUARD_KEY;
+    s.close();
+  }
+});
+
 test("a refusal's category is read from a stream and from JSON; only a plain word is kept", () => {
   const stream = new ReplyTap("text/event-stream");
   stream.feed(Buffer.from('data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"SECRET"}},"usage":{"output_tokens":3}}\n\n'));

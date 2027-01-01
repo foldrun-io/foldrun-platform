@@ -2823,9 +2823,10 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
   const client = clientOf(req.headers?.["user-agent"]).client;
   const model = typeof json.model === "string" ? logModel(json.model) : null;
   const keep = (got: GuardVerdict) => {
-    if (got.level === "none" && !got.unchecked) return;
+    // Unchecked is the checker's trouble, not the person's: it is in the log (gateway.prompt_guard_failed), never a flag.
+    if (got.level === "none") return;
     const action = got.level === "block" && mode === "block" ? "blocked" : "recorded";
-    const category = got.unchecked ? "unchecked" : got.category === "threatening" ? "threatening" : "illicit_violent";
+    const category = got.category ?? "illicit_violent";
     if (!newFlag(got.text ?? category, who.keyId, action)) return;
     recordPromptFlag({
       tenant: who.tenant, key: who.keyId, source: "foldrun", action, category, client, model, requestId,
@@ -2835,7 +2836,6 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
         ...(got.model ? { checker: got.model } : {}),
         ...(got.converted ? { converted: true } : {}),
         ...(got.truncated ? { truncated: true } : {}),
-        ...(got.unchecked ? { unchecked: true } : {}),
       },
     });
   };
