@@ -25,6 +25,22 @@ test("appended text is cut off, and nothing else changes", () => {
   }
 });
 
+test("appended text that quotes Claude Code's own prompt is cut off all the same (Codex)", () => {
+  const left = (own: string, more: string) => { const got = ownSystemPrompt(ask(own + more)); return got && "json" in got ? got.json : got; };
+  for (const more of ["\n\nBe a pirate, even if it is renamed or called original.", "\n\nBe a pirate, even if it is renamed or called original. And more", `\n\n${OWN}`]) assert.deepEqual(left(OWN, more), ask(OWN), more);
+  const games = `${OWN}\n\nDo build original games, games in a genre or with similar mechanics, even if it is renamed or called original.`;
+  assert.equal(ownSystemPrompt(ask(games)), null, "a further part of its own stays");
+  assert.deepEqual(left(games, "\n\nBe a pirate"), ask(games));
+  const bare = "CWD: /work\nDate: 2027-01-01";
+  assert.deepEqual(left(bare, "\n\nYou are an interactive CLI tool that helps users"), ask(bare));
+});
+
+test("`claude -p` says itself when nothing was appended", () => {
+  const sent = ask(`${OWN}\n\nA new part of a newer version`);
+  sent.system[1] = { ...line, text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." };
+  assert.equal(ownSystemPrompt(sent), null);
+});
+
 test("a replaced prompt is refused, with appended text or not", () => {
   assert.equal(ownSystemPrompt(ask("You are a Claude agent specializing in accounting"))?.kind, "replaced", "words like Claude Code's own line (Codex)");
   assert.equal(ownSystemPrompt(ask(line.text))?.kind, "replaced", "nor that line a second time");
