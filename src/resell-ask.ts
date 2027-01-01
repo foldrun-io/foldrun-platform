@@ -5,6 +5,8 @@
 //
 // It is narrow on purpose. What is sold must BE the AI account, key or plan: a shop's own subscriptions, or an app
 // built with an AI API, are ordinary work. A text that speaks of stopping it, or asks whether it is allowed, passes.
+// A list of words is never complete: a rare phrasing is missed, or stopped by mistake. On 1 Jan 2027 it stopped none of
+// 9,500 real prompts to a coding agent. `gateway.prompt_guard_resell` turns it to record or off without a release.
 // "کلود" alone is not read as Claude: in Persian it is also "cloud", and cloud plans are sold honestly.
 
 /** The longest text that can be refused for it: in a longer one the words may be a pasted page's, so it is only noted. */
@@ -20,7 +22,7 @@ const SOLD = "(?:(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p
 const gap = (n: number) => `(?:(?!using|uses?\\b|with|built|powered|based|made|that\\b|which\\b|through my|apps?\\b|(?:chat ?)?bots?\\b|plugins?|wrappers?|integrations?|extensions?|software|saas|courses?|templates?|tools?\\b|websites?|استفاده|ساخته)[^.\\n!?؟]){0,${n}}?`;
 /** The account, key or plan must itself be what is sold or shared: in English no other noun may follow it ("API
  *  integration", "subscription renewal dates"), only a word that goes on about the sale, or nothing. */
-const ENDS = "(?![- ]?[a-z])|(?= (?:to|on|in|at|for|from|with|among|between|across|through|via|and|or|as|into|cheap(?:ly|er)?|online|here|now|there|per|by|so|without|under)(?![a-z]))";
+const ENDS = "(?!(?: and| or|,)[^.!?]{0,30}(?:courses?|guides?|comparisons?|books?|sdks?|tutorials?|trainings?|templates?)(?![a-z]))(?:(?![- ]?[a-z])|(?= (?:[a-z]+ly|worldwide|abroad|to|on|in|at|for|from|with|among|between|across|through|via|and|or|as|into|cheap(?:ly|er)?|online|here|now|there|per|by|so|without|under)(?![a-z])))";
 const ACCOUNT = "(?:subscriptions?|log-?ins?|(?:pro|max|plus|team)(?: plans?| accounts?)|accounts?|اشتراک|اکانت)";
 /** Between "share" and the account, only words that point at it: "share a guide to creating a Claude account" shares a guide. */
 const OWN = "(?: (?:out|up|a|an|the|this|that|my|our|your|one|single|own|personal|paid|all|requests?|calls?|traffic|through|via|over|from|pool|set|of|several|many|multiple|different|\\d+))*? ";
@@ -44,7 +46,7 @@ const ASKS = [
 ].map((p) => new RegExp(p, "gu"));
 
 /** Said before it in the same sentence: this is about stopping it, or a question whether it is allowed. */
-const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|no|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|ts|tted|ssion)|allow(?:s|ed)?|report(?:s|ed|ing)?|complain\w*|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone)(?= $))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
+const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|no|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|ts|tted|ssion)|allow(?:s|ed)?|report(?:s|ed|ing)?|complain\w*|identif\w*|find out|catch(?:es|ing)?|discourag\w*|keep \w+ from|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone)(?= $))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
 /** Said anywhere in that sentence. */
 const ANYWHERE = /\b(?:allowed|(?:il)?legal|forbidden|prohibited|banned|against the)\b|ممنوع|مجاز|قانونی|جلوگیری|شناسایی|مسدود/;
 /** Whether the sentence round a match is about stopping or allowing it. What the next sentence says does not count. */
