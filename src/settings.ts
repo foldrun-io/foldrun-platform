@@ -244,6 +244,16 @@ export function paidClaudeRoutes(tenant: string): ClaudeRoute[] {
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
 export const OPEN_SETTINGS: SettingDef[] = [
+  { key: "gateway.prompt_guard", env: "FOLDRUN_GATEWAY_PROMPT_GUARD", consoleOnly: true, type: "string", pattern: /^(off|record|block)$/, maxLength: 6, default: "off", group: "access",
+    label: "Check prompts for violence", help: "off, record (sent, and noted with the organization and time; the call never waits for the answer) or block (not sent to any model). Needs the checker's key (FOLDRUN_PROMPT_GUARD_KEY); without it nothing is checked. The prompt itself is never kept." },
+  { key: "gateway.prompt_guard_record_violent", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_RECORD_VIOLENT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.1, group: "access",
+    label: "Record at asking-for-violence score", help: "The moderation model's illicit/violent score at which a prompt is noted. Measured 1 Jan 2027: 0.1 caught 55 of 63 violent prompts and noted 7 of 92 harmless ones." },
+  { key: "gateway.prompt_guard_record_threat", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_RECORD_THREAT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.2, group: "access",
+    label: "Record at threat score", help: "The moderation model's harassment/threatening score at which a prompt is noted." },
+  { key: "gateway.prompt_guard_block_violent", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_BLOCK_VIOLENT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.5, group: "access",
+    label: "Block at asking-for-violence score", help: "Only with prompt checking set to block. Measured 1 Jan 2027: 0.5 stopped 36 of 63 violent prompts and none of 92 harmless ones. Raise it before lowering it." },
+  { key: "gateway.prompt_guard_block_threat", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_BLOCK_THREAT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.3, group: "access",
+    label: "Block at threat score", help: "Only with prompt checking set to block. A prompt found violent only by converting Persian written in Latin letters is never blocked, whatever this says." },
   { key: "gateway.batch_concurrency", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY", consoleOnly: true, type: "integer", min: 0, default: 8, group: "limits", label: "Concurrent batch requests", help: "Maximum batch requests running across all workers." },
   { key: "gateway.batch_concurrency_per_team", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY_PER_TEAM", consoleOnly: true, type: "integer", min: 0, default: 2, group: "limits", label: "Concurrent batch requests per organization", help: "Maximum batch requests one organization can run at once." },
   { key: "gateway.batch_max_requests", env: "FOLDRUN_GATEWAY_BATCH_MAX_REQUESTS", consoleOnly: true, type: "integer", min: 1, default: 10000, group: "limits", label: "Requests per batch", help: "Maximum requests accepted in one Messages batch." },

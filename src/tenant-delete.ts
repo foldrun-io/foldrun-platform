@@ -49,6 +49,7 @@ import { deleteTenantPreferences } from "./email-preferences.ts";
 import { deleteTenantFlags } from "./flags.ts";
 import { deleteApiUsageFor } from "./api-usage.ts";
 import { deleteGatewayCallsFor } from "./gateway-calls.ts";
+import { deletePromptFlagsFor } from "./prompt-flags.ts";
 import { deleteGatewayTraceFor } from "./gateway-trace.ts";
 import { cancelTenantBatchRequests, deleteTenantBatches } from "./message-batches.ts";
 import { deleteTenantInvites } from "./invites.ts";
@@ -379,6 +380,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
   await step("flags", () => deleteTenantFlags(tenant));
   await step("api-usage", () => deleteApiUsageFor(tenant));
   await step("gateway-calls", () => deleteGatewayCallsFor(tenant));
+  await step("prompt-flags", () => deletePromptFlagsFor(tenant));
   await step("gateway-trace", () => deleteGatewayTraceFor(tenant));
   // The text extracted from its files, and its extraction jobs (extract.ts).
   await step("extracts", () => deleteTenantExtracts(tenant));

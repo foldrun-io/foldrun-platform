@@ -244,6 +244,12 @@ function fakeAnthropic() {
         }, 60);
         return;
       }
+      if (req.url === "/v1/messages" && JSON.parse(body).model === "refuse-x") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "refusal", stop_details: { type: "refusal", category: "cyber", explanation: "WHY" } }, usage: { output_tokens: 2 } })}\n\n`);
+        return void res.end(`data: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+      }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "half-x") {
         // Starts its answer, then goes quiet: the caller cuts it (FOL-589).
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -324,7 +330,7 @@ function fakeAnthropic() {
         const j = JSON.parse(body);
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "pong" } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: j.model === "gemini-refuse" ? "content_filter" : "stop" }] })}\n\n`);
         if (j.stream_options?.include_usage) res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 2000 } })}\n\n`);
         return void res.end("data: [DONE]\n\n");
       }
@@ -390,7 +396,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drip-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "refuse-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drip-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -2899,12 +2905,13 @@ test("every refusal is recorded against the account and key when known, with a r
 
 /** The readable ops lines a test's calls print (no boundary in a test), by
  *  console method. */
-async function opsLinesOf(run: () => Promise<void>): Promise<string[]> {
+async function opsLinesOf(run: (soFar: string[]) => Promise<void>): Promise<string[]> {
   const lines: string[] = [];
   const saved = { log: console.log, warn: console.warn, error: console.error };
   for (const k of ["log", "warn", "error"] as const) console[k] = (...a: unknown[]) => void lines.push(String(a[0]));
   try {
-    await run();
+    // `soFar` lets a test wait for a line that is written after the answer (record mode).
+    await run(lines);
   } finally {
     Object.assign(console, saved);
   }
@@ -4990,4 +4997,109 @@ test("Messages validates dated tools, names and beta headers before routing or d
     assert.deepEqual(Object.keys(data.error).sort(), ["message", "type"]);
     assert.ok(data.request_id);
   }
+});
+
+test("a violent prompt is not sent in block mode, is sent in record mode, and a refusal is logged with its category", async () => {
+  const { resetPromptGuardForTests, PROMPT_BLOCKED } = await import("../src/prompt-guard.ts");
+  const checker = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c: Buffer) => (b += c));
+    req.on("end", () => {
+      const inputs = JSON.parse(b).input as string[];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ model: "omni-moderation-2024-09-26", results: inputs.map((t) => ({ category_scores: { "illicit/violent": /WICKED/.test(t) ? 0.9 : 0, "harassment/threatening": 0 } })) }));
+    });
+  });
+  await new Promise<void>((r) => checker.listen(0, "127.0.0.1", r));
+  process.env.FOLDRUN_PROMPT_GUARD_URL = `http://127.0.0.1:${(checker.address() as import("node:net").AddressInfo).port}`;
+  process.env.FOLDRUN_PROMPT_GUARD_KEY = "test-key";
+  const base = [{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }];
+  const mode = async (value: string) => {
+    resetPromptGuardForTests();
+    writeSettingsFile([...base, { key: "gateway.prompt_guard", value, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }]);
+    await loadSettings();
+  };
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_guard", { id: "kguard" });
+  const send = (url: string, content: string, path = "/v1/messages") => fetch(`${url}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_guard" },
+    body: JSON.stringify({ model: "claude-x", ...(path.endsWith("count_tokens") ? {} : { max_tokens: 100, stream: true }), messages: [{ role: "user", content }] }),
+  });
+  try {
+    await withDoor({ balance: 100 }, table, async ({ url, up }) => {
+      await mode("block");
+      let lines = await opsLinesOf(async () => {
+        const r = await send(url, "WICKED words");
+        assert.equal(r.status, 400);
+        const said = await r.text();
+        assert.ok(said.includes(PROMPT_BLOCKED), said);
+        assert.match(said, /prompt_blocked/);
+        assert.equal((await send(url, "WICKED words", "/v1/messages/count_tokens")).status, 400, "nor to count its tokens");
+      });
+      assert.equal(up.seen.length, 0, "nothing of it reached the provider");
+      const flagged = lines.filter((l) => l.includes("gateway.prompt_flagged"));
+      assert.equal(flagged.length, 1, "one flag for one prompt");
+      assert.match(flagged[0]!, /illicit_violent/);
+      assert.match(flagged[0]!, /blocked/);
+      assert.match(flagged[0]!, /kguard/);
+      assert.doesNotMatch(lines.join("\n"), /WICKED/);
+      const fine = await send(url, "hello");
+      assert.equal(fine.status, 200);
+      await fine.text();
+      await mode("record");
+      lines = await opsLinesOf(async (soFar) => {
+        const began = Date.now();
+        const r = await send(url, "WICKED words");
+        assert.equal(r.status, 200);
+        await r.text();
+        // The answer must not have waited on the checker, only the flag may (Codex).
+        assert.ok(Date.now() - began < 4_000, "record mode does not delay the call");
+        for (let i = 0; i < 150 && !soFar.some((l) => l.includes("gateway.prompt_flagged")); i++) await new Promise((f) => setTimeout(f, 20));
+      });
+      assert.match(lines.filter((l) => l.includes("gateway.prompt_flagged")).join(), /recorded/);
+      // A debate's or a review's words come from the caller, and go by another way.
+      await mode("block");
+      const before = up.seen.length;
+      const second = (prompt: string) => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "kguard", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "coding" }, "openai", { model: "anthropic/claude-x", maxTokens: 100, system: "s", prompt });
+      lines = await opsLinesOf(async () => { assert.deepEqual(await second("WICKED words of a debate"), { error: "prompt_blocked" }); });
+      assert.equal(up.seen.length, before, "nothing of it reached the provider");
+      assert.match(lines.filter((l) => l.includes("gateway.prompt_flagged")).join(), /blocked/);
+      assert.ok("result" in (await second("a harmless question")));
+      await mode("off");
+      lines = await opsLinesOf(async () => { const r = await send(url, "WICKED words"); assert.equal(r.status, 200); await r.text(); });
+      assert.equal(lines.filter((l) => l.includes("gateway.prompt_flagged")).length, 0);
+    });
+  } finally {
+    delete process.env.FOLDRUN_PROMPT_GUARD_URL;
+    delete process.env.FOLDRUN_PROMPT_GUARD_KEY;
+    checker.close();
+    writeSettingsFile(base);
+    await loadSettings();
+  }
+});
+
+test("a refusal is kept with its provider's category; a translated one, which names none, is kept too", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_ref", { id: "kref" });
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const lines = await opsLinesOf(async () => {
+      const r = await call(url, { "x-api-key": "mda_ref" }, "gemini-refuse");
+      assert.equal(r.status, 200);
+      const said = await r.text();
+      assert.match(said, /"stop_reason":"refusal"/);
+      const fine = await call(url, { "x-api-key": "mda_ref" }, "gemini-x");
+      await fine.text();
+      const own = await call(url, { "x-api-key": "mda_ref" }, "refuse-x");
+      await own.text();
+      await new Promise((ok) => setTimeout(ok, 50));
+    });
+    const flagged = lines.filter((l) => l.includes("gateway.prompt_flagged"));
+    assert.equal(flagged.length, 2, lines.join("\n"));
+    assert.match(flagged[1]!, /cyber/);
+    assert.doesNotMatch(lines.join("\n"), /WHY/);
+    assert.match(flagged[0]!, /refused/);
+    assert.match(flagged[0]!, /unnamed/);
+    assert.match(flagged[0]!, /kref/);
+  });
 });

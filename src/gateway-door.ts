@@ -70,6 +70,8 @@ import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
+import { flagsPending, recordPromptFlag } from "./prompt-flags.ts";
+import { GUARD_RULE, type GuardVerdict, PROMPT_BLOCKED, newFlag, promptGuardMode, readPrompts, thresholds } from "./prompt-guard.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -298,6 +300,14 @@ const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized
  *  operator's log (`upstreamId`). A round of the tool loop answers under its
  *  caller's id. */
 const requestIds = new WeakMap<object, string>();
+/** When a request came in, before its body: what a flag found after its organization was deleted is told by. */
+const beganAt = new WeakMap<http.IncomingMessage, Date>();
+function beginOf(req: http.IncomingMessage): Date {
+  let at = beganAt.get(req);
+  if (!at) beganAt.set(req, (at = new Date()));
+  return at;
+}
+
 function requestIdOf(res: http.ServerResponse): string {
   let id = requestIds.get(res);
   if (!id) {
@@ -1152,7 +1162,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
 /** What a review's refusal is as an HTTP status on the laptop route. */
 const UNSENT_STATUS: Record<string, number> = {
   ...Object.fromEntries(Object.keys(SECOND_LIMITS).map((code) => [code, 402])),
-  payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400,
+  payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400, prompt_blocked: 400,
 };
 const REVIEW_STATUS: Record<string, number> = { ...UNSENT_STATUS, invalid_tool_input: 400, input_too_long: 413, unavailable: 503 };
 /** A review request may weigh this much: the diff and files are capped at REVIEW_INPUT_MAX characters inside it. */
@@ -1252,7 +1262,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     if (!rate.allowed) return fail(res, 429, "this key may ask for 30 reviews a minute — wait a moment", { "retry-after": String(rate.retryAfter) }, "too_many_requests");
     // A review spends credits at the second model's price (owner, 16 Dec 2026).
     const payer = await keyPayerOf(who, customer || undefined);
-    const got = await callSecondModel({ req, who, customer, isGone: () => gone }, payer, (against as SupplyProviderName | undefined) ?? null, { ...(typeof model === "string" ? { model } : {}), maxTokens, system: REVIEW_SYSTEM, prompt: made.prompt }, cancel.signal);
+    const got = await callSecondModel({ req, who, customer, isGone: () => gone, requestId: requestIdOf(res) }, payer, (against as SupplyProviderName | undefined) ?? null, { ...(typeof model === "string" ? { model } : {}), maxTokens, system: REVIEW_SYSTEM, prompt: made.prompt }, cancel.signal);
     if ("error" in got && "maybeCharged" in got && got.maybeCharged && bound && claim) {
       // It may have reached the provider and been billed: the key stays taken
       // (in progress, then idempotency_lost), so a retry never buys it twice (Codex).
@@ -1267,7 +1277,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     if (gone) return;
     if ("creditError" in got && got.creditError) return fail(res, 402, got.creditError.message, {}, got.creditError.type, undefined, got.creditError);
     if ("error" in got && needsCredits(got.error)) return paymentFail(res, who.tenant, "review", { code: got.error, message: "message" in got && got.message || got.error });
-    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) ? messageOf(got.error) : got.error, {}, got.error);
+    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) || got.error === "prompt_blocked" ? messageOf(got.error) : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "review", count: 1, provider: got.via, streaming: false });
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1366,7 +1376,7 @@ export async function secondOpinionOfRun(
           ? (("message" in got && got.message) || `${c.model} is paid from credits, and you do not have enough — top up under Billing`)
           : got.error === "model_not_allowed"
           ? `${c.model} may not answer: a second opinion comes from another provider than this step's${c.testRun ? ", and a test run reaches read-safe hosts only" : ""}`
-          : got.error === "payment_required" || Object.hasOwn(SECOND_LIMITS, got.error)
+          : got.error === "payment_required" || got.error === "prompt_blocked" || Object.hasOwn(SECOND_LIMITS, got.error)
             ? messageOf(got.error)
             : got.error === "too_many_requests"
               ? "too many model calls at once: try again in a moment"
@@ -1903,13 +1913,13 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
  *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
  *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
  *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
-async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun"): Promise<ToolOutcome & { unsent?: true }> {
+async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun", requestId?: string): Promise<ToolOutcome & { unsent?: true }> {
   const q = { ...(c.options.model ? { model: c.options.model } : {}), maxTokens: c.options.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: c.prompt };
   // A test's runners may answer the second model themselves; the platform's never do (callSecondModel).
   const own = serverToolRunnersFn(who.tenant, who.keyId ?? null).consult;
   const got: Awaited<ReturnType<typeof callSecondModel>> = own
     ? await own(q, { signal }).catch(() => ({ error: "unavailable" as const, maybeCharged: true as const }))
-    : await callSecondModel({ req, who, customer: customer || null, isGone: () => false }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
+    : await callSecondModel({ req, who, customer: customer || null, isGone: () => false, requestId }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
   // A detached debate stores this outcome directly. Keep the same balances
   // and advice as a synchronous refusal (owner, 16 Dec 2026).
   if ("creditError" in got && got.creditError) return { state: "failed", error: got.creditError, usage: zeroUsage("debate"), unsent: true };
@@ -2044,7 +2054,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     // The call's own deadline, never the caller's socket: a 202's work goes on after the caller leaves.
     const signal = AbortSignal.timeout(TOOL_DEADLINE_MS[tool]);
     const work: Promise<ToolOutcome & { unsent?: true }> = (
-      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res))
+      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res), requestIdOf(res))
     ).catch((err) => (opsError("gateway.tool_call_failed", err, { tenant: who.tenant, kind: tool }), { state: "failed" as const, error: { type: "unavailable", message: messageOf("unavailable") }, usage: zeroUsage(tool) }));
     const held = hold.hold ?? null;
     // In the drain's sight from dispatch, not only once detached: a SIGTERM during the wait still waits for it.
@@ -2780,6 +2790,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: loggedStatus(res), note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
     const seen = observed.get(res);
     const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
+    if (seen) seen.shape = shape; // watchRefusal reads it: a reply is parsed once
     const totalInput = shape ? shape.inputTokens + shape.cachedInputTokens : 0;
     if (seen?.request !== undefined) {
       const ms = Date.now() - t0;
@@ -2811,6 +2822,62 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   });
 }
 
+/** The prompt check (prompt-guard.ts) on one request: true when it must not be sent.
+ *  In record mode nothing waits for it, so recording never slows a call; in block mode the answer is needed before
+ *  anything is sent, so the call waits, within the checker's own budget. */
+async function promptBlocked(req: http.IncomingMessage, requestId: string, who: GatewayWho, json: Record<string, unknown>): Promise<boolean> {
+  const mode = promptGuardMode();
+  if (mode === "off") return false;
+  const client = clientOf(req.headers?.["user-agent"]).client;
+  const model = typeof json.model === "string" ? logModel(json.model) : null;
+  const since = beginOf(req);
+  const keep = (got: GuardVerdict) => {
+    // Unchecked is the checker's trouble, not the person's: it is in the log (gateway.prompt_guard_failed), never a flag.
+    if (got.level === "none") return;
+    const action = got.level === "block" && mode === "block" ? "blocked" : "recorded";
+    const category = got.category ?? "illicit_violent";
+    if (!newFlag(got.text ?? category, who.keyId, action)) return;
+    recordPromptFlag({
+      tenant: who.tenant, key: who.keyId, source: "foldrun", action, category, client, model, requestId, since,
+      detail: {
+        rule: GUARD_RULE, mode, limits: thresholds(),
+        ...(got.scores ? { violent: Number(got.scores.violent.toFixed(4)), threat: Number(got.scores.threat.toFixed(4)) } : {}),
+        ...(got.model ? { checker: got.model } : {}),
+        ...(got.converted ? { converted: true } : {}),
+        ...(got.truncated ? { truncated: true } : {}),
+      },
+    });
+  };
+  if (mode === "record") {
+    // Fire and forget: its own failure must not fail the call either.
+    flagsPending(readPrompts(who.tenant, json, mode).then((all) => all.forEach(keep)).catch((err) => opsError("gateway.prompt_guard_failed", err, { tenant: who.tenant })));
+    return false;
+  }
+  const all = await readPrompts(who.tenant, json, mode);
+  all.forEach(keep);
+  return all.some((v) => v.level === "block");
+}
+
+/** A model's refusal is kept with its category, whoever asked: a key at the
+ *  door or a run (watchCall leaves runs out). */
+function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, requestId?: string): void {
+  if (typeof res.once !== "function") return;
+  const since = beginOf(req);
+  res.once("close", () => {
+    const seen = observed.get(res);
+    const shape = seen?.shape !== undefined ? seen.shape : seen?.tap ? callShape({}, seen.tap.result()) : null; // the reply alone: a run's request can be 32 MB
+    if (!seen || (shape?.stopReason !== "refusal" && !seen.refused)) return;
+    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape?.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen.model, requestId: requestId ?? requestIdOf(res), upstreamId: seen.upstreamId, since });
+  });
+}
+
+/** A refusal in a reply put into Anthropic's format here, which has no tap: these providers name no category. */
+function noteRefused(res: http.ServerResponse, who: RefusedCall): void {
+  const o = observe(res);
+  o.refused = true;
+  o.model ??= String(who.model ?? "");
+}
+
 export async function serveModelCall(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   // A run's call through the egress proxy comes here without the door's own
   // authentication, so nothing had named its caller: its refusals logged
@@ -2821,6 +2888,7 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   if (opts.fromLease) await answerInOrgBrand(res, who.tenant);
   requestIdOf(res);
   watchCall(req, res, who, opts);
+  watchRefusal(req, res, who);
   return serveModelCallRouted(req, res, who, opts);
 }
 
@@ -2844,6 +2912,13 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
       if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, err instanceof InvalidToolDeclaration ? undefined : "server_tool_not_offered");
       throw err;
     }
+  }
+  // Before anything of it reaches a model, count_tokens too. Not for a round of a tool loop (opts.body): the
+  // person's words were read on the first.
+  if (parsed && (!opts.body || opts.batch)) {
+    const blocked = await promptBlocked(req, requestIdOf(res), who, parsed);
+    if (res.destroyed || opts.isGone()) return;
+    if (blocked) return fail(res, 400, PROMPT_BLOCKED, { "x-should-retry": "false" }, "prompt_blocked");
   }
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
@@ -2999,7 +3074,7 @@ function namesCodeExecution(json: Record<string, unknown>): boolean {
  *  2026). Mark it before choosing a login so it cannot use the plan's share.
  */
 export async function callSecondModel(
-  c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean; batch?: ModelCallOptions["batch"] },
+  c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean; batch?: ModelCallOptions["batch"]; /** The caller's own request id, for the flag record. */ requestId?: string },
   payer: CallWho,
   firstProvider: SupplyProviderName | null,
   q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] },
@@ -3027,8 +3102,14 @@ export async function callSecondModel(
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
+  // A debate's and a review's words come from the caller. The advisor's are the conversation, read when it was sent.
+  if (!q.sameProvider) {
+    if (await promptBlocked(c.req, c.requestId ?? newRequestId(), c.who, { model, messages: [{ role: "user", content: q.prompt }] })) return refused("prompt_blocked");
+    if (c.isGone() || signal?.aborted) return refused("unavailable");
+  }
   const cap = new CaptureResponse();
   c.track?.(cap);
+  watchRefusal(c.req, cap as unknown as http.ServerResponse, c.who, c.requestId);
   const stop = () => {
     cap.out.destroy();
     cap.destroy();
@@ -3237,7 +3318,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       // What the door saw of this round is on the capture, not on the caller's response that watchCall reads
       // (FOL-581): the caller's request is the first round's; the last round's reply is what the caller got.
       const seen = observed.get(cap);
-      if (seen) { const o = observe(res); if (o.request === undefined) o.request = seen.request; o.tap = seen.tap; o.provider = seen.provider; o.model = seen.model; o.upstreamId = seen.upstreamId; }
+      if (seen) { const o = observe(res); if (o.request === undefined) o.request = seen.request; o.tap = seen.tap; o.provider = seen.provider; o.model = seen.model; o.upstreamId = seen.upstreamId; o.refused = seen.refused; }
     })();
     return { status: head.status, headers: head.headers, chunks, cancel };
   };
@@ -3281,7 +3362,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   runners.consult = async (q, ctx) => {
     const p = payer;
     if (!p) return { error: "unavailable" as const };
-    return callSecondModel({ req, who, customer: opts.customer, isGone, batch: opts.batch, testRun: opts.fromLease?.test === true, track: (cap) => {
+    return callSecondModel({ req, who, customer: opts.customer, isGone, requestId: requestIdOf(res), batch: opts.batch, testRun: opts.fromLease?.test === true, track: (cap) => {
       rounds.add(cap);
       cap.on("close", () => rounds.delete(cap));
     } }, p.who, p.provider, q, ctx.signal);
@@ -5474,6 +5555,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
           if (got.cut) complete = false;
           return fail(res, 502, broken(got.error), {}, undefined, undefined, undefined, { verbatim: true });
         }
+        if (got.message.stop_reason === "refusal") noteRefused(res, who);
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
         return void res.end(JSON.stringify(got.message));
       }
@@ -5496,6 +5578,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         throw err;
       }
       await saveExtras(tenant, t.extras.entries());
+      if (msg.stop_reason === "refusal") noteRefused(res, who);
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       res.end(JSON.stringify(msg));
     } else {
@@ -5503,6 +5586,8 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       beat = sseKeepAlive(res);
       const machine = t.wire === "converse" ? new ConverseStreamTranslator(t.model) : t.wire === "responses" ? new ResponsesStreamTranslator(t.model) : new StreamTranslator(t.model, t.stops, t.extras);
+      // A text that says these words has its quotes escaped.
+      const refusedIn = (said: string) => { if (said.includes('"stop_reason":"refusal"')) noteRefused(res, who); };
       const decoder = new TextDecoder();
       let buffer = "";
       // Whether the provider said it was done — `[DONE]`, a finish reason,
@@ -5530,6 +5615,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
           }
           if (upstreamEnded(t.wire, ev)) ended = true;
           for (const said of machine.feed(ev)) {
+            refusedIn(said);
             const e = events.feed(Buffer.from(said));
             if (e.length && !res.write(e)) await drained(res);
             beat?.wrote(e);
@@ -5544,7 +5630,10 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
       }
       complete = true;
       await saveExtras(tenant, t.extras.entries());
-      for (const e of machine.finishStream()) res.write(events.feed(Buffer.from(e)));
+      for (const e of machine.finishStream()) {
+        refusedIn(e);
+        res.write(events.feed(Buffer.from(e)));
+      }
       res.write(events.end());
       res.end();
     }
@@ -6465,6 +6554,7 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       return resolve({ port: typeof a === "object" && a ? a.port : listenPort, close: stopGatewayDoor });
     }
     const s = http.createServer((req, res) => {
+      beginOf(req);
       keepBodyThroughEdge(req, res);
       // Draining: this response is the connection's last, said so, and the
       // CLIENT (nginx) retires the connection after it — no race (below).
