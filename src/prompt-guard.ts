@@ -189,29 +189,34 @@ function withinRate(): boolean {
   return true;
 }
 
+/** Why a check failed, as the log keeps it: a word, and the checker's status when it gave one. */
+class CheckFailed extends Error {
+  constructor(readonly reason: string, readonly status?: number) { super(`the prompt check failed: ${reason}`); }
+}
+
 /** Every input's scores, in one request. OpenAI takes an array, so a long text's
  *  parts and both of its language versions cost one call, not many. */
 async function moderate(inputs: string[], signal: AbortSignal): Promise<{ scores: Scores[]; model: string }> {
   const key = promptGuardKey();
-  if (!key) throw new Error("no prompt checker key");
-  if (!withinRate()) throw new Error("the prompt checker's rate budget for this minute is spent");
+  if (!key) throw new CheckFailed("no_key");
+  if (!withinRate()) throw new CheckFailed("rate_budget");
   const res = await fetch(`${promptGuardUrl()}/v1/moderations`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
     body: JSON.stringify({ model: "omni-moderation-latest", input: inputs }),
     signal,
   });
-  if (!res.ok) { await res.body?.cancel(); throw new Error(`the prompt checker answered ${res.status}`); }
+  if (!res.ok) { await res.body?.cancel(); throw new CheckFailed(res.status === 429 ? "rate_limited" : "refused", res.status); }
   const j = (await res.json()) as { model?: unknown; results?: { category_scores?: Record<string, unknown> }[] };
   const got = Array.isArray(j.results) ? j.results : [];
-  if (got.length !== inputs.length) throw new Error("the prompt checker answered about a different number of texts");
+  if (got.length !== inputs.length) throw new CheckFailed("malformed");
   // Both scores must be there and be numbers. A reply shaped right but empty is NOT
   // "no risk": it goes down the failure path and is recorded unchecked (Codex).
   const score = (r: (typeof got)[number]): Scores => {
     const c = r?.category_scores ?? {};
     const n = (k: string) => {
       const v = c[k];
-      if (typeof v !== "number" || !Number.isFinite(v)) throw new Error(`the prompt checker left out ${k}`);
+      if (typeof v !== "number" || !Number.isFinite(v)) throw new CheckFailed("malformed");
       return v;
     };
     return { violent: n("illicit/violent"), threat: n("harassment/threatening") };
@@ -305,8 +310,12 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
       got: await moderate(batch.map((b) => b.text), signal),
     })),
   );
-  const failed = asked.filter((a) => a.status === "rejected").length;
-  if (failed) opsLog("error", "gateway.prompt_guard_failed", { tenant, count: failed, reason: String((asked.find((a) => a.status === "rejected") as PromiseRejectedResult | undefined)?.reason).slice(0, 120) });
+  const failures = asked.flatMap((a) => (a.status === "rejected" ? [a.reason as unknown] : []));
+  if (failures.length) {
+    const e = failures[0];
+    const why = e instanceof CheckFailed ? e : undefined;
+    opsLog("error", "gateway.prompt_guard_failed", { tenant, count: failures.length, reason: why?.reason ?? (signal.aborted ? "timeout" : "unreachable"), status: why?.status });
+  }
 
   // Per text: the worst of what was read as written, and the worst of its conversion, kept apart,
   // because a conversion may record but never block.

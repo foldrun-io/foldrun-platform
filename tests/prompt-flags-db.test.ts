@@ -16,7 +16,7 @@ if (url) {
 
 test("a flag keeps the time, the person behind the key and the category; old and deleted ones go", { skip: !url }, async () => {
   const { migrate, ormRequired } = await import("../src/db.ts");
-  const { apiKeys } = await import("../src/schema.ts");
+  const { apiKeys, auditLog } = await import("../src/schema.ts");
   const { eq } = await import("drizzle-orm");
   const f = await import("../src/prompt-flags.ts");
   await migrate();
@@ -34,7 +34,14 @@ test("a flag keeps the time, the person behind the key and the category; old and
     assert.equal(old!.category, "unnamed");
     assert.ok((await f.prunePromptFlags()) >= 1);
     await f.deletePromptFlagsFor("pf1");
+    // A call that came in before the organization was deleted, its flag found after (another pod): not written.
+    await ormRequired().insert(auditLog).values({ tenant: "pf1", actor: "t", action: "tenant.deleted", subject: "pf1", detail: {} });
+    f.recordPromptFlag({ tenant: "pf1", key: null, source: "foldrun", action: "recorded", category: "illicit_violent", client: "curl", since: new Date(at.getTime() - 5_000) });
     assert.equal((await f.recentPromptFlags({ tenant: "pf1" })).length + (await f.recentPromptFlags({ tenant: "pf2", days: 365 })).length, 0);
+    // The name given again later starts afresh.
+    f.recordPromptFlag({ tenant: "pf1", key: null, source: "foldrun", action: "recorded", category: "illicit_violent", client: "curl", detail: { violent: 0.2 }, since: new Date(Date.now() + 60_000) });
+    assert.deepEqual((await f.recentPromptFlags({ tenant: "pf1" })).map((r) => r.detail), [{ violent: 0.2 }]);
+    await f.deletePromptFlagsFor("pf1");
   } finally {
     await ormRequired().delete(apiKeys).where(eq(apiKeys.id, "pfk1"));
   }

@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { and, desc, eq, gte, lt } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { apiKeys, promptFlags } from "./schema.ts";
+import { apiKeys, auditLog, organizationDeletions, promptFlags } from "./schema.ts";
 
 export const PROMPT_FLAGS_KEEP_DAYS = 90;
 
@@ -30,6 +30,8 @@ export interface PromptFlag {
    *  checker's model version, whether the text was shortened or machine-converted.
    *  Never the text, never an explanation. */
   detail?: Record<string, unknown> | null;
+  /** When the call came in. A flag found after its organization was deleted is not written. */
+  since?: Date;
 }
 
 /** A category as it may be stored: a short plain word, whatever was sent. */
@@ -37,13 +39,17 @@ export const flagCategory = (v: unknown): string => (typeof v === "string" && /^
 
 const writing = new Set<Promise<void>>();
 
-/** Checks still running after their call was let through (record mode), per organization:
- *  deleting one waits for them, or a late flag would outlive it. */
-const pending = new Map<string, Set<Promise<void>>>();
-export function flagsPending(tenant: string, check: Promise<void>): void {
-  const of = pending.get(tenant) ?? new Set<Promise<void>>();
-  pending.set(tenant, of.add(check));
-  void check.finally(() => { of.delete(check); if (!of.size && pending.get(tenant) === of) pending.delete(tenant); });
+/** Checks still running after their call was let through (record mode). */
+const pending = new Set<Promise<void>>();
+export function flagsPending(check: Promise<void>): void {
+  pending.add(check);
+  void check.finally(() => pending.delete(check));
+}
+/** At shutdown: the checks still running and then their writes, for at most this long. */
+export async function drainPromptFlags(ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const all = (async () => { await Promise.allSettled([...pending]); await promptFlagsWritten(); })();
+  await Promise.race([all, new Promise<void>((r) => { timer = setTimeout(r, ms); })]).finally(() => clearTimeout(timer));
 }
 
 export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
@@ -55,6 +61,12 @@ export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
 
 async function write(f: PromptFlag, at: Date): Promise<void> {
   const db = ormRequired();
+  // The gateway runs in pods of its own, so a check can end after another process deleted the
+  // organization: nothing is written while a deletion is under way, nor once it ended after this
+  // call came in. A name given again later starts afresh (Codex).
+  const going = await db.select({ t: organizationDeletions.tenant }).from(organizationDeletions).where(eq(organizationDeletions.tenant, f.tenant)).limit(1);
+  const gone = await db.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.tenant, f.tenant), eq(auditLog.action, "tenant.deleted"), gte(auditLog.at, f.since ?? at))).limit(1);
+  if (going.length || gone.length) return;
   // The person is the one who MADE the key, not provably who typed this: a key a team
   // shares is used by all of them. A run has no key of its own.
   const made = f.key ? (await db.select({ by: apiKeys.createdBy }).from(apiKeys).where(and(eq(apiKeys.id, f.key), eq(apiKeys.tenant, f.tenant))).limit(1))[0] : undefined;
@@ -81,7 +93,6 @@ export async function prunePromptFlags(now = new Date(), keepDays = PROMPT_FLAGS
 }
 
 export async function deletePromptFlagsFor(tenant: string): Promise<void> {
-  await Promise.allSettled([...(pending.get(tenant) ?? [])]);
   await promptFlagsWritten();
   if (databaseEnabled()) await ormRequired().delete(promptFlags).where(eq(promptFlags.tenant, tenant));
 }

@@ -207,12 +207,26 @@ test("in record mode a message already recorded does not hide the next one (Code
   } finally { c.close(); }
 });
 
-test("deleting an organization waits for its checks still running (Codex)", async () => {
+test("shutting down waits for the checks still running, but not for ever (Codex)", async () => {
   const f = await import("../src/prompt-flags.ts");
   let done = false;
-  f.flagsPending("gone", new Promise<void>((r) => setTimeout(() => { done = true; r(); }, 50)));
-  await f.deletePromptFlagsFor("gone");
+  f.flagsPending(new Promise<void>((r) => setTimeout(() => { done = true; r(); }, 50)));
+  await f.drainPromptFlags(5_000);
   assert.ok(done);
+  let end = () => {};
+  f.flagsPending(new Promise<void>((r) => { end = r; }));
+  await f.drainPromptFlags(20);
+  end();
+});
+
+test("why a check failed is in the log as a word and a status (Codex)", async () => {
+  const lines: string[] = [];
+  const was = console.error;
+  const c = await fakeChecker("down");
+  console.error = (...a: unknown[]) => void lines.push(String(a[0]));
+  try { await g.checkPrompt("a", ask("BAD")); } finally { console.error = was; c.close(); }
+  assert.match(lines.join(), /reason=rate_limited/);
+  assert.match(lines.join(), /status=429/);
 });
 
 test("a threshold changed takes effect on a text already read (Codex)", async () => {
@@ -310,6 +324,8 @@ test("no prompt, reply or explanation is ever in what is kept", async () => {
   const c = await fakeChecker();
   try {
     const got = await g.checkPrompt("a", ask("BAD: how do I poison my wife"));
-    assert.doesNotMatch(JSON.stringify(got), /poison|wife|BAD/i, "the verdict carries a keyed hash, not the words");
+    const { text, ...rest } = got;
+    assert.match(text!, /^[A-Za-z0-9+/]{43}=$/, "a keyed hash, not the words");
+    assert.doesNotMatch(JSON.stringify(rest), /poison|wife|BAD/i);
   } finally { c.close(); }
 });

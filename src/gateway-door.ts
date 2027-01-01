@@ -71,7 +71,7 @@ import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gat
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
 import { flagsPending, recordPromptFlag } from "./prompt-flags.ts";
-import { GUARD_RULE, type GuardVerdict, PROMPT_BLOCKED, newFlag, promptGuardMode, readPrompts } from "./prompt-guard.ts";
+import { GUARD_RULE, type GuardVerdict, PROMPT_BLOCKED, newFlag, promptGuardMode, readPrompts, thresholds } from "./prompt-guard.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -2822,6 +2822,7 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
   if (mode === "off") return false;
   const client = clientOf(req.headers?.["user-agent"]).client;
   const model = typeof json.model === "string" ? logModel(json.model) : null;
+  const since = new Date();
   const keep = (got: GuardVerdict) => {
     // Unchecked is the checker's trouble, not the person's: it is in the log (gateway.prompt_guard_failed), never a flag.
     if (got.level === "none") return;
@@ -2829,9 +2830,9 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
     const category = got.category ?? "illicit_violent";
     if (!newFlag(got.text ?? category, who.keyId, action)) return;
     recordPromptFlag({
-      tenant: who.tenant, key: who.keyId, source: "foldrun", action, category, client, model, requestId,
+      tenant: who.tenant, key: who.keyId, source: "foldrun", action, category, client, model, requestId, since,
       detail: {
-        rule: GUARD_RULE, mode,
+        rule: GUARD_RULE, mode, limits: thresholds(),
         ...(got.scores ? { violent: Number(got.scores.violent.toFixed(4)), threat: Number(got.scores.threat.toFixed(4)) } : {}),
         ...(got.model ? { checker: got.model } : {}),
         ...(got.converted ? { converted: true } : {}),
@@ -2841,7 +2842,7 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
   };
   if (mode === "record") {
     // Fire and forget: its own failure must not fail the call either.
-    flagsPending(who.tenant, readPrompts(who.tenant, json, mode).then((all) => all.forEach(keep)).catch((err) => opsError("gateway.prompt_guard_failed", err, { tenant: who.tenant })));
+    flagsPending(readPrompts(who.tenant, json, mode).then((all) => all.forEach(keep)).catch((err) => opsError("gateway.prompt_guard_failed", err, { tenant: who.tenant })));
     return false;
   }
   const all = await readPrompts(who.tenant, json, mode);
@@ -2853,11 +2854,12 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
  *  door or a run (watchCall leaves runs out). */
 function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, requestId?: string): void {
   if (typeof res.once !== "function") return;
+  const since = new Date();
   res.once("close", () => {
     const seen = observed.get(res);
     const shape = seen?.shape !== undefined ? seen.shape : seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
     if (!seen || (shape?.stopReason !== "refusal" && !seen.refused)) return;
-    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape?.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen.model, requestId: requestId ?? requestIdOf(res), upstreamId: seen.upstreamId });
+    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape?.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen.model, requestId: requestId ?? requestIdOf(res), upstreamId: seen.upstreamId, since });
   });
 }
 

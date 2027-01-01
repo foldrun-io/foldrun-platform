@@ -24,7 +24,7 @@ import { pathToFileURL } from "node:url";
 import { boot } from "./boot.ts";
 import { databaseEnabled } from "./db.ts";
 import { gatewayMetricsText } from "./gateway-observe.ts";
-import { prunePromptFlags } from "./prompt-flags.ts";
+import { drainPromptFlags, prunePromptFlags } from "./prompt-flags.ts";
 import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./gateway-calls.ts";
 import { pruneGatewayTrace } from "./gateway-trace.ts";
 import { drainDirectTools, startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
@@ -107,6 +107,7 @@ async function main(): Promise<void> {
     // A 202's work runs on after its caller left: given what is left of the drain to end (FOL-520).
     await drainDirectTools(Math.max(0, DRAIN_MS - (Date.now() - started))).catch(() => false);
     await flushGatewayCalls().catch(() => {});
+    await drainPromptFlags(10_000).catch(() => {}); // a check has six seconds, then its row
     opsLog("info", "gateway.exiting", { outcome: clean ? "drained" : "deadline" });
     health.close();
     process.exit(0);
