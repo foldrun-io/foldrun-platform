@@ -35,7 +35,7 @@ const LINK = "(?: (?:for|of|to|on|from|in|at|your|my|our|the|(?!(?:با|توسط
 const ASKS = [
   `${SELL}${SALE}${AI}${PLAN}${THING}(?:${ENDS})`,
   `${AI}${PLAN}${THING},? for sale(?![a-z])`,
-  `${SELL}${SALE}${THING}${LINK}${AI}(?!(?: and| or|,) ${AI} (?:users|customers|subscribers|owners|fans))(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
+  `${SELL}${SALE}${THING}${LINK}${AI}(?!,? ?(?:and|or|,)? ?${AI})(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
   `(?<!(?:با|توسط|از) ?(?:چت ?)?)${AI}${PLAN}${THING}${gap(30)}${SOLD}`,
   `${THING}${LINK}${AI}${gap(30)}${SOLD}`,
@@ -44,7 +44,7 @@ const ASKS = [
 ].map((p) => new RegExp(p, "gu"));
 
 /** Said before it in the same sentence: this is about stopping it, or a question whether it is allowed. */
-const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|no|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|tted|ssion)|allowed|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone)(?= $))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
+const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|no|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|ts|tted|ssion)|allow(?:s|ed)?|report(?:s|ed|ing)?|complain\w*|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone)(?= $))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
 /** Said anywhere in that sentence. */
 const ANYWHERE = /\b(?:allowed|(?:il)?legal|forbidden|prohibited|banned|against the)\b|ممنوع|مجاز|قانونی|جلوگیری|شناسایی|مسدود/;
 /** Whether the sentence round a match is about stopping or allowing it. What the next sentence says does not count. */
