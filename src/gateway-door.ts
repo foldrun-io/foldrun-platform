@@ -4694,7 +4694,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const busy = next && "refuse" in next ? next.refuse : null;
       return fail(res, 503, supplyBusy(null, free), { "retry-after": retryAfterOf(busyAt(busy?.freeAt)), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
     }
-    const wait = tries < policy.retries && !isGone() && !res.destroyed && !abort.signal.aborted ? retryWaitMs(reply ? reply.status : null, code, reply?.headers.get("retry-after") ?? null, tries, policy) : null;
+    // Our own empty account at the provider: no retry pays it.
+    const unpaid = reply?.status === 429 && provider === "zai" && OUR_ACCOUNT_EMPTY.test((await reply.clone().text().catch(() => "")).slice(0, 4096));
+    const wait = !unpaid && tries < policy.retries && !isGone() && !res.destroyed && !abort.signal.aborted ? retryWaitMs(reply ? reply.status : null, code, reply?.headers.get("retry-after") ?? null, tries, policy) : null;
     if (wait === null) {
       // A login Anthropic says is used up, with no retry left (a long
       // Retry-After, or the budget spent): the pool hears of it, and if no
@@ -5163,6 +5165,7 @@ export function providerReason(status: number, type: string | null, code: string
   return upstreamReason(status, type, message);
 }
 
+const OUR_ACCOUNT_EMPTY = /insufficient balance or no resource package/i;
 export function upstreamReason(status: number, type: string | null | undefined, message: string | null | undefined): UpstreamReason {
   const m = (typeof message === "string" ? message : "").slice(0, 4000);
   const t = typeof type === "string" ? type : "";
@@ -5171,7 +5174,7 @@ export function upstreamReason(status: number, type: string | null | undefined, 
   if (/only authori[sz]ed for use with Claude Code/i.test(m)) return "not_claude_code";
   // Z.ai's empty account is a 429 rate_limit_error, "[1113][Insufficient
   // balance or no resource package. Please recharge.]": foldrun's bill, which no retry pays.
-  if (/insufficient balance or no resource package/i.test(m)) return "billing";
+  if (OUR_ACCOUNT_EMPTY.test(m)) return "billing";
   // The provider's own type and status come before any word in the message
   // (Codex review, 19 Nov 2026): a rate limit that names "image" is a rate
   // limit.
