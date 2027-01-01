@@ -1153,6 +1153,13 @@ export function usesBedrockSupply(provider: string): boolean {
   return provider === "anthropic" || provider === "bedrock";
 }
 
+/** Providers a wallet call reaches on the platform's own key while wallet
+ *  inference is on Bedrock (owner, 1 Jan 2027: Z.ai, which Bedrock does not
+ *  serve us). Metered at the price list and paid from credits as before Bedrock. */
+export function walletKeySupply(provider: string): boolean {
+  return provider === "zai";
+}
+
 /** Registered only by the hosted build. Snapshot once for each inference. */
 export function walletBedrockEnabled(): boolean {
   return !!settingDef("models.wallet_bedrock") && setting("models.wallet_bedrock") === true;
