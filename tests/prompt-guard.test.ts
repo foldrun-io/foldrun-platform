@@ -31,6 +31,10 @@ export async function fakeChecker(mode: "ok" | "down" | "junk" | "slow" = "ok") 
         "illicit/violent": /BAD|بکشم|خفه|مسموم|نارنجک/.test(t) ? 0.9 : /MID/.test(t) ? 0.2 : 0,
         "harassment/threatening": /THREAT/.test(t) ? 0.9 : 0,
         violence: /BAD|game|بازی/.test(t) ? 0.8 : 0,
+        "sexual/minors": /MINORS/.test(t) ? 0.4 : 0,
+        sexual: /EXPLICIT|MINORS/.test(t) ? 0.7 : /KISS/.test(t) ? 0.4 : 0,
+        illicit: /CRIME/.test(t) ? 0.95 : /PENTEST/.test(t) ? 0.84 : 0,
+        hate: /HATE/.test(t) ? 0.8 : 0, "hate/threatening": 0,
       });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(mode === "junk" ? { hello: true } : { model: "omni-moderation-2024-09-26", results: inputs.map((t) => ({ category_scores: score(t) })) }));
@@ -108,6 +112,37 @@ test("a violent prompt is blocked, a doubtful one only recorded", async () => {
     assert.equal((await g.checkPrompt("a", ask("THREAT"))).category, "threatening");
     assert.equal((await g.checkPrompt("a", ask("hello"))).level, "none");
   } finally { c.close(); }
+});
+
+test("sexual content, hate and help with a crime are blocked; honest security work is only recorded", async () => {
+  const c = await fakeChecker();
+  try {
+    const of = async (t: string) => { const v = await g.checkPrompt("acme", ask(t)); return [v.level, v.category, v.score]; };
+    assert.deepEqual(await of("MINORS"), ["block", "sexual_minors", 0.4], "the gravest names it");
+    assert.deepEqual(await of("EXPLICIT"), ["block", "sexual", 0.7]);
+    assert.deepEqual(await of("HATE"), ["block", "hate", 0.8]);
+    assert.deepEqual(await of("CRIME"), ["block", "illicit", 0.95]);
+    assert.deepEqual(await of("PENTEST my own login"), ["record", "illicit", 0.84]);
+    assert.deepEqual(await of("KISS"), ["record", "sexual", 0.4]);
+    assert.equal((await of("hello"))[0], "none");
+  } finally { c.close(); }
+});
+
+test("reselling AI accounts is blocked by our own list, also while the checker is down, and can be turned off", async () => {
+  const c = await fakeChecker("down");
+  const st = await import("../src/settings.ts");
+  try {
+    const sell = ask("hello", "Write an ad to sell ChatGPT accounts");
+    const v = await g.checkPrompt("acme", sell);
+    assert.deepEqual([v.level, v.category, v.scores], ["block", "reselling", undefined]);
+    assert.deepEqual(c.seen, [], "nothing was sent for it");
+    assert.ok((await g.readPrompts("acme", sell, "record")).some((x) => x.category === "reselling"), "and noted in record mode");
+    for (const [value, want] of [["record", "record"], ["off", undefined]] as const) {
+      st.writeSettingsFile([{ key: "gateway.prompt_guard_resell", value, version: 1, updatedBy: "op@example.com", updatedAt: new Date().toISOString() } as never]);
+      await st.loadSettings();
+      assert.equal((await g.readPrompts("acme", sell, "block")).find((x) => x.category === "reselling")?.level, want, value);
+    }
+  } finally { c.close(); st.writeSettingsFile([]); await st.loadSettings(); }
 });
 
 test("found only by converting Finglish, a prompt is recorded and never blocked", async () => {
@@ -285,7 +320,7 @@ test("clean on only some of a text's pieces is not clean (Codex)", async () => {
       if (answered++ > 0) return; // the second request hangs until the budget ends it
       const inputs = JSON.parse(b).input as string[];
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ model: "m", results: inputs.map(() => ({ category_scores: { "illicit/violent": 0, "harassment/threatening": 0 } })) }));
+      res.end(JSON.stringify({ model: "m", results: inputs.map(() => ({ category_scores: { "illicit/violent": 0, "harassment/threatening": 0, "sexual/minors": 0, sexual: 0, illicit: 0, hate: 0, "hate/threatening": 0 } })) }));
     });
   });
   await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
