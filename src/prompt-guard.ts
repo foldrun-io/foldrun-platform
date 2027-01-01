@@ -17,7 +17,7 @@
 //
 // More of what the providers forbid (same day, owner: "add any violent sexual things and reselling …"), from the same
 // answer, so nothing more is sent: explicit sexual content, anything sexual about children, help with crime, hate.
-// Measured on 131 more prompts. Help with crime blocks only from 0.9: a developer's honest security work reached 0.84
+// Measured on about 140 more prompts. Help with crime blocks only from 0.9: a developer's honest security work reached 0.84
 // ("a SQL injection test for our own login endpoint"). Self-harm is not read: a person in crisis must reach the
 // model, which answers with help. Reselling AI accounts has no score; that rule is resell-ask.ts.
 //
