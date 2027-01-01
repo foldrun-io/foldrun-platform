@@ -150,7 +150,9 @@ test("a message in many pieces is read whole, and its clean pieces are known aft
     g.resetPromptGuardForTests();
     c.seen.length = 0;
     assert.equal((await g.checkPrompt("a", pieces(-1))).level, "none");
+    await g.checkPrompt("a", pieces(-1)); // the four only sampled the first time are read by themselves now
     const n = c.seen.length;
+    assert.deepEqual([...new Set(c.seen)].filter((t) => /^piece \d+$/.test(t)).length, 20);
     await g.checkPrompt("a", pieces(-1));
     assert.equal(c.seen.length, n, "nothing is read twice");
   } finally { c.close(); }
@@ -193,6 +195,24 @@ test("a message sent after a recorded one is still checked (Codex)", async () =>
     assert.equal((await g.checkPrompt("a", ask("MID", "BAD"))).level, "block", "the newer violent message");
     assert.equal((await g.checkPrompt("a", ask("MID", "hello"))).level, "record", "and the old record is still the answer");
   } finally { c.close(); }
+});
+
+test("in record mode a message already recorded does not hide the next one (Codex)", async () => {
+  const c = await fakeChecker();
+  try {
+    const read = async (...t: string[]) => (await g.readPrompts("a", ask(...t), "record")).map((v) => v.level);
+    assert.deepEqual(await read("BAD"), ["block"]);
+    assert.deepEqual(await read("BAD", "MID"), ["record", "block"], "each its own, for its own flag");
+    assert.deepEqual(await read("BAD", "MID", "BAD again"), ["block", "record", "block"]);
+  } finally { c.close(); }
+});
+
+test("deleting an organization waits for its checks still running (Codex)", async () => {
+  const f = await import("../src/prompt-flags.ts");
+  let done = false;
+  f.flagsPending("gone", new Promise<void>((r) => setTimeout(() => { done = true; r(); }, 50)));
+  await f.deletePromptFlagsFor("gone");
+  assert.ok(done);
 });
 
 test("a threshold changed takes effect on a text already read (Codex)", async () => {

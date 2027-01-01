@@ -192,7 +192,7 @@ export class ReplyTap {
 }
 
 /** The request's body and the reply's tap, per response, until the call ends. */
-export const observed = new WeakMap<object, { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string; /** A translated reply (no tap) that was a refusal. */ refused?: true }>();
-export function observe(res: object): { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string; /** A translated reply (no tap) that was a refusal. */ refused?: true } {
+export const observed = new WeakMap<object, { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string; /** A translated reply (no tap) that was a refusal. */ refused?: true; /** What watchCall made of the reply. */ shape?: ReturnType<typeof callShape> | null }>();
+export function observe(res: object): { request?: unknown; tap?: ReplyTap; provider?: string; model?: string; upstreamId?: string; /** A translated reply (no tap) that was a refusal. */ refused?: true; /** What watchCall made of the reply. */ shape?: ReturnType<typeof callShape> | null } {
   let o = observed.get(res); if (!o) { o = {}; observed.set(res, o); } return o;
 }

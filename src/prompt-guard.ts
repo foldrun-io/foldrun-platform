@@ -8,7 +8,7 @@
 // 155 prompts in three scripts:
 //
 //   its own flag            47 of 63 caught, 29 of 92 harmless ones flagged
-//   record (the rule below) 56 of 63 caught, 7 of 92
+//   record (the rule below) 55 of 63 caught, 7 of 92
 //   block  (the rule below) 36 of 63 caught, 0 of 92
 //
 // A harmless prompt it has never blocked: a computer process being killed, a
@@ -73,8 +73,8 @@ const PARTS = 6;
 const INPUTS = 16;
 /** A text the checker could not read is not asked about again for this long: each call resends it. */
 const UNREAD_MS = 60_000;
-/** New texts read for one call, newest first; any more are read joined as one. */
-const TEXTS = 4;
+/** New texts read one by one for one call, newest first; any more are sampled as one. */
+const TEXTS = 16;
 const REMEMBER = 20_000;
 /** Requests a minute this process may make. OpenAI's free tier allows 250 across the account
  *  (https://developers.openai.com/api/docs/models/omni-moderation-latest), shared by every copy of the
@@ -255,35 +255,41 @@ function piecesOf(text: string): { parts: string[]; converted: string[]; truncat
   return { parts, converted, truncated: parts.length > 1 };
 }
 
-/** Whether anything the person wrote in this request asks for violence. */
+/** The worst of what readPrompts found. */
 export async function checkPrompt(tenant: string, json: Record<string, unknown>): Promise<GuardVerdict> {
-  if (!promptGuardKey()) return { level: "none" };
+  return worstOf(await readPrompts(tenant, json, "block"));
+}
+export const worstOf = (all: GuardVerdict[]): GuardVerdict =>
+  all.find((v) => v.level === "block") ?? all.find((v) => v.level === "record") ?? all.find((v) => v.unchecked) ?? { level: "none" };
+
+/** Every text of the person's in this request that asks for violence, and any the
+ *  checker could not read. All of them, not the worst: a conversation already
+ *  recorded once must not hide what is written in it later (Codex). */
+export async function readPrompts(tenant: string, json: Record<string, unknown>, mode: GuardMode): Promise<GuardVerdict[]> {
+  if (mode === "off" || !promptGuardKey()) return [];
   const todo: { id: string; text: string }[] = [];
   const rest: { id: string; text: string }[] = [];
-  // A text already read is not read again — but it must not end the scan either, or a
-  // message sent AFTER a recorded one would never be checked at all (Codex, proven).
-  let known: GuardVerdict | undefined;
-  // One the checker failed on a moment ago is not asked about again yet, and is still not clean.
-  let waiting: GuardVerdict | undefined;
+  const found: GuardVerdict[] = [];
   for (const text of personTexts(json)) {
     const id = idOf(tenant, text);
     const was = verdicts.get(id);
     if (was) {
       const v = verdictOf(id, was);
-      if (v.level === "block") return v; // nothing later can be worse
-      if (v.level === "record" && known?.level !== "record") known = v;
+      if (v.level === "block" && mode === "block") return [v]; // not sent, so the rest need not be read
+      if (v.level !== "none") found.push(v);
       continue;
     }
-    if ((unread.get(id) ?? 0) > Date.now()) { waiting ??= { level: "none", unchecked: true, text: id }; continue; }
+    // One the checker failed on a moment ago is not asked about again yet, and is still not clean.
+    if ((unread.get(id) ?? 0) > Date.now()) { found.push({ level: "none", unchecked: true, text: id }); continue; }
     if (!todo.some((t) => t.id === id)) (todo.length < TEXTS ? todo : rest).push({ id, text });
   }
-  // More new texts than are read one by one (a message in many pieces, a history brought along) are read as one
-  // long text, each on its own lines; found clean, each is known.
+  // More new texts than are read one by one (a long history brought along) are sampled as one long text. That
+  // says nothing about each of them, so none is remembered by it: the next call reads the next TEXTS (Codex).
   if (rest.length) {
     const text = rest.map((r) => r.text).reverse().join("\n");
     todo.push({ id: idOf(tenant, text), text });
   }
-  if (!todo.length) return known ?? waiting ?? { level: "none" };
+  if (!todo.length) return found;
 
   // Every piece of every text in as few requests as the input limit allows.
   const pieces = todo.map((t) => piecesOf(t.text));
@@ -336,16 +342,7 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
     if (row.scored === row.expected || v.level === "block") remember(t.id, scores);
     return v;
   });
-  // Found clean as ONE long text, each of the texts joined into it is known clean —
-  // but only if that text was read whole. Sampled, a middle text may never have been
-  // read at all, and must not be remembered as clean (Codex).
-  const joined = rest.length ? out.at(-1) : undefined;
-  if (joined && joined.level === "none" && !joined.unchecked && !pieces.at(-1)!.truncated) {
-    for (const r of rest) remember(r.id, { own: NONE, fa: NONE });
-  }
-
-  const all = [...out, ...(known ? [known] : []), ...(waiting ? [waiting] : [])];
-  return all.find((v) => v.level === "block") ?? all.find((v) => v.level === "record") ?? all.find((v) => v.unchecked) ?? { level: "none" };
+  return [...out.filter((v) => v.level !== "none" || v.unchecked), ...found];
 }
 
 const flagged = new Set<string>();

@@ -37,6 +37,15 @@ export const flagCategory = (v: unknown): string => (typeof v === "string" && /^
 
 const writing = new Set<Promise<void>>();
 
+/** Checks still running after their call was let through (record mode), per organization:
+ *  deleting one waits for them, or a late flag would outlive it. */
+const pending = new Map<string, Set<Promise<void>>>();
+export function flagsPending(tenant: string, check: Promise<void>): void {
+  const of = pending.get(tenant) ?? new Set<Promise<void>>();
+  pending.set(tenant, of.add(check));
+  void check.finally(() => { of.delete(check); if (!of.size && pending.get(tenant) === of) pending.delete(tenant); });
+}
+
 export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
   opsLog("warn", "gateway.prompt_flagged", { tenant: f.tenant, key: f.key ?? undefined, reason: f.category, outcome: f.action, requestId: f.requestId ?? undefined, upstreamId: f.upstreamId ?? undefined });
   if (!databaseEnabled()) return;
@@ -72,6 +81,7 @@ export async function prunePromptFlags(now = new Date(), keepDays = PROMPT_FLAGS
 }
 
 export async function deletePromptFlagsFor(tenant: string): Promise<void> {
+  await Promise.allSettled([...(pending.get(tenant) ?? [])]);
   await promptFlagsWritten();
   if (databaseEnabled()) await ormRequired().delete(promptFlags).where(eq(promptFlags.tenant, tenant));
 }

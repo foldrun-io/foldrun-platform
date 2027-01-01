@@ -70,8 +70,8 @@ import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
-import { recordPromptFlag } from "./prompt-flags.ts";
-import { GUARD_RULE, type GuardVerdict, PROMPT_BLOCKED, checkPrompt, newFlag, promptGuardMode } from "./prompt-guard.ts";
+import { flagsPending, recordPromptFlag } from "./prompt-flags.ts";
+import { GUARD_RULE, type GuardVerdict, PROMPT_BLOCKED, newFlag, promptGuardMode, readPrompts } from "./prompt-guard.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -2782,6 +2782,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: loggedStatus(res), note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
     const seen = observed.get(res);
     const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
+    if (seen) seen.shape = shape; // watchRefusal reads it: a reply is parsed once
     const totalInput = shape ? shape.inputTokens + shape.cachedInputTokens : 0;
     if (seen?.request !== undefined) {
       const ms = Date.now() - t0;
@@ -2814,8 +2815,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
 }
 
 /** The prompt check (prompt-guard.ts) on one request: true when it must not be sent.
- *  In record mode NOTHING waits for it (owner: recording must not slow a customer's
- *  call down by the checker's latency); in block mode the answer is needed before
+ *  In record mode nothing waits for it, so recording never slows a call; in block mode the answer is needed before
  *  anything is sent, so the call waits, within the checker's own budget. */
 async function promptBlocked(req: http.IncomingMessage, requestId: string, who: GatewayWho, json: Record<string, unknown>): Promise<boolean> {
   const mode = promptGuardMode();
@@ -2841,12 +2841,12 @@ async function promptBlocked(req: http.IncomingMessage, requestId: string, who: 
   };
   if (mode === "record") {
     // Fire and forget: its own failure must not fail the call either.
-    void checkPrompt(who.tenant, json).then(keep, (err) => opsError("gateway.prompt_guard_failed", err, { tenant: who.tenant }));
+    flagsPending(who.tenant, readPrompts(who.tenant, json, mode).then((all) => all.forEach(keep)).catch((err) => opsError("gateway.prompt_guard_failed", err, { tenant: who.tenant })));
     return false;
   }
-  const got = await checkPrompt(who.tenant, json);
-  keep(got);
-  return got.level === "block";
+  const all = await readPrompts(who.tenant, json, mode);
+  all.forEach(keep);
+  return all.some((v) => v.level === "block");
 }
 
 /** A model's refusal is kept with its category, whoever asked: a key at the
@@ -2855,7 +2855,7 @@ function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: 
   if (typeof res.once !== "function") return;
   res.once("close", () => {
     const seen = observed.get(res);
-    const shape = seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
+    const shape = seen?.shape !== undefined ? seen.shape : seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
     if (!seen || (shape?.stopReason !== "refusal" && !seen.refused)) return;
     recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape?.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen.model, requestId: requestId ?? requestIdOf(res), upstreamId: seen.upstreamId });
   });

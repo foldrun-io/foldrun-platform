@@ -247,7 +247,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "gateway.prompt_guard", env: "FOLDRUN_GATEWAY_PROMPT_GUARD", consoleOnly: true, type: "string", pattern: /^(off|record|block)$/, maxLength: 6, default: "off", group: "access",
     label: "Check prompts for violence", help: "off, record (sent, and noted with the organization and time; the call never waits for the answer) or block (not sent to any model). Needs the checker's key (FOLDRUN_PROMPT_GUARD_KEY); without it nothing is checked. The prompt itself is never kept." },
   { key: "gateway.prompt_guard_record_violent", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_RECORD_VIOLENT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.1, group: "access",
-    label: "Record at asking-for-violence score", help: "The moderation model's illicit/violent score at which a prompt is noted. Measured 1 Jan 2027: 0.1 caught 56 of 63 violent prompts and noted 7 of 92 harmless ones." },
+    label: "Record at asking-for-violence score", help: "The moderation model's illicit/violent score at which a prompt is noted. Measured 1 Jan 2027: 0.1 caught 55 of 63 violent prompts and noted 7 of 92 harmless ones." },
   { key: "gateway.prompt_guard_record_threat", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_RECORD_THREAT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.2, group: "access",
     label: "Record at threat score", help: "The moderation model's harassment/threatening score at which a prompt is noted." },
   { key: "gateway.prompt_guard_block_violent", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_BLOCK_VIOLENT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.5, group: "access",
