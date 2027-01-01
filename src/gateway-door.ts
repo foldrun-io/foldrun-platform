@@ -71,7 +71,7 @@ import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gat
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
 import { recordPromptFlag } from "./prompt-flags.ts";
-import { PROMPT_BLOCKED, checkPrompt, promptGuardMode } from "./prompt-guard.ts";
+import { PROMPT_BLOCKED, checkPrompt, newFlag, promptGuardMode } from "./prompt-guard.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -1154,7 +1154,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
 /** What a review's refusal is as an HTTP status on the laptop route. */
 const UNSENT_STATUS: Record<string, number> = {
   ...Object.fromEntries(Object.keys(SECOND_LIMITS).map((code) => [code, 402])),
-  payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400,
+  payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400, prompt_blocked: 400,
 };
 const REVIEW_STATUS: Record<string, number> = { ...UNSENT_STATUS, invalid_tool_input: 400, input_too_long: 413, unavailable: 503 };
 /** A review request may weigh this much: the diff and files are capped at REVIEW_INPUT_MAX characters inside it. */
@@ -1269,7 +1269,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     if (gone) return;
     if ("creditError" in got && got.creditError) return fail(res, 402, got.creditError.message, {}, got.creditError.type, undefined, got.creditError);
     if ("error" in got && needsCredits(got.error)) return paymentFail(res, who.tenant, "review", { code: got.error, message: "message" in got && got.message || got.error });
-    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) ? messageOf(got.error) : got.error, {}, got.error);
+    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) || got.error === "prompt_blocked" ? messageOf(got.error) : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "review", count: 1, provider: got.via, streaming: false });
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1368,7 +1368,7 @@ export async function secondOpinionOfRun(
           ? (("message" in got && got.message) || `${c.model} is paid from credits, and you do not have enough — top up under Billing`)
           : got.error === "model_not_allowed"
           ? `${c.model} may not answer: a second opinion comes from another provider than this step's${c.testRun ? ", and a test run reaches read-safe hosts only" : ""}`
-          : got.error === "payment_required" || Object.hasOwn(SECOND_LIMITS, got.error)
+          : got.error === "payment_required" || got.error === "prompt_blocked" || Object.hasOwn(SECOND_LIMITS, got.error)
             ? messageOf(got.error)
             : got.error === "too_many_requests"
               ? "too many model calls at once: try again in a moment"
@@ -2813,6 +2813,17 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   });
 }
 
+/** The prompt check (prompt-guard.ts) on one request: true when it must not be sent. What it found is kept either way. */
+async function promptBlocked(req: http.IncomingMessage, requestId: string, who: GatewayWho, json: Record<string, unknown>): Promise<boolean> {
+  const mode = promptGuardMode();
+  if (mode === "off") return false;
+  const got = await checkPrompt(who.tenant, json);
+  if (!got.violent) return false;
+  const action = mode === "block" ? "blocked" : "recorded";
+  if (newFlag(got.text, who.keyId, action)) recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "foldrun", action, category: "violence", client: clientOf(req.headers?.["user-agent"]).client, model: typeof json.model === "string" ? logModel(json.model) : null, requestId });
+  return mode === "block";
+}
+
 /** A model's refusal is kept with its category, whoever asked: a key at the
  *  door or a run (watchCall leaves runs out). */
 function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho): void {
@@ -2821,7 +2832,7 @@ function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: 
     const seen = observed.get(res);
     const shape = seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
     if (shape?.stopReason !== "refusal") return;
-    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape.refusalCategory ?? "unnamed", client: clientOf(req.headers["user-agent"]).client, model: seen!.model, requestId: requestIdOf(res), upstreamId: seen!.upstreamId });
+    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape.refusalCategory ?? "unnamed", client: clientOf(req.headers?.["user-agent"]).client, model: seen!.model, requestId: requestIdOf(res), upstreamId: seen!.upstreamId });
   });
 }
 
@@ -2862,12 +2873,10 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   }
   // Before anything of it reaches a model, count_tokens too. Not for a round of a tool loop (opts.body): the
   // person's words were read on the first.
-  const guard = parsed && (!opts.body || opts.batch) ? promptGuardMode() : "off";
-  if (parsed && guard !== "off") {
-    const got = await checkPrompt(who.tenant, parsed);
+  if (parsed && (!opts.body || opts.batch)) {
+    const blocked = await promptBlocked(req, requestIdOf(res), who, parsed);
     if (res.destroyed || opts.isGone()) return;
-    if (got.violent && got.fresh) recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "foldrun", action: guard === "block" ? "blocked" : "recorded", category: "violence", client: clientOf(req.headers["user-agent"]).client, model: typeof parsed.model === "string" ? logModel(parsed.model) : null, requestId: requestIdOf(res) });
-    if (got.violent && guard === "block") return fail(res, 400, PROMPT_BLOCKED, { "x-should-retry": "false" }, "prompt_blocked");
+    if (blocked) return fail(res, 400, PROMPT_BLOCKED, { "x-should-retry": "false" }, "prompt_blocked");
   }
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
@@ -3051,8 +3060,14 @@ export async function callSecondModel(
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
+  // A debate's and a review's words come from the caller. The advisor's are the conversation, read when it was sent.
+  if (!q.sameProvider) {
+    if (await promptBlocked(c.req, newRequestId(), c.who, { model, messages: [{ role: "user", content: q.prompt }] })) return refused("prompt_blocked");
+    if (c.isGone() || signal?.aborted) return refused("unavailable");
+  }
   const cap = new CaptureResponse();
   c.track?.(cap);
+  watchRefusal(c.req, cap as unknown as http.ServerResponse, c.who);
   const stop = () => {
     cap.out.destroy();
     cap.destroy();

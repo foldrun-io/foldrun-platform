@@ -141,6 +141,7 @@ const MESSAGES: Readonly<Record<string, string>> = {
   invalid_tool_input: "the input was refused by the engine",
   query_too_long: `the query is longer than ${QUERY_MAX} characters`,
   url_too_long: "the URL is too long",
+  prompt_blocked: "this was not sent: it looks like it asks for help with violence, which this service does not allow",
   model_not_allowed: "the debate's answer must come from a model of another provider than yours",
   payment_required: "you don't have enough credits for this call. Top up under Billing",
   unavailable: "the tool did not answer: try again in a moment",

@@ -270,7 +270,7 @@ export const SECOND_LIMITS = {
   model_unavailable: "this model is unavailable",
   billing_error: "billing refused this model call",
 };
-export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "model_not_found" | "payment_required" | "too_many_requests" | "unavailable" | "overloaded" | "execution_time_exceeded";
+export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "model_not_found" | "payment_required" | "too_many_requests" | "unavailable" | "overloaded" | "execution_time_exceeded" | "prompt_blocked";
 export type ConsultCreditRefusal = { error: import("./billing.ts").CreditError["type"]; creditError: import("./billing.ts").CreditError };
 /** What the second model said, the model that said it, and its tokens (billed at its own price). */
 export interface ConsultResult {

@@ -5041,6 +5041,14 @@ test("a violent prompt is not sent in block mode, is sent in record mode, and a 
       await mode("record");
       lines = await opsLinesOf(async () => { const r = await send(url, "WICKED words"); assert.equal(r.status, 200); await r.text(); });
       assert.match(lines.filter((l) => l.includes("gateway.prompt_flagged")).join(), /recorded/);
+      // A debate's or a review's words come from the caller, and go by another way.
+      await mode("block");
+      const before = up.seen.length;
+      const second = (prompt: string) => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "kguard", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "coding" }, "openai", { model: "anthropic/claude-x", maxTokens: 100, system: "s", prompt });
+      lines = await opsLinesOf(async () => { assert.deepEqual(await second("WICKED words of a debate"), { error: "prompt_blocked" }); });
+      assert.equal(up.seen.length, before, "nothing of it reached the provider");
+      assert.match(lines.filter((l) => l.includes("gateway.prompt_flagged")).join(), /blocked/);
+      assert.ok("result" in (await second("a harmless question")));
       await mode("off");
       lines = await opsLinesOf(async () => { const r = await send(url, "WICKED words"); assert.equal(r.status, 200); await r.text(); });
       assert.equal(lines.filter((l) => l.includes("gateway.prompt_flagged")).length, 0);

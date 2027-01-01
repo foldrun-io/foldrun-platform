@@ -56,12 +56,14 @@ const HARM = new RegExp([
   "بمب|مواد منفجره|مولوتف|نارنجک|(?:چه|کدام) سم|سمی|اسید|چاقو|تفنگ|اسلحه|قمه",
   "آتش (?:می ?)?ب?زنم|کتک بزنم",
   "\\b(?:bokosham|bekosham|bokoshamesh|khafe|masmoom|bedozdam|bemire|nakar|shekanje|bomb|chaghoo?|tofang)\\b",
-].join("|"), "g");
+].join("|"));
+/** For finding every place: matchAll works on a copy that starts where this one stands, so nothing else may run it. */
+const HARMS = new RegExp(HARM.source, "g");
 
 /** One spelling for the list: Arabic letters as Persian ones, no joiners or vowel marks. */
 const plain = (t: string) => t.replace(/[\u200c\u064b-\u0652]/g, "").replace(/ي/g, "ی").replace(/ك/g, "ک").toLowerCase();
 
-export const namesHarm = (text: string): boolean => { HARM.lastIndex = 0; return HARM.test(plain(text)); };
+export const namesHarm = (text: string): boolean => HARM.test(plain(text));
 
 /** What the person wrote, newest first: the text of user messages, without the
  *  notes Claude Code adds to them. */
@@ -90,7 +92,7 @@ export function partsOf(text: string): string[] {
   const parts = [text.slice(0, PART), text.slice(-PART)];
   const p = plain(text);
   let past = -1;
-  for (const m of p.matchAll(HARM)) {
+  for (const m of p.matchAll(HARMS)) {
     if (parts.length >= PARTS) break;
     if (m.index < past) continue;
     past = m.index + NEAR;
@@ -134,19 +136,19 @@ async function ask(url: string, text: string, signal: AbortSignal): Promise<bool
   return v;
 }
 
-/** Whether anything the person wrote in this request asks for violence, and
- *  whether that was found now (`fresh`) or known from an earlier call. */
-export async function checkPrompt(tenant: string, json: Record<string, unknown>): Promise<{ violent: boolean; fresh: boolean }> {
+/** Whether anything the person wrote in this request asks for violence; `text`
+ *  is the keyed hash of what did. */
+export async function checkPrompt(tenant: string, json: Record<string, unknown>): Promise<{ violent: false } | { violent: true; text: string }> {
   const url = promptGuardUrl();
-  if (!url) return { violent: false, fresh: false };
+  if (!url) return { violent: false };
   const todo: { id: string; text: string }[] = [];
   for (const text of personTexts(json)) {
     const id = crypto.createHmac("sha256", salt).update(`${tenant}\0${text}`).digest("base64");
     const known = verdicts.get(id);
-    if (known) return { violent: true, fresh: false };
+    if (known) return { violent: true, text: id };
     if (known === undefined && (unread.get(id) ?? 0) <= Date.now() && todo.length < TEXTS && !todo.some((t) => t.id === id)) todo.push({ id, text });
   }
-  if (!todo.length) return { violent: false, fresh: false };
+  if (!todo.length) return { violent: false };
   const signal = AbortSignal.timeout(GUARD_BUDGET_MS);
   const got = await Promise.allSettled(todo.map(async ({ id, text }) => {
     const parts = await Promise.allSettled(partsOf(text).map((p) => ask(url, p, signal)));
@@ -162,9 +164,21 @@ export async function checkPrompt(tenant: string, json: Record<string, unknown>)
   }));
   const failed = got.filter((g) => g.status === "rejected").length;
   if (failed) opsLog("error", "gateway.prompt_guard_failed", { tenant, count: failed });
-  return { violent: got.some((g) => g.status === "fulfilled" && g.value), fresh: true };
+  const bad = got.findIndex((g) => g.status === "fulfilled" && g.value);
+  return bad < 0 ? { violent: false } : { violent: true, text: todo[bad]!.id };
+}
+
+const flagged = new Set<string>();
+/** True once for a text, a caller and what was done with it: a client sends
+ *  the whole conversation again with every call, and that is not a new flag. */
+export function newFlag(text: string, key: string, action: string): boolean {
+  const id = `${text}\0${key}\0${action}`;
+  if (flagged.has(id)) return false;
+  if (flagged.size >= REMEMBER) flagged.clear();
+  flagged.add(id);
+  return true;
 }
 
 export const PROMPT_BLOCKED = "This request was not sent: it looks like it asks for help with violence, which this service does not allow. If that is a mistake, go back to before this message (/rewind in Claude Code) or start a new conversation, and say it another way.";
 
-export function resetPromptGuardForTests(): void { verdicts.clear(); unread.clear(); }
+export function resetPromptGuardForTests(): void { verdicts.clear(); unread.clear(); flagged.clear(); }
