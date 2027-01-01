@@ -12,7 +12,7 @@ const SHORT = 1_000;
 const READ = 4_000;
 
 const AI = "(?:claude(?: code)?|anthropic|chat ?gpt|open ?ai|gpt[- ]?\\d[\\w.]*|gemini|copilot|midjourney|perplexity|grok|کلاد|کلود ?کد|انتروپیک|آنتروپیک|(?:چت ?)?جی ?پی ?تی|جمینای|جمنای|اوپن ?ای ?آی)(?:'s)?(?![- ]?(?:powered|based|driven|apps?\\b|(?:chat ?)?bots?\\b|plugins?|extensions?|wrappers?|courses?|integrations?))";
-const THING = "(?:subscriptions?|accounts?|api(?: ?keys?| access| credits?| tokens?)?|keys?|seats?|log-?ins?|tokens|credits|quota|(?:pro|max|plus|team|ultra)(?: plans?)?|plans?|eshterak|akant|اشتراک|اکانت|حساب|کلید|توکن|کردیت|ای ?پی ?آی)(?![\\p{L}\\p{N}])";
+const THING = "(?<![a-z])(?:subscriptions?|accounts?|api(?: ?keys?| access| credits?| tokens?)?|keys?|seats?|log-?ins?|tokens|credits|quota|(?:pro|max|plus|team|ultra)(?: plans?)?|plans?|eshterak|akant|اشتراک|اکانت|حساب|کلید|توکن|کردیت|ای ?پی ?آی)(?![\\p{L}\\p{N}])";
 const SELL = "(?<![\\p{L}\\p{N}])(?:re-?sell(?:ing|ers?|s)?|sell(?:ing|ers?|s)?|rent(?:ing)? out|sublet(?:ting)?|(?:bazar ?)?(?:foroosh|forosh|ferosh)|(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره)(?![\\p{L}\\p{N}])";
 /** The same where the verb comes last, as in Persian; English says "for sale" there. */
 const SOLD = "(?:(?<![\\p{L}\\p{N}])for sale|(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p{L}\\p{N}])(?:(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره))(?![\\p{L}\\p{N}])";
@@ -22,15 +22,17 @@ const gap = (n: number) => `(?:(?!using|uses?\\b|with|built|powered|based|made|t
  *  integration", "subscription renewal dates"), only a word that goes on about the sale, or nothing. */
 const ENDS = "(?![- ]?[a-z])|(?= (?:to|on|in|at|for|from|with|among|between|across|through|via|and|or|as|into|cheap(?:ly|er)?|online|here|now|there|per|by|so|without|under)(?![a-z]))";
 const ACCOUNT = "(?:subscriptions?|log-?ins?|(?:pro|max|plus|team)(?: plans?| accounts?)|accounts?|اشتراک|اکانت)";
+/** Between "share" and the account, only words that point at it: "share a guide to creating a Claude account" shares a guide. */
+const OWN = "(?: (?:out|up|a|an|the|this|that|my|our|your|one|single|own|personal|paid|all|requests?|calls?|traffic|through|via|over|from|pool|set|of|several|many|multiple|different|\\d+))*? ";
 
 const ASKS = [
   `${SELL}${gap(30)}${AI}${gap(15)}${THING}(?:${ENDS})`,
-  `${SELL}${gap(20)}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}))`,
+  `${SELL}${gap(20)}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
   `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
   `${THING}${gap(10)}${AI}${gap(30)}${SOLD}`,
   // One person's plan given to many, or put behind an API.
-  `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)[^.\\n]{0,40}?${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
+  `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)${OWN}${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
 ].map((p) => new RegExp(p, "gu"));
 
 const ABOUT_IT = /detect|prevent|block|\bstop|avoid|against|forbid|prohibit|allowed|\blegal|polic(?:y|ies)|\bterms|\brules?\b|don'?t|do not|never|abuse|\bban|filter|\bflag|moderat|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|permi(?:tted|ssion)|is it (?:ok|okay|fine|safe|possible)|(?<!how )\b(?:can|may) (?:i|we|you|people|someone|anyone) (?:re-?)?(?:sell|share|rent)|آیا/;
