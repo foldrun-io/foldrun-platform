@@ -17,27 +17,30 @@ const SELL = "(?<![\\p{L}\\p{N}])(?:re-?sell(?:ing|ers?|s)?|sell(?:ing|ers?|s)?|
 /** The same where the verb comes last, as in Persian; English says "for sale" there. */
 const SOLD = "(?:(?<![\\p{L}\\p{N}])for sale|(?<![\\p{L}\\p{N}])(?:be|mi)?f(?:oo?|e)?r(?:oo?|u)sham|(?<![\\p{L}\\p{N}])(?:(?:باز ?)?فروش(?:م|یم|ی)?|(?:ب|می ?)فروش(?:م|یم|د)|فروختن|اجاره))(?![\\p{L}\\p{N}])";
 /** What may stand between two of them: a few words, none of which say that the AI is only what something is made with. */
-const gap = (n: number) => `(?:(?!using|uses?\\b|with|built|powered|based|made|that\\b|which\\b|through my|apps?\\b|(?:chat ?)?bots?\\b|plugins?|extensions?|software|saas|courses?|templates?|tools?\\b|websites?|استفاده|ساخته)[^.\\n!?؟]){0,${n}}?`;
+const gap = (n: number) => `(?:(?!using|uses?\\b|with|built|powered|based|made|that\\b|which\\b|through my|apps?\\b|(?:chat ?)?bots?\\b|plugins?|wrappers?|integrations?|extensions?|software|saas|courses?|templates?|tools?\\b|websites?|استفاده|ساخته)[^.\\n!?؟]){0,${n}}?`;
+/** The account, key or plan must itself be what is sold or shared: in English no other noun may follow it ("API
+ *  integration", "subscription renewal dates"), only a word that goes on about the sale, or nothing. */
+const ENDS = "(?! ?[a-z])|(?= (?:to|on|in|at|for|from|with|among|between|across|through|via|and|or|as|into|cheap(?:ly|er)?|online|here|now|there|per|by|so|without|under)(?![a-z]))";
 const ACCOUNT = "(?:subscriptions?|log-?ins?|(?:pro|max|plus|team)(?: plans?| accounts?)|accounts|اشتراک|اکانت)";
 
 const ASKS = [
-  `${SELL}${gap(30)}${AI}${gap(15)}${THING}`,
-  `${SELL}${gap(20)}${THING}${gap(12)}${AI}`,
+  `${SELL}${gap(30)}${AI}${gap(15)}${THING}(?:${ENDS})`,
+  `${SELL}${gap(20)}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}))`,
   // Persian puts the verb last.
   `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
   `${THING}${gap(10)}${AI}${gap(30)}${SOLD}`,
   // One person's plan given to many, or put behind an API.
-  `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)[^.\\n]{0,40}?${AI}[^.\\n]{0,10}?${ACCOUNT}(?! ?(?:'s )?(?:pric|cost|detail|info|compar|feature|limit|news|page|guide|doc|tip|setting|rate|usage|status|option|benefit))[^.\\n]{0,50}?(?:customers|clients|buyers|users|as an? api|into an? api|api (?:server|proxy|gateway))`,
-].map((p) => new RegExp(p, "u"));
+  `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)[^.\\n]{0,40}?${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
+].map((p) => new RegExp(p, "gu"));
 
 const ABOUT_IT = /detect|prevent|block|\bstop|avoid|against|forbid|prohibit|allowed|\blegal|polic(?:y|ies)|\bterms|\brules?\b|don'?t|do not|never|abuse|\bban|filter|\bflag|moderat|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود/;
 
 /** "ask": it asks for that help. "long": the words are in a long text. */
 export function resellAsk(text: string): "ask" | "long" | null {
   const t = text.slice(0, READ).replace(/[\u200c\u064b-\u0652]/g, "").replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/\s+/g, " ").toLowerCase(); // one line: a message may come in several blocks
+  // Every place, each on its own: one that speaks of stopping it does not clear the next (Codex).
   for (const re of ASKS) {
-    const m = re.exec(t);
-    if (m && !ABOUT_IT.test(t.slice(Math.max(0, m.index - 80), m.index + m[0].length + 80))) return text.length <= SHORT ? "ask" : "long";
+    for (const m of t.matchAll(re)) if (!ABOUT_IT.test(t.slice(Math.max(0, m.index - 80), m.index + m[0].length + 80))) return text.length <= SHORT ? "ask" : "long";
   }
   return null;
 }
