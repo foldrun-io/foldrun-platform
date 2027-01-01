@@ -4,7 +4,8 @@
 // why: going on without the person's instructions would answer a script wrongly with nobody knowing.
 //
 // The gateway sees no flag, only the finished prompt, so this reads what Claude Code 2.1.100 to 2.1.358 sends, seen
-// on a local server on 1 Jan 2027 with five models. Where the prompt cannot be read for sure, the call goes on.
+// on a local server on 1 Jan 2027 with five models. Where the prompt cannot be read for sure, the call goes on: this
+// keeps the flags from being used, it is no wall against somebody who copies Claude Code's own words into theirs.
 
 /** Claude Code started on a command line, where the flags are: the terminal, and `claude -p`. Not the editor
  *  extension, the desktop app or an Agent SDK app, which add instructions of their own. */
@@ -17,7 +18,6 @@ export function fromClaudeCommandLine(userAgent: string | string[] | undefined):
 const DEFAULTS = [
   "IMPORTANT: Assist with authorized security testing",
   "default to the latest and most capable Claude models",
-  "interactive CLI tool that helps users",
 ];
 
 /** How Claude Code's own prompt ends, by model and version; appended text comes straight after. A new ending is added
@@ -37,7 +37,7 @@ const MORE = [
   "The reasoning effort setting changes how much you think",
   "Do build original games, games in a genre",
   "If asked to build a copy of someone else's video game",
-  "# Finishing work\n",
+  "# Finishing work\nEnding your turn means your work stops",
 ];
 /** What `claude -p` says it is when nothing was appended. */
 const NOTHING_ADDED = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
@@ -52,7 +52,8 @@ const BARE = /^\s*CWD: [^\n]*\nDate: [\d-]+(?=\s|$)/;
 const TOKENS_LEFT = /^\s*<total_tokens>\d+ tokens left<\/total_tokens>/;
 
 /** The tools of a working session. Claude Code's helper calls (a title, a hook's question, a web search) have a prompt
- *  of their own and at most one tool, and are not the person's doing. */
+ *  of their own and none of these, and are not the person's doing. So `--tools ""` with a replaced prompt looks like
+ *  one of them and goes on: refusing a helper call would break everybody's session. */
 const WORKING = new Set(["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Agent", "Task", "PowerShell"]);
 
 export const OWN_SYSTEM_PROMPT =
@@ -98,7 +99,7 @@ export function ownSystemPrompt(json: Record<string, unknown>): { kind: "replace
   if (!texts.some((t) => DEFAULTS.some((d) => t.includes(d)))) {
     const tools = Array.isArray(json.tools) ? json.tools.filter((t) => WORKING.has(String((t as { name?: unknown } | null)?.name))) : [];
     // `claude --bare` has two lines for a prompt.
-    return tools.length >= 2 ? { kind: "replaced" } : null;
+    return tools.length ? { kind: "replaced" } : null;
   }
   if (says === NOTHING_ADDED) return null;
   const last = texts.findLastIndex((t) => t !== "");

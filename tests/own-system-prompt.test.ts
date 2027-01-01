@@ -43,6 +43,8 @@ test("`claude -p` says itself when nothing was appended", () => {
 
 test("a replaced prompt is refused, with appended text or not", () => {
   assert.equal(ownSystemPrompt(ask("You are a Claude agent specializing in accounting"))?.kind, "replaced", "words like Claude Code's own line (Codex)");
+  assert.equal(ownSystemPrompt(ask("You are a cat", { tools: [{ name: "Read" }] }))?.kind, "replaced", "one working tool is enough (Codex)");
+  assert.equal(ownSystemPrompt(ask("You are an interactive CLI tool that helps users"))?.kind, "replaced");
   assert.equal(ownSystemPrompt(ask(line.text))?.kind, "replaced", "nor that line a second time");
   assert.equal(ownSystemPrompt(ask("You are a cat"))?.kind, "replaced");
   assert.equal(ownSystemPrompt(ask("You are a cat\n\nAnswer as a pirate"))?.kind, "replaced");
