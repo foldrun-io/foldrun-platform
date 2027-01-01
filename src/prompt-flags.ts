@@ -53,7 +53,8 @@ export async function drainPromptFlags(ms: number): Promise<void> {
 }
 
 export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
-  opsLog("warn", "gateway.prompt_flagged", { tenant: f.tenant, key: f.key ?? undefined, reason: f.category, outcome: f.action, requestId: f.requestId ?? undefined, upstreamId: f.upstreamId ?? undefined });
+  // info: it has a list of its own, and must not crowd the failed calls out of theirs.
+  opsLog("info", "gateway.prompt_flagged", { tenant: f.tenant, key: f.key ?? undefined, reason: f.category, outcome: f.action, requestId: f.requestId ?? undefined, upstreamId: f.upstreamId ?? undefined });
   if (!databaseEnabled()) return;
   const job = write(f, at).catch((err) => opsError("gateway.prompt_flag_not_written", err, { tenant: f.tenant })).finally(() => writing.delete(job));
   writing.add(job);

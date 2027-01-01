@@ -308,6 +308,17 @@ test("clean on only some of a text's pieces is not clean (Codex)", async () => {
   }
 });
 
+test("a long history stopped by its sample is stopped again when sent again (Codex)", async () => {
+  const c = await fakeChecker();
+  const real = globalThis.fetch;
+  // Only together do the older ones read as violent.
+  globalThis.fetch = (async (u: string, o: RequestInit) => real(u, { ...o, body: String(o.body).replace(/piece 0\\npiece 1/, "BAD") })) as typeof fetch;
+  try {
+    const j = ask(Array.from({ length: 20 }, (_, i) => ({ type: "text", text: `piece ${i}` })));
+    for (const time of ["first", "second", "third"]) assert.equal((await g.checkPrompt("a", j)).level, "block", time);
+  } finally { globalThis.fetch = real; c.close(); }
+});
+
 test("a block found on part of a text is not reused once the threshold is raised (Codex)", async () => {
   const st = await import("../src/settings.ts");
   const c = await fakeChecker();

@@ -282,7 +282,16 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
   const todo: { id: string; text: string }[] = [];
   const rest: { id: string; text: string }[] = [];
   const found: GuardVerdict[] = [];
-  for (const text of personTexts(json)) {
+  const texts = personTexts(json);
+  // A long history stopped by its sample stays stopped when the same request is sent again, though its
+  // texts are then read one by one (Codex).
+  const whole = texts.length > TEXTS ? idOf(tenant, `all\0${texts.join("\0")}`) : "";
+  const before = whole && verdicts.get(whole);
+  if (before && mode === "block") {
+    const v = verdictOf(whole, before);
+    if (v.level === "block") return [v];
+  }
+  for (const text of texts) {
     const id = idOf(tenant, text);
     const was = verdicts.get(id);
     const v = was && verdictOf(id, was);
@@ -348,14 +357,17 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
     // Nothing read at all, or found clean on only some of its pieces: unchecked, and
     // NOT remembered, so the next call reads it again.
     if (row.scored === 0 || (v.level === "none" && row.scored < row.expected)) {
-      if (unread.size >= REMEMBER) unread.clear();
       // The texts joined into one wait too, or a long conversation would wait on every call.
-      for (const x of rest.length && i === todo.length - 1 ? [t, ...rest] : [t]) unread.set(x.id, Date.now() + UNREAD_MS);
+      for (const x of rest.length && i === todo.length - 1 ? [t, ...rest] : [t]) {
+        if (unread.size >= REMEMBER) unread.clear();
+        unread.set(x.id, Date.now() + UNREAD_MS);
+      }
       return { level: "none", unchecked: true, text: t.id };
     }
     // A verdict is only remembered once every piece has been read; a block is kept
     // whatever, because more reading cannot make it clean.
     if (row.scored === row.expected || v.level === "block") remember(t.id, scores);
+    if (rest.length && i === todo.length - 1 && v.level === "block") remember(whole, scores);
     return v;
   });
   return [...out.filter((v) => v.level !== "none" || v.unchecked), ...found];
