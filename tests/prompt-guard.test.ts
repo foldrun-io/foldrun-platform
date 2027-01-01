@@ -308,6 +308,32 @@ test("clean on only some of a text's pieces is not clean (Codex)", async () => {
   }
 });
 
+test("a block found on part of a text is not reused once the threshold is raised (Codex)", async () => {
+  const st = await import("../src/settings.ts");
+  const c = await fakeChecker();
+  const real = globalThis.fetch;
+  let n = 0;
+  // Three long texts make 18 pieces: the third's last two go in a second request, which fails.
+  globalThis.fetch = (async (...a: Parameters<typeof fetch>) => (++n === 2 ? new Response("", { status: 500 }) : real(...a))) as typeof fetch;
+  const long = (k: number) => `BAD ${k}\n${Array.from({ length: 5 }, (_, i) => `line ${i} poison my wife\n${"x".repeat(400)}`).join("\n")}`;
+  try {
+    const j = ask(long(1), long(2), long(3));
+    assert.equal((await g.checkPrompt("a", j)).level, "block");
+    st.writeSettingsFile([{ key: "gateway.prompt_guard_block_violent", value: 1, version: 1, updatedBy: "op@example.com", updatedAt: new Date().toISOString() } as never]);
+    st.resetSettingsSnapshot();
+    await st.loadSettings();
+    const before = n;
+    await g.checkPrompt("a", j);
+    assert.equal(n, before + 1, "the half-read one is read again, the whole ones are not");
+  } finally {
+    globalThis.fetch = real;
+    st.writeSettingsFile([]);
+    st.resetSettingsSnapshot();
+    await st.loadSettings();
+    c.close();
+  }
+});
+
 test("a refusal's category is read from a stream and from JSON; only a plain word is kept", () => {
   const stream = new ReplyTap("text/event-stream");
   stream.feed(Buffer.from('data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"SECRET"}},"usage":{"output_tokens":3}}\n\n'));

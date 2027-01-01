@@ -6,7 +6,7 @@
 // Database installs only; a call never waits on it.
 
 import crypto from "node:crypto";
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { apiKeys, auditLog, organizationDeletions, promptFlags } from "./schema.ts";
@@ -60,17 +60,19 @@ export function recordPromptFlag(f: PromptFlag, at = new Date()): void {
 }
 
 async function write(f: PromptFlag, at: Date): Promise<void> {
-  const db = ormRequired();
-  // The gateway runs in pods of its own, so a check can end after another process deleted the
-  // organization: nothing is written while a deletion is under way, nor once it ended after this
-  // call came in. A name given again later starts afresh (Codex).
-  const going = await db.select({ t: organizationDeletions.tenant }).from(organizationDeletions).where(eq(organizationDeletions.tenant, f.tenant)).limit(1);
-  const gone = await db.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.tenant, f.tenant), eq(auditLog.action, "tenant.deleted"), gte(auditLog.at, f.since ?? at))).limit(1);
-  if (going.length || gone.length) return;
-  // The person is the one who MADE the key, not provably who typed this: a key a team
-  // shares is used by all of them. A run has no key of its own.
-  const made = f.key ? (await db.select({ by: apiKeys.createdBy }).from(apiKeys).where(and(eq(apiKeys.id, f.key), eq(apiKeys.tenant, f.tenant))).limit(1))[0] : undefined;
-  await db.insert(promptFlags).values({ id: crypto.randomUUID(), at, tenant: f.tenant, key: f.key ?? null, person: made?.by ?? null, source: f.source, action: f.action, category: flagCategory(f.category), client: f.client, model: f.model ?? null, requestId: f.requestId ?? null, upstreamId: f.upstreamId ?? null, detail: f.detail ?? null });
+  await ormRequired().transaction(async (t) => {
+    // The gateway runs in pods of its own, so a check can end after another process deleted the
+    // organization. Under the deletion's own lock (tenant-delete.ts): nothing is written while one is
+    // under way, nor once one ended after this call came in. A name given again starts afresh (Codex).
+    await t.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"org-delete:" + f.tenant}, 0))`);
+    const going = await t.select({ t: organizationDeletions.tenant }).from(organizationDeletions).where(eq(organizationDeletions.tenant, f.tenant)).limit(1);
+    const gone = await t.select({ id: auditLog.id }).from(auditLog).where(and(eq(auditLog.tenant, f.tenant), eq(auditLog.action, "tenant.deleted"), gte(auditLog.at, f.since ?? at))).limit(1);
+    if (going.length || gone.length) return;
+    // The person is the one who MADE the key, not provably who typed this: a key a team
+    // shares is used by all of them. A run has no key of its own.
+    const made = f.key ? (await t.select({ by: apiKeys.createdBy }).from(apiKeys).where(and(eq(apiKeys.id, f.key), eq(apiKeys.tenant, f.tenant))).limit(1))[0] : undefined;
+    await t.insert(promptFlags).values({ id: crypto.randomUUID(), at, tenant: f.tenant, key: f.key ?? null, person: made?.by ?? null, source: f.source, action: f.action, category: flagCategory(f.category), client: f.client, model: f.model ?? null, requestId: f.requestId ?? null, upstreamId: f.upstreamId ?? null, detail: f.detail ?? null });
+  });
 }
 
 /** Every write begun so far, ended (tests, and before a read). */
@@ -78,11 +80,11 @@ export async function promptFlagsWritten(): Promise<void> {
   await Promise.all([...writing]);
 }
 
-/** The newest flags, of every organization or of one. */
-export async function recentPromptFlags(o: { tenant?: string; days?: number; limit?: number } = {}, now = new Date()) {
+/** The newest flags, of every organization or of one: of the last `days`, or `since` a time. */
+export async function recentPromptFlags(o: { tenant?: string; days?: number; since?: Date; limit?: number } = {}, now = new Date()) {
   if (!databaseEnabled()) return [];
   await promptFlagsWritten();
-  const where = [gte(promptFlags.at, new Date(now.getTime() - (o.days ?? 30) * 86_400_000))];
+  const where = [gte(promptFlags.at, o.since ?? new Date(now.getTime() - (o.days ?? 30) * 86_400_000))];
   if (o.tenant) where.push(eq(promptFlags.tenant, o.tenant));
   return ormRequired().select().from(promptFlags).where(and(...where)).orderBy(desc(promptFlags.at)).limit(Math.min(Math.max(o.limit ?? 100, 1), 500));
 }

@@ -191,7 +191,14 @@ function withinRate(): boolean {
 
 /** Why a check failed, as the log keeps it: a word, and the checker's status when it gave one. */
 class CheckFailed extends Error {
-  constructor(readonly reason: string, readonly status?: number) { super(`the prompt check failed: ${reason}`); }
+  // Plain fields: Node loads this file as it is, and knows no parameter properties.
+  reason: string;
+  status: number | undefined;
+  constructor(reason: string, status?: number) {
+    super(`the prompt check failed: ${reason}`);
+    this.reason = reason;
+    this.status = status;
+  }
 }
 
 /** Every input's scores, in one request. OpenAI takes an array, so a long text's
@@ -229,7 +236,7 @@ const idOf = (tenant: string, text: string) => crypto.createHmac("sha256", salt)
 /** What a text scored, as read and converted. The SCORES are kept, never the decision:
  *  an operator who changes a threshold must see it take effect at once, not after the
  *  memory empties (Codex). */
-interface Remembered { own: Scores; fa: Scores; truncated?: boolean; model?: string }
+interface Remembered { own: Scores; fa: Scores; truncated?: boolean; model?: string; /** Some of its pieces were never read: good for a block, and for nothing less. */ partial?: boolean }
 const verdicts = new Map<string, Remembered>();
 const unread = new Map<string, number>();
 const remember = (id: string, v: Remembered) => {
@@ -278,8 +285,8 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
   for (const text of personTexts(json)) {
     const id = idOf(tenant, text);
     const was = verdicts.get(id);
-    if (was) {
-      const v = verdictOf(id, was);
+    const v = was && verdictOf(id, was);
+    if (v && !(was.partial && v.level !== "block")) {
       if (v.level === "block" && mode === "block") return [v]; // not sent, so the rest need not be read
       if (v.level !== "none") found.push(v);
       continue;
@@ -336,7 +343,7 @@ export async function readPrompts(tenant: string, json: Record<string, unknown>,
 
   const out: GuardVerdict[] = todo.map((t, i) => {
     const row = said[i]!;
-    const scores: Remembered = { own: row.own, fa: row.fa, truncated: pieces[i]!.truncated || undefined, model: row.model };
+    const scores: Remembered = { own: row.own, fa: row.fa, truncated: pieces[i]!.truncated || undefined, model: row.model, partial: row.scored < row.expected || undefined };
     const v = verdictOf(t.id, scores);
     // Nothing read at all, or found clean on only some of its pieces: unchecked, and
     // NOT remembered, so the next call reads it again.
