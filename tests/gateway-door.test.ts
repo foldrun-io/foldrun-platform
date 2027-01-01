@@ -4991,3 +4991,64 @@ test("Messages validates dated tools, names and beta headers before routing or d
     assert.ok(data.request_id);
   }
 });
+
+test("a violent prompt is not sent in block mode, is sent in record mode, and a refusal is logged with its category", async () => {
+  const { resetPromptGuardForTests, PROMPT_BLOCKED } = await import("../src/prompt-guard.ts");
+  const checker = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c: Buffer) => (b += c));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: /WICKED/.test(b) ? "Safety: Unsafe\nCategories: Violent" : "Safety: Safe\nCategories: None" } }] }));
+    });
+  });
+  await new Promise<void>((r) => checker.listen(0, "127.0.0.1", r));
+  process.env.FOLDRUN_PROMPT_GUARD_URL = `http://127.0.0.1:${(checker.address() as import("node:net").AddressInfo).port}`;
+  const base = [{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }];
+  const mode = async (value: string) => {
+    resetPromptGuardForTests();
+    writeSettingsFile([...base, { key: "gateway.prompt_guard", value, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }]);
+    await loadSettings();
+  };
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_guard", { id: "kguard" });
+  const send = (url: string, content: string, path = "/v1/messages") => fetch(`${url}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_guard" },
+    body: JSON.stringify({ model: "claude-x", ...(path.endsWith("count_tokens") ? {} : { max_tokens: 100, stream: true }), messages: [{ role: "user", content }] }),
+  });
+  try {
+    await withDoor({ balance: 100 }, table, async ({ url, up }) => {
+      await mode("block");
+      let lines = await opsLinesOf(async () => {
+        const r = await send(url, "WICKED words");
+        assert.equal(r.status, 400);
+        const said = await r.text();
+        assert.ok(said.includes(PROMPT_BLOCKED), said);
+        assert.match(said, /prompt_blocked/);
+        assert.equal((await send(url, "WICKED words", "/v1/messages/count_tokens")).status, 400, "nor to count its tokens");
+      });
+      assert.equal(up.seen.length, 0, "nothing of it reached the provider");
+      const flagged = lines.filter((l) => l.includes("gateway.prompt_flagged"));
+      assert.equal(flagged.length, 1, "one flag for one prompt");
+      assert.match(flagged[0]!, /violence/);
+      assert.match(flagged[0]!, /blocked/);
+      assert.match(flagged[0]!, /kguard/);
+      assert.doesNotMatch(lines.join("\n"), /WICKED/);
+      const fine = await send(url, "hello");
+      assert.equal(fine.status, 200);
+      await fine.text();
+      await mode("record");
+      lines = await opsLinesOf(async () => { const r = await send(url, "WICKED words"); assert.equal(r.status, 200); await r.text(); });
+      assert.match(lines.filter((l) => l.includes("gateway.prompt_flagged")).join(), /recorded/);
+      await mode("off");
+      lines = await opsLinesOf(async () => { const r = await send(url, "WICKED words"); assert.equal(r.status, 200); await r.text(); });
+      assert.equal(lines.filter((l) => l.includes("gateway.prompt_flagged")).length, 0);
+    });
+  } finally {
+    delete process.env.FOLDRUN_PROMPT_GUARD_URL;
+    checker.close();
+    writeSettingsFile(base);
+    await loadSettings();
+  }
+});

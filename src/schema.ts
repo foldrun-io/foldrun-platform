@@ -2644,6 +2644,30 @@ export const gatewayCalls = pgTable(
   (t) => [index("gateway_calls_tenant_at_idx").on(t.tenant, t.at), index("gateway_calls_at_idx").on(t.at)],
 );
 
+/** A prompt that was refused or stopped (prompt-flags.ts): who, when and the
+ *  category, by the provider (`source` provider) or by foldrun's own check.
+ *  NEVER the prompt or a reply. Pruned after PROMPT_FLAGS_KEEP_DAYS. */
+export const promptFlags = pgTable(
+  "prompt_flags",
+  {
+    id: text("id").primaryKey(),
+    at: timestamp("at", { withTimezone: true }).notNull().default(now()),
+    tenant: text("tenant").notNull(),
+    key: text("key"),
+    /** Who made the key. */
+    person: text("person"),
+    source: text("source").notNull(),
+    action: text("action").notNull(),
+    category: text("category").notNull(),
+    client: text("client").notNull(),
+    model: text("model"),
+    requestId: text("request_id"),
+    /** The provider's own request id: what its support asks for. */
+    upstreamId: text("upstream_id"),
+  },
+  (t) => [index("prompt_flags_tenant_at_idx").on(t.tenant, t.at), index("prompt_flags_at_idx").on(t.at)],
+);
+
 /** An account's switched-on trace (FOL-581): while `until` is in the future the
  *  gateway keeps, for this account's own calls, what the model asked its tools
  *  to do (the tool name and its input, secrets masked, cut) — never a prompt,

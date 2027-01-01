@@ -244,6 +244,8 @@ export function paidClaudeRoutes(tenant: string): ClaudeRoute[] {
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
 export const OPEN_SETTINGS: SettingDef[] = [
+  { key: "gateway.prompt_guard", env: "FOLDRUN_GATEWAY_PROMPT_GUARD", consoleOnly: true, type: "string", pattern: /^(off|record|block)$/, maxLength: 6, default: "off", group: "access",
+    label: "Check prompts for violence", help: "off, record (sent, and noted with the account and time) or block (not sent to any model). Needs the checker's address (FOLDRUN_PROMPT_GUARD_URL); without it nothing is checked. The prompt itself is never kept." },
   { key: "gateway.batch_concurrency", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY", consoleOnly: true, type: "integer", min: 0, default: 8, group: "limits", label: "Concurrent batch requests", help: "Maximum batch requests running across all workers." },
   { key: "gateway.batch_concurrency_per_team", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY_PER_TEAM", consoleOnly: true, type: "integer", min: 0, default: 2, group: "limits", label: "Concurrent batch requests per organization", help: "Maximum batch requests one organization can run at once." },
   { key: "gateway.batch_max_requests", env: "FOLDRUN_GATEWAY_BATCH_MAX_REQUESTS", consoleOnly: true, type: "integer", min: 1, default: 10000, group: "limits", label: "Requests per batch", help: "Maximum requests accepted in one Messages batch." },

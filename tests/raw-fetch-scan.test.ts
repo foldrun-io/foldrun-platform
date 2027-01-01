@@ -26,6 +26,7 @@ const SRC = path.join(import.meta.dirname, "..", "src");
 const RAW = /(^|[^.\w$])(fetch|undiciFetch)\(|\bhttps?\.(request|get)\(|\b(net|tls)\.connect\(|\bhttp2\.connect\(|new WebSocket\(/g;
 
 const ALLOWED: Record<string, { count: number; why: string }> = {
+  "prompt-guard.ts": { count: 1, why: "the prompt checker, FOLDRUN_PROMPT_GUARD_URL: operator env, an in-cluster service (1 Jan 2027); nothing of the caller's names it" },
   "sms.ts": { count: 2, why: "Melipayamak and Twilio, fixed hosts (the account's own credentials, not an address it chose)" },
   "code-jobs.ts": { count: 1, why: "postCodeCall: the one call to a code job's own pod, at the address the worker's kubectl wait gave it (FOL-303), never a tenant's URL" },
   "browse-service.mjs": { count: 2, why: "the browse relay (C4): plain HTTP, and the CONNECT tunnel's socket, to the egress proxy only, FOLDRUN_BROWSE_EGRESS from the pod spec; the tenant's URL is the proxy's request line, which the forward door holds to the lease" },

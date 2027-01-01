@@ -70,6 +70,8 @@ import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, providerErrorStatus, ProviderStreamError } from "./anthropic-stream.ts";
 import { answerHeaders, brokenAnswerWords, errorEventFilter, newRequestId, publicError, retiredCheckError, retryAfterSeconds, traceIdOf, unservedSdkRoute, upstreamIdOf, type PublicError } from "./gateway-boundary.ts";
+import { recordPromptFlag } from "./prompt-flags.ts";
+import { PROMPT_BLOCKED, checkPrompt, promptGuardMode } from "./prompt-guard.ts";
 import { betasFor, droppedBetaNames, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
@@ -2811,6 +2813,18 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   });
 }
 
+/** A model's refusal is kept with its category, whoever asked: a key at the
+ *  door or a run (watchCall leaves runs out). */
+function watchRefusal(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho): void {
+  if (typeof res.once !== "function") return;
+  res.once("close", () => {
+    const seen = observed.get(res);
+    const shape = seen?.tap ? callShape(seen.request, seen.tap.result()) : null;
+    if (shape?.stopReason !== "refusal") return;
+    recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "provider", action: "refused", category: shape.refusalCategory ?? "unnamed", client: clientOf(req.headers["user-agent"]).client, model: seen!.model, requestId: requestIdOf(res), upstreamId: seen!.upstreamId });
+  });
+}
+
 export async function serveModelCall(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   // A run's call through the egress proxy comes here without the door's own
   // authentication, so nothing had named its caller: its refusals logged
@@ -2821,6 +2835,7 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   if (opts.fromLease) await answerInOrgBrand(res, who.tenant);
   requestIdOf(res);
   watchCall(req, res, who, opts);
+  watchRefusal(req, res, who);
   return serveModelCallRouted(req, res, who, opts);
 }
 
@@ -2844,6 +2859,15 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
       if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, err instanceof InvalidToolDeclaration ? undefined : "server_tool_not_offered");
       throw err;
     }
+  }
+  // Before anything of it reaches a model, count_tokens too. Not for a round of a tool loop (opts.body): the
+  // person's words were read on the first.
+  const guard = parsed && (!opts.body || opts.batch) ? promptGuardMode() : "off";
+  if (parsed && guard !== "off") {
+    const got = await checkPrompt(who.tenant, parsed);
+    if (res.destroyed || opts.isGone()) return;
+    if (got.violent && got.fresh) recordPromptFlag({ tenant: who.tenant, key: who.keyId, source: "foldrun", action: guard === "block" ? "blocked" : "recorded", category: "violence", client: clientOf(req.headers["user-agent"]).client, model: typeof parsed.model === "string" ? logModel(parsed.model) : null, requestId: requestIdOf(res) });
+    if (got.violent && guard === "block") return fail(res, 400, PROMPT_BLOCKED, { "x-should-retry": "false" }, "prompt_blocked");
   }
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");

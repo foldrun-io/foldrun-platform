@@ -2,6 +2,8 @@
 // (FOL-581). Never a tool's input, a URL, text or a result: those are the
 // account's content and must not reach a log line or a metric.
 
+import { flagCategory } from "./prompt-flags.ts";
+
 const FAMILIES: Array<[string, RegExp]> = [
   ["browser", /(^|__)(tabs_context_mcp|tabs_create_mcp|navigate|computer|read_page|browser_batch|find|form_input|get_page_text|web_browse)$|chrome/i],
   ["bash", /^(bash|shell)$/i],
@@ -30,6 +32,8 @@ export interface CallShape {
   families: Partial<Record<ToolFamily, number>>;
   errorFamilies: Partial<Record<ToolFamily, number>>;
   stopReason: string;
+  /** The policy category of a refusal, as the provider names it (`stop_details.category`). */
+  refusalCategory?: string;
   inputTokens: number;
   /** Input read from or written to the prompt cache: Anthropic's `input_tokens` leaves these out. */
   cachedInputTokens: number;
@@ -77,7 +81,7 @@ export function callShape(request: unknown, reply: unknown): CallShape {
   const stop = typeof rp.stop_reason === "string" && STOPS.has(rp.stop_reason) ? rp.stop_reason : "other";
   return {
     toolsOffered: arr(rq.tools).length, toolCalls: calls, parallelCalls: calls, repeatedCalls: repeated, toolErrors,
-    families, errorFamilies, stopReason: stop, inputTokens: num(rp.usage?.input_tokens), outputTokens: num(rp.usage?.output_tokens),
+    families, errorFamilies, stopReason: stop, ...(stop === "refusal" ? { refusalCategory: flagCategory(rp.stop_details?.category) } : {}), inputTokens: num(rp.usage?.input_tokens), outputTokens: num(rp.usage?.output_tokens),
     cachedInputTokens: num(rp.usage?.cache_creation_input_tokens) + num(rp.usage?.cache_read_input_tokens),
   };
 }
@@ -142,6 +146,7 @@ export class ReplyTap {
   private json = "";
   private blocks: Array<{ type: "tool_use"; name: string }> = [];
   private stop: string | undefined;
+  private stopDetails: unknown;
   private usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   static readonly MAX = 4 * 1024 * 1024;
   private seen = 0;
@@ -178,11 +183,11 @@ export class ReplyTap {
     if (e?.type === "message_start") { this.usage.input_tokens = num(e.message?.usage?.input_tokens); this.usage.output_tokens = num(e.message?.usage?.output_tokens); this.usage.cache_creation_input_tokens = num(e.message?.usage?.cache_creation_input_tokens); this.usage.cache_read_input_tokens = num(e.message?.usage?.cache_read_input_tokens); }
     else if (e?.type === "content_block_start" && e.content_block?.type === "tool_use") { this.blocks.push({ type: "tool_use", name: String(e.content_block.name ?? "") }); if (this.capture) this.inputs.set(num(e.index), { tool: String(e.content_block.name ?? ""), json: "" }); }
     else if (this.capture && e?.type === "content_block_delta" && e.delta?.type === "input_json_delta") { const t = this.inputs.get(num(e.index)); if (t && t.json.length < 8000) t.json += String(e.delta.partial_json ?? ""); }
-    else if (e?.type === "message_delta") { if (e.delta?.stop_reason) this.stop = e.delta.stop_reason; if (e.usage?.output_tokens !== undefined) this.usage.output_tokens = num(e.usage.output_tokens); }
+    else if (e?.type === "message_delta") { if (e.delta?.stop_reason) this.stop = e.delta.stop_reason; if (e.delta?.stop_details) this.stopDetails = { category: e.delta.stop_details.category }; if (e.usage?.output_tokens !== undefined) this.usage.output_tokens = num(e.usage.output_tokens); }
   }
   result(): unknown {
     if (!this.sse) { try { return JSON.parse(this.json); } catch { return null; } }
-    return { content: this.blocks, stop_reason: this.stop, usage: this.usage };
+    return { content: this.blocks, stop_reason: this.stop, stop_details: this.stopDetails, usage: this.usage };
   }
 }
 
