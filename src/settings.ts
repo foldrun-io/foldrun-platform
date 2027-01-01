@@ -246,7 +246,7 @@ export function paidClaudeRoutes(tenant: string): ClaudeRoute[] {
 export const OPEN_SETTINGS: SettingDef[] = [
   { key: "gateway.claude_default_prompt_only", env: "FOLDRUN_GATEWAY_CLAUDE_DEFAULT_PROMPT_ONLY", consoleOnly: true, type: "boolean", default: true, group: "access",
     label: "Claude Code's own system prompt only", help: "For Claude Code on a command line: text added with --append-system-prompt is left out, and a prompt replaced with --system-prompt is refused with a reason. Turn it off if a new Claude Code version is refused by mistake." },
-  { key: "gateway.prompt_guard", env: "FOLDRUN_GATEWAY_PROMPT_GUARD", consoleOnly: true, type: "string", pattern: /^(off|record|block)$/, maxLength: 6, default: "off", group: "access",
+  { key: "gateway.prompt_guard", env: "FOLDRUN_GATEWAY_PROMPT_GUARD", consoleOnly: true, type: "string", pattern: /^(off|record|block)$/, maxLength: 6, default: "block", group: "access",
     label: "Check prompts for violence", help: "off, record (sent, and noted with the organization and time; the call never waits for the answer) or block (not sent to any model). Needs the checker's key (FOLDRUN_PROMPT_GUARD_KEY); without it nothing is checked. The prompt itself is never kept." },
   { key: "gateway.prompt_guard_record_violent", env: "FOLDRUN_GATEWAY_PROMPT_GUARD_RECORD_VIOLENT", consoleOnly: true, type: "number", min: 0, max: 1, default: 0.1, group: "access",
     label: "Record at asking-for-violence score", help: "The moderation model's illicit/violent score at which a prompt is noted. Measured 1 Jan 2027: 0.1 caught 55 of 63 violent prompts and noted 7 of 92 harmless ones." },
