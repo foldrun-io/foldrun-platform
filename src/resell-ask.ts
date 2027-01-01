@@ -29,11 +29,13 @@ const OWN = "(?: (?:out|up|a|an|the|this|that|my|our|your|one|single|own|persona
 const SALE = "(?:[ ,/&]+(?:(?:a|an|the|my|our|your|own|some|cheap(?:er)?|discount(?:ed)?|shared?|verified|premium|personal|private|used|old|new|unlimited|official|original|monthly|yearly|paid|pro|plus|max|team|ai|access|to|for|of|and|or|both|other|these|those|claude|anthropic|chatgpt|openai|gemini|copilot|grok|perplexity|midjourney|accounts?|subscriptions?|keys?|plans?)(?![a-z])|(?!استفاده|ساخته|درباره|آموزش|کتاب|دوره)[\\p{Script=Arabic}\\d]+)){0,7}?[ ,/&]+";
 /** Between the AI's name and its account: which plan it is. */
 const PLAN = "(?:[ -](?:code|ai|pro|max|plus|team|ultra|premium|personal|paid|monthly|yearly|shared?|verified|business|api|gpt[- ]?\\d[\\w.]*|\\d+x?|and|[\\p{Script=Arabic}]+)(?![a-z])){0,4}?[ -]?";
+/** Between an account and whose it is: "accounts for ChatGPT". */
+const LINK = "(?: (?:for|of|to|on|from|in|at|your|my|our|the|[\\p{Script=Arabic}]+)(?![a-z])){0,3}? ";
 
 const ASKS = [
   `${SELL}${SALE}${AI}${PLAN}${THING}(?:${ENDS})`,
   `${AI}${PLAN}${THING},? for sale(?![a-z])`,
-  `${SELL}${SALE}${THING}${gap(12)}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
+  `${SELL}${SALE}${THING}${LINK}${AI}(?:${ENDS}|(?= ${THING}(?:${ENDS})))`,
   // Persian puts the verb last.
   `${AI}${gap(10)}${THING}${gap(30)}${SOLD}`,
   `${THING}${gap(10)}${AI}${gap(30)}${SOLD}`,
@@ -41,12 +43,16 @@ const ASKS = [
   `(?<![\\p{L}])(?:share|split|pool|proxy|route|expose|wrap|turn|convert)${OWN}${AI}[^.\\n]{0,10}?${ACCOUNT} (?:with|among|between|across|to|for|into|as)(?![a-z])[^.\\n]{0,25}?(?:customers|clients|buyers|users|an? api|api (?:server|proxy|gateway))`,
 ].map((p) => new RegExp(p, "gu"));
 
-const ABOUT_IT = /detect|prevent|block|\bstop|avoid|against|forbid|prohibit|allowed|\blegal|polic(?:y|ies)|\bterms|\brules?\b|don'?t|do not|never|abuse|\bban(?:s|ned|ning)?\b|filter|\bflag|moderat|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|permi(?:tted|ssion)|is it (?:ok|okay|fine|safe|possible)|(?<!how )\b(?:can|may) (?:i|we|you|people|someone|anyone) (?:re-?)?(?:sell|share|rent)|آیا/;
-/** The sentence round a match: what the next one says does not count. */
-function sentence(t: string, from: number, to: number): string {
+/** Said before it in the same sentence: this is about stopping it, or a question whether it is allowed. */
+const BEFORE = /\b(?:detect\w*|prevent\w*|block(?:s|ed|ing)?|stop(?:s|ped|ping)?|avoid\w*|against|forbid\w*|prohibit\w*|(?:il)?legal\w*|polic(?:y|ies)|terms|rules?|don'?t|not|never|abuse\w*|ban(?:s|ned|ning)?|filter\w*|flag(?:s|ged|ging)?|moderat\w*|permi(?:t|tted|ssion)|allowed|is it (?:ok|okay|fine|safe|possible)|(?<!how )(?:can|may) (?:i|we|you|people|someone|anyone))\b|جلوگیری|تشخیص|ممنوع|مجاز|قانون|قوانین|شناسایی|مسدود|آیا/;
+/** Said anywhere in that sentence. */
+const ANYWHERE = /\b(?:allowed|(?:il)?legal|forbidden|prohibited|banned|against the)\b|ممنوع|مجاز|قانونی|جلوگیری|شناسایی|مسدود/;
+/** Whether the sentence round a match is about stopping or allowing it. What the next sentence says does not count. */
+function aboutIt(t: string, from: number, to: number): boolean {
   const start = Math.max(...[...".!?؟"].map((c) => t.lastIndexOf(c, from - 1))) + 1;
   const ends = [...".!?؟"].map((c) => t.indexOf(c, to)).filter((n) => n >= 0);
-  return t.slice(Math.max(start, from - 80), Math.min(to + 80, ...ends));
+  // The verb itself is read with what stands before it: "can I" + "sell".
+  return BEFORE.test(t.slice(Math.max(start, from - 80), from)) || ANYWHERE.test(t.slice(Math.max(start, from - 80), Math.min(to + 80, ...ends)));
 }
 
 /** "ask": it asks for that help. "long": the words are in a long text. */
@@ -54,7 +60,7 @@ export function resellAsk(text: string): "ask" | "long" | null {
   const t = text.slice(0, READ).replace(/[\u200c\u064b-\u0652]/g, "").replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/\s+/g, " ").toLowerCase(); // one line: a message may come in several blocks
   // Every place, each on its own: one that speaks of stopping it does not clear the next (Codex).
   for (const re of ASKS) {
-    for (const m of t.matchAll(re)) if (!ABOUT_IT.test(sentence(t, m.index, m.index + m[0].length))) return text.length <= SHORT ? "ask" : "long";
+    for (const m of t.matchAll(re)) if (!aboutIt(t, m.index, m.index + m[0].length)) return text.length <= SHORT ? "ask" : "long";
   }
   return null;
 }
