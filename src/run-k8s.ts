@@ -127,6 +127,7 @@ import { clearSnapshotOutputs, keepSnapshotOutputs, legacyHandedIn, makeSnapshot
 import { refusalText } from "../../foldrun-core/src/run-output-refusal.ts";
 import type { RefusedOutput } from "../../foldrun-core/src/store.ts";
 import { stageRunInputs } from "../../foldrun-core/src/storage.ts";
+import { UNCHANGED_TAR_JS, handedLargeFiles, leftOutLine, storageLeftOut } from "../../foldrun-core/src/step-storage.ts";
 import { INPUTS_DIR, stagedLine } from "../../foldrun-core/src/run-inputs.ts";
 import { textBesideInputs } from "../../foldrun-core/src/input-text.ts";
 import { platform as corePlatform } from "../../foldrun-core/src/platform.ts";
@@ -1169,6 +1170,30 @@ export function packArgs(ns: string, name: string): string[] {
   return ["exec", "-n", ns, name, "--", "tar", "-cf", "-", "--hard-dereference", "-C", "/workspace", "."];
 }
 
+/** The same, without the large stored files the step left as they were: it is
+ *  told their shas on stdin (core step-storage.ts). */
+export function packChangedArgs(ns: string, name: string): string[] {
+  return ["exec", "-i", "-n", ns, name, "--", "node", "-e", UNCHANGED_TAR_JS, "/workspace"];
+}
+
+/** The step's folder back from its pod: only what it changed of the large
+ *  stored files it was handed. When the sandbox cannot say (an image with no
+ *  node, no memory left for it), all of it, as before. */
+export async function copyBackChanged(
+  ns: string,
+  name: string,
+  dest: string,
+  handed: [string, string][],
+  maxBytes: number,
+): Promise<Awaited<ReturnType<typeof copyOutOfPod>>> {
+  if (handed.length) {
+    const back = await copyOutOfPod(packChangedArgs(ns, name), dest, undefined, maxBytes, JSON.stringify(handed));
+    if (back.status === 0 || back.final || detaching) return back; // detached: the next driver copies it
+    for (const e of fs.readdirSync(dest)) fs.rmSync(path.join(dest, e), { recursive: true, force: true });
+  }
+  return copyOutOfPod(packArgs(ns, name), dest, undefined, maxBytes);
+}
+
 /**
  * Run the pack exec and unpack its stream into `dest` with this host's tar,
  * as stageIn does the other way. Keeps kubectl cp's symlink rule: a link whose
@@ -1186,9 +1211,13 @@ export function copyOutOfPod(
   dest: string,
   timeoutMs = 300_000,
   maxBytes = Infinity,
-): Promise<{ status: number | null; out: string; droppedLinks?: number }> {
+  input?: string,
+): Promise<{ status: number | null; out: string; droppedLinks?: number; final?: true }> {
   return new Promise((resolve) => {
-    const src = spawn(/*turbopackIgnore: true*/ kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
+    const src = spawn(/*turbopackIgnore: true*/ kubectl(), packArgv, { stdio: ["pipe", "pipe", "pipe"] });
+    // A pack that ends before it read all of it: its own status says why.
+    src.stdin.on("error", () => {});
+    src.stdin.end(input ?? "");
     const sink = spawn(/*turbopackIgnore: true*/ tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
     streams.add(src);
     streams.add(sink);
@@ -1199,6 +1228,7 @@ export function copyOutOfPod(
     let settled = false;
     let bytes = 0;
     let over = false;
+    let late = false;
     const finish = () => {
       if (settled || srcStatus === undefined || sinkStatus === undefined) return;
       settled = true;
@@ -1211,14 +1241,15 @@ export function copyOutOfPod(
         try {
           for (const e of fs.readdirSync(dest)) fs.rmSync(path.join(dest, e), { recursive: true, force: true });
         } catch { /* the caller removes the folder as well */ }
-        resolve({ status: null, out: srcErr });
+        resolve({ status: null, out: srcErr, final: true }); // asked again it would be the same
         return;
       }
       const status = srcStatus !== 0 ? srcStatus : sinkStatus;
       const droppedLinks = status === 0 ? dropEscapingLinks(dest) : 0;
-      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : ""), ...(droppedLinks ? { droppedLinks } : {}) });
+      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : ""), ...(droppedLinks ? { droppedLinks } : {}), ...(late ? { final: true as const } : {}) });
     };
     const timer = setTimeout(() => {
+      late = true;
       srcErr += `\ncopy-out gave no answer in ${Math.round(timeoutMs / 1000)}s`;
       src.kill("SIGKILL");
       sink.kill("SIGKILL");
@@ -2120,9 +2151,11 @@ async function runStepInK8sOnce(
     // From the revision head when `revisions.read` is on and the head can
     // give every blob; otherwise the folder (stage-from-head.ts).
     // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
-    const skipStaged = (rel: string) => isPlatformPath(rel) || retiredScriptPath(rel) || Boolean(args.snapshot && sharedOutputsPath(rel));
+    const skipStaged = (rel: string) => isPlatformPath(rel) || retiredScriptPath(rel) || Boolean(args.snapshot && sharedOutputsPath(rel)) || leftOut.paths.has(rel);
     // FOL-668: a reuse: step is given exactly the files its key was made from, and nothing else.
     if (args.pinned) stagePinned(args.pinned, wsIn, libIn);
+    const leftOut = storageLeftOut(args.workspaceRoot, args.pinned ? undefined : args.storageInputs);
+    if (leftOut.paths.size) args.emit("info", leftOutLine(leftOut));
     const fromHead = args.pinned ? true : args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
       await copyForStep(args.workspaceRoot, wsIn, skipStaged);
@@ -2130,7 +2163,7 @@ async function runStepInK8sOnce(
     // A test run: what its earlier steps wrote, over the real files, before
     // the times and the baseline are taken (core test-mode#overlayTestWrites).
     if (args.divert) {
-      const laid = overlayTestWrites(wsIn, args.divert.to);
+      const laid = overlayTestWrites(wsIn, args.divert.to, storageLeftOut(args.divert.to, args.pinned ? undefined : args.storageInputs).paths);
       if (laid.length) args.emit("info", `test: this step sees ${laid.length} file${laid.length === 1 ? "" : "s"} earlier steps of this run wrote`);
     }
     // A snapshot step (Part B3): the folder a person sent, at
@@ -3109,7 +3142,9 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(copyBackDisk));
+    // A pinned or a snapshot step is compared as a whole tree, so all of it comes.
+    const handed = args.pinned || args.snapshot ? [] : handedLargeFiles(baseline, args.handedBack?.());
+    const back = await copyBackChanged(ns, name, wsOut, handed, copyBackCap(copyBackDisk));
     if (back.status !== 0) await checkRunnerOom();
     // Before the checks below, so none of them is old when the files land.
     else await warmTree(wsOut);
