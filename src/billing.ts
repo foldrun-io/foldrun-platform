@@ -276,6 +276,8 @@ export interface PricingCatalogue {
    *  (FOL-569); no build since writes it. Absent from an older build. */
   tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; /** What a person calls it, from core's tool-titles table (FOL-608); `tool` stays the key. Absent from an older build. */ title?: string; unit: string; usd: number; minimum?: string; /** @deprecated extract before FOL-569; never written now. */ charged?: false; forSale?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
+  /** The ready sandbox sizes (core READY_SIZES), priced as the example is. Absent from an older build. */
+  sizes?: { vcpu: number; memGiB: number; creditsPerHour: number }[];
   models: { margin: number; providers: string[]; soon: string[]; prices: CustomerModelPrice[] };
 }
 
