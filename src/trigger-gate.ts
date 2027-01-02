@@ -365,7 +365,7 @@ export async function admitTrigger(
   // idempotency key, throttle, debounce or disable_after. Written down all
   // the same — "the hook fired and nothing ran" is this page's question.
   if (flow.filter != null && opts.fields !== undefined) {
-    const v = matchFilter(flow.filter, opts.fields);
+    const v = matchFilter(flow.filter, opts.fields, flow.trigger);
     if (!v.match) {
       const detail = `filter: ${v.reason} — no run started`;
       note("filtered", detail);

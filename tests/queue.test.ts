@@ -754,6 +754,24 @@ test("flowHasLiveRun sees queued, running and parked runs — not finished ones"
     assert.equal(flowHasLiveRun("acme", "desk", "pipeline"), false);
   }));
 
+test("a re-run reads `wait: until` again, never the source run's time; a duration's deadline is kept", async () =>
+  await withWorkspace(async () => {
+    const step = (group: number, over: Record<string, unknown>) =>
+      ({ agent: "emailer", instruction: "x", group, optional: false, status: "completed", events: [], result: "ok", costUsd: 0, ...over });
+    writeRun("acme", "desk", {
+      id: "run-until", flow: "pipeline", status: "failed", startedAt: "2026-08-26T00:00:00.000Z", finishedAt: "2026-08-26T00:10:00.000Z",
+      steps: [
+        step(1, { data: { at: "2026-08-26T00:05:00Z" } }),
+        step(2, { waitTill: "at", waitUntil: "2026-08-26T00:05:00.000Z" }),
+        step(3, { waitSecs: 60, waitUntil: "2026-08-26T00:06:00.000Z" }),
+      ],
+    } as unknown as RunRecord);
+    const rerun = await rerunFrom("acme", "desk", "run-until", { step: 1 });
+    assert.equal(rerun.steps[1].waitTill, "at");
+    assert.equal(rerun.steps[1].waitUntil, undefined);
+    assert.equal(rerun.steps[2].waitUntil, "2026-08-26T00:06:00.000Z");
+  }));
+
 test("a wait: parks the run in the queue with a deadline, and the queue honours it", async () =>
   await withWorkspace(async () => {
     // A flow whose FIRST step waits — parks before any model could be

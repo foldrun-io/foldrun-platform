@@ -1495,7 +1495,7 @@ export async function rerunFrom(
     retry: f.retry, timeout: f.timeout, verify: f.verify,
     loop: f.loop, until: f.until,
     each: f.each, eachPath: f.eachPath, max: f.max,
-    onFail: f.onFail, waitSecs: f.waitSecs, waitFor: f.waitFor, ask: f.ask,
+    onFail: f.onFail, waitSecs: f.waitSecs, waitTill: f.waitTill, waitFor: f.waitFor, ask: f.ask,
     preview: f.preview, delegate: f.delegate, output: f.output,
     schema: f.schema, schemaPath: f.schemaPath, parallel: f.parallel,
     maxTurns: f.maxTurns, limits: f.limits, nestedCaps: f.nestedCaps,
@@ -1612,6 +1612,9 @@ export async function rerunFrom(
       calls: undefined,
       attempts: 0,
       skipReason: undefined,
+      // The time it waited for was read from the source run: read again, or a
+      // re-run with a later time would start at the old one.
+      ...(step.waitTill !== undefined ? { waitUntil: undefined } : {}),
       approvedAt: undefined,
       // The source run's answer is not this run's (Codex r2): the new approval says its own, or nothing.
       approvalNote: undefined,
