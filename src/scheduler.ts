@@ -609,7 +609,7 @@ export interface SchedulePlan {
  *  Throws when the plan cannot be read: the tick then leaves that account's
  *  scheduled flows for the next one (Codex r1 #9). */
 export async function schedulePlanOf(tenant: string): Promise<SchedulePlan | null> {
-  const a = await enforcedLimits(tenant);
+  const a = await enforcedLimits(tenant, { only: "schedule_min_minutes" });
   if (!a) return null;
   const max = allowedOf(a, "scheduled_flows");
   return { maxFlows: typeof max === "number" ? max : null, minMinutes: minScheduleMinutes(a) };
@@ -659,6 +659,8 @@ export function lastEligibleFireIn(cron: Cron, after: Date, now: Date, timeZone:
 /** When an account's flow past its plan's count was last said to be held,
  *  so the trigger log says it once an hour, not every minute. */
 const heldTold = new Map<string, number>();
+/** The same for a flow whose schedule is closer than its plan allows, once a day. */
+const gapTold = new Map<string, number>();
 
 export interface DueFlow {
   tenant: string;
@@ -758,6 +760,12 @@ export function findDueFlows(
         // up late (Codex r1 #8).
         if (!fired && eligible?.raw) {
           state.lastFired[key] = now.toISOString();
+          // Said once a day: its person sees why it runs less often.
+          if (now.getTime() - (gapTold.get(key) ?? 0) >= 24 * 60 * 60_000) {
+            gapTold.set(key, now.getTime());
+            opsLog("info", "scheduler.not_fired", { tenant, workspace: workspace.name, flow: flow.name, reason: "plan_schedule_gap" });
+            recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail: `its schedule (${flow.schedule}) is closer together than the organization's ${minMinutes} minutes between scheduled runs, so only the first fire of each ${minMinutes} minutes runs — to start work the moment something happens, use trigger: storage or webhook` });
+          }
           continue;
         }
         if (fired) {
