@@ -844,7 +844,7 @@ export interface Billing {
    *  copy of the plan, for a write a limit can refuse. A read that fails
    *  throws, never "no plan". Absent: no plans, nothing limited. */
   trustLimits?(tenant: string, on?: Db): Promise<TrustLimits | null>;
-  planLimits?(tenant: string, opts?: { fresh?: boolean; enforcing?: boolean }): Promise<import("./plan-limits.ts").PlanLimitsAnswer | null>;
+  planLimits?(tenant: string, opts?: { fresh?: boolean; enforcing?: boolean; only?: "schedule_min_minutes" }): Promise<import("./plan-limits.ts").PlanLimitsAnswer | null>;
   /** The rates in force (see MeterRates). Absent: nothing is priced. */
   meterRates?(): MeterRates;
   /** The account's credits as the Usage page shows them. Absent: none. */

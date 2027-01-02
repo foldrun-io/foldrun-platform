@@ -142,6 +142,10 @@ export interface PlanLimitsAnswer {
   /** Nothing limits this account (the platform's own, one the operator
    *  charges nothing; and, for a door asking, limits off). */
   exempt?: true;
+  /** The gap between scheduled runs holds although `on` is false (its own
+   *  switch, owner, 2 Jan 2027): a view shows that one figure. A door that
+   *  asks with `only` is answered `on: true` and that figure alone. */
+  gapAlone?: true;
   /** The column this account is held to now. */
   tier: PlanTier;
   /** Every column's figures, for the plan cards and the upgrade offer. */
@@ -171,8 +175,10 @@ export async function planLimitsView(tenant: string): Promise<PlanLimitsAnswer |
 
 /** The figures that hold an account now, or null when nothing does: an
  *  install without plans, an exempt account, or limits off. `fresh`
- *  for a write a limit can refuse (a purchase is seen at once). */
-export async function enforcedLimits(tenant: string, opts: { fresh?: boolean } = {}): Promise<PlanLimitsAnswer | null> {
+ *  for a write a limit can refuse (a purchase is seen at once). `only`: the
+ *  caller holds the gap between scheduled runs, which may hold by itself; the
+ *  answer then has no other figure, so its other checks pass. */
+export async function enforcedLimits(tenant: string, opts: { fresh?: boolean; only?: "schedule_min_minutes" } = {}): Promise<PlanLimitsAnswer | null> {
   const read = (await billing()).planLimits;
   if (!read) return null;
   const a = await read(tenant, { ...opts, enforcing: true });
