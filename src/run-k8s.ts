@@ -793,6 +793,44 @@ export function cappedCpuRequest(request: string, limit: string): string {
   return Number.isFinite(r) && Number.isFinite(l) && r > l ? limit : request;
 }
 
+/** The most cores a runner server is started with (foldrun-infra
+ *  runners-nodepool.yaml: up to 4xlarge). */
+const MOST_NODE_CORES = 16;
+
+/** The CPU a pod with this limit reserves: its class's figure, or the share of
+ *  its own cores in FOLDRUN_RUNNER_CPU_RESERVE (0 to 1) when that is more. The
+ *  class alone hid what `compute:` asked for, so several 8-core jobs could be
+ *  put on one 4-core server (2 Jan 2027). Unset: the class's, as before. */
+export function cpuReservation(size: "small" | "large" | "heavy" | undefined, limit: string, env: NodeJS.ProcessEnv = process.env): string {
+  const own = cpuRequestFor(size);
+  const share = Number(env.FOLDRUN_RUNNER_CPU_RESERVE);
+  const cores = cpuMillis(limit);
+  if (!(share > 0 && share <= 1) || !Number.isFinite(cores)) return cappedCpuRequest(own, limit);
+  // Never more than the biggest server has free beside its own system: past it the pod would never start.
+  const want = Math.min((MOST_NODE_CORES - 1) * 1000, Math.floor(cores * share));
+  return cappedCpuRequest(want > cpuMillis(own) ? `${want}m` : own, limit);
+}
+
+/** A pod may only land on a server with at least the cores it was sold:
+ *  FOLDRUN_RUNNER_NODE_CPU_LABEL names the node label that says how many a
+ *  server has (Karpenter's karpenter.k8s.aws/instance-cpu). Unset, where nodes
+ *  carry no such label, or for 2 cores or fewer, which every server has: none.
+ *  Past the biggest server it asks for that one, rather than never starting. */
+export function nodeCpuAffinity(limit: string, env: NodeJS.ProcessEnv = process.env): { affinity?: object } {
+  const key = env.FOLDRUN_RUNNER_NODE_CPU_LABEL;
+  const cores = Math.min(MOST_NODE_CORES, Math.ceil(cpuMillis(limit) / 1000));
+  if (!key || !(cores > 2)) return {};
+  return {
+    affinity: {
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: {
+          nodeSelectorTerms: [{ matchExpressions: [{ key, operator: "Gt", values: [String(cores - 1)] }] }],
+        },
+      },
+    },
+  };
+}
+
 /** Node disk a step may write, by size class. Env-tunable like the rest. */
 export function diskFor(size?: "small" | "large" | "heavy"): { request: string; limit: string } {
   // The limit is core's (classDisk), so an OOM/eviction retry that raises an
@@ -917,6 +955,7 @@ export function runPodManifest(
       ...(deadlineSec ? { activeDeadlineSeconds: deadlineSec } : {}),
       runtimeClassName: runnerRuntime(),
       ...runnerPriority(),
+      ...nodeCpuAffinity(lim.cpus),
       ...(cache
         ? {
             volumes: [
@@ -949,13 +988,13 @@ export function runPodManifest(
             // was uncapped, so one step could take every core on the node and
             // a heavy step paying for four had no more claim on the CPU than a
             // small one. Every sandbox platform caps what it sells; so do we.
-            // The request scales with the class (cpuRequestFor) and stays
+            // The request scales with the class (cpuReservation) and stays
             // below the limit, because a step mostly waits on a model.
             // Memory is a hard limit with no request, so Kubernetes reserves
             // all of it: it is not compressible, and without a cap one runaway
             // step OOMs the whole box, which on a single-node install is every
             // tenant's runs and the control plane at once.
-            requests: { cpu: cappedCpuRequest(cpuRequestFor(size), lim.cpus), "ephemeral-storage": disk.request },
+            requests: { cpu: cpuReservation(size, lim.cpus), "ephemeral-storage": disk.request },
             limits: {
               cpu: lim.cpus,
               memory: k8sMemory(lim.memory),

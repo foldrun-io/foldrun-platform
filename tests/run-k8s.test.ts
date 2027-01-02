@@ -134,6 +134,34 @@ test("a CPU request is never above its limit, however an install tunes them", ()
   }
 });
 
+test("a job's server has the cores it was sold, where the install names the node label", () => {
+  type Pod = { spec: { affinity?: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: { matchExpressions: { key: string; operator: string; values: string[] }[] }[] } } }; containers: { resources: { requests: { cpu: string } } }[] } };
+  const pod = (cpus: string, size?: "small") => runPodManifest("p", "img", "run-x", size, undefined, undefined, false, false, { cpus, memory: "4Gi" }) as Pod;
+  const need = (p: Pod) => p.spec.affinity?.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0];
+  const cpu = (p: Pod) => p.spec.containers[0].resources.requests.cpu;
+  assert.equal(need(pod("8")), undefined, "unset: nothing changes for a self-hosted cluster");
+  assert.equal(cpu(pod("8")), "250m");
+  process.env.FOLDRUN_RUNNER_NODE_CPU_LABEL = "karpenter.k8s.aws/instance-cpu";
+  process.env.FOLDRUN_RUNNER_CPU_RESERVE = "0.5";
+  try {
+    assert.deepEqual(need(pod("8")), { key: "karpenter.k8s.aws/instance-cpu", operator: "Gt", values: ["7"] });
+    assert.deepEqual(need(pod("2.5"))?.values, ["2"], "a fraction needs the next whole core");
+    assert.equal(need(pod("2")), undefined, "every server has 2");
+    assert.deepEqual(need(pod("32"))?.values, ["15"], "past the biggest server: the biggest, not never");
+    assert.equal(cpu(pod("32")), "15000m", "and it reserves what that server can give");
+    assert.equal(cpu(pod("8")), "4000m");
+    assert.equal(cpu(pod("2")), "1000m");
+    assert.equal(cpu(pod("0.25", "small")), "125m");
+    for (const bad of ["0", "1.5", "half"]) {
+      process.env.FOLDRUN_RUNNER_CPU_RESERVE = bad;
+      assert.equal(cpu(pod("8")), "250m", bad);
+    }
+  } finally {
+    delete process.env.FOLDRUN_RUNNER_NODE_CPU_LABEL;
+    delete process.env.FOLDRUN_RUNNER_CPU_RESERVE;
+  }
+});
+
 test("an agent's compute: reaches the pod: its cores, its memory, its disk", () => {
   type Res = { requests: { cpu: string; "ephemeral-storage": string }; limits: { cpu: string; memory: string; "ephemeral-storage": string } };
   const res = (m: unknown) => (m as { spec: { containers: { resources: Res }[] } }).spec.containers[0].resources;
